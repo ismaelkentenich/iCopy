@@ -21,6 +21,7 @@ mod demo {
             round: Some(Round { files: 9_400, bytes: 102_000_000_000, base_bytes: 54_000_000_000 }),
             next_round: Some(1_000_000 + 3 * 3600 + 55 * 60),
             refreshing_links: false,
+            in_flight_bytes: 0,
             expected_listing: None,
         };
         let states = [

@@ -32,6 +32,7 @@ mod demo {
                 round: Some(Round { files: 15_390, bytes: 285_000_000_000, base_bytes: 25_000_000_000 }),
                 next_round: None,
                 refreshing_links: false,
+                in_flight_bytes: 0,
                 expected_listing: None,
             },
         };

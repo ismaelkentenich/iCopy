@@ -486,7 +486,11 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
         },
         Phase::Copying { done, total } => match &d.round {
             Some(r) if r.bytes > 0 => {
-                let bytes_done = d.verified_bytes.saturating_sub(r.base_bytes).min(r.bytes);
+                let bytes_done = d
+                    .verified_bytes
+                    .saturating_sub(r.base_bytes)
+                    .saturating_add(d.in_flight_bytes)
+                    .min(r.bytes);
                 let f = bytes_done as f64 / r.bytes as f64;
                 let mut l = format!("{} % · {}", (f * 100.0).floor() as u64, bytes_pair(bytes_done, r.bytes));
                 if let (Some(v), true) = (spd, bytes_done < r.bytes) {

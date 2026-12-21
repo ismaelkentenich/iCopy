@@ -97,7 +97,7 @@ fn content_range_start(v: &str) -> Option<u64> {
 /// Leaves `size` bytes downloaded from `url` in `part`, resuming if matching content
 /// (`identity`, recorded in `<part>.meta`) already exists; otherwise starts from scratch.
 pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &str, cancel: &AtomicBool) -> Result<(), DownloadError> {
-    download_with_read_timeout(client, url, part, size, identity, cancel, READ_TIMEOUT)
+    download_with_progress(client, url, part, size, identity, cancel, READ_TIMEOUT, None)
 }
 
 /// Like [`download`], with an explicit per-read idle timeout (`read_timeout`) so stalled
@@ -110,6 +110,22 @@ pub fn download_with_read_timeout(
     identity: &str,
     cancel: &AtomicBool,
     read_timeout: Duration,
+) -> Result<(), DownloadError> {
+    download_with_progress(client, url, part, size, identity, cancel, read_timeout, None)
+}
+
+/// Like [`download_with_read_timeout`], invoking `on_bytes(written, total_size)` periodically
+/// (at most every 250 ms) as bytes stream in, so the UI stays live during large downloads.
+#[allow(clippy::too_many_arguments)]
+pub fn download_with_progress(
+    client: &Client,
+    url: &str,
+    part: &Path,
+    size: u64,
+    identity: &str,
+    cancel: &AtomicBool,
+    read_timeout: Duration,
+    on_bytes: Option<&dyn Fn(u64, u64)>,
 ) -> Result<(), DownloadError> {
     let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     match read_meta(part) {
@@ -207,6 +223,13 @@ pub fn download_with_read_timeout(
     });
     let poll_step = read_timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10));
     let mut last_data = Instant::now();
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+    if let Some(cb) = on_bytes {
+        if written > 0 {
+            cb(written, size);
+            last_report = Instant::now();
+        }
+    }
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = sync_file(&file, part, identity, written);
@@ -221,6 +244,12 @@ pub fn download_with_read_timeout(
                 written += n;
                 BYTES_RECEIVED.fetch_add(n, Ordering::Relaxed);
                 unsynced += n;
+                if let Some(cb) = on_bytes {
+                    if last_report.elapsed() >= Duration::from_millis(250) {
+                        last_report = Instant::now();
+                        cb(written, size);
+                    }
+                }
                 if unsynced >= SYNC_EVERY {
                     sync_file(&file, part, identity, written)?;
                     unsynced = 0;

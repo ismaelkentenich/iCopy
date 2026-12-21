@@ -39,6 +39,8 @@ pub struct Detail {
     pub next_round: Option<i64>,
     /// The ongoing listing is requesting fresh links (previous ones expired).
     pub refreshing_links: bool,
+    /// Verified bytes across the entire library plus bytes currently streaming in flight.
+    pub in_flight_bytes: u64,
     /// While listing: how many items the previous complete listing returned.
     pub expected_listing: Option<u64>,
 }
@@ -90,6 +92,7 @@ impl UiState {
                 round: None,
                 next_round: None,
                 refreshing_links: false,
+                in_flight_bytes: 0,
                 expected_listing: None,
             },
         }

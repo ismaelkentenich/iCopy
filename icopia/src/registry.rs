@@ -288,6 +288,37 @@ fn kind_from(s: String) -> PartKind {
     }
 }
 
+/// Keyset cursor for streaming pending parts in bounded batches without loading all URLs into RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCursor {
+    pub fecha_unix: i64,
+    pub asset_id: String,
+    pub tipo_rank: i64,
+}
+
+const TIPO_RANK_SQL: &str =
+    "CASE p.tipo WHEN 'original' THEN 0 WHEN 'live' THEN 1 WHEN 'alternative' THEN 2 WHEN 'alternativa' THEN 2 ELSE 3 END";
+
+fn media_filter_sql(media: crate::config::MediaFilter) -> &'static str {
+    match media {
+        crate::config::MediaFilter::All => "1 = 1",
+        crate::config::MediaFilter::PhotosOnly => {
+            "p.tipo <> 'live' AND lower(p.extension) NOT IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')"
+        }
+        crate::config::MediaFilter::VideosOnly => {
+            "(p.tipo = 'live' OR lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))"
+        }
+        crate::config::MediaFilter::SkipLiveMov => "p.tipo <> 'live'",
+    }
+}
+
+fn periods_to_json(periods: Option<&BTreeSet<(i32, u8)>>) -> Option<String> {
+    periods.map(|set| {
+        let ym: Vec<String> = set.iter().map(|(y, m)| format!("{y:04}-{m:02}")).collect();
+        serde_json::to_string(&ym).expect("periods as JSON")
+    })
+}
+
 impl Registry {
     pub fn open(path: &Path) -> Result<Registry> {
         if let Some(p) = path.parent() {
@@ -388,7 +419,74 @@ impl Registry {
         self.pending_parts_filtered(now, month, periods, crate::config::MediaFilter::All)
     }
 
-    /// Like `pending_parts_in`, also applying a `MediaFilter` (photos only, videos only, skip Live MOV).
+        /// Like `pending_parts_in`, also applying a `MediaFilter` (photos only, videos only, skip Live MOV).
+    /// Lightweight `(count, total_bytes)` of pending parts matching the round filters, without allocating `PartJob`s.
+    pub fn pending_parts_stats(
+        &self,
+        now: i64,
+        month: Option<&str>,
+        periods: Option<&BTreeSet<(i32, u8)>>,
+        media: crate::config::MediaFilter,
+    ) -> Result<(usize, u64)> {
+        let periods_json = periods_to_json(periods);
+        let media_sql = media_filter_sql(media);
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(p.tamano), 0)
+             FROM partes p JOIN assets a ON a.id = p.asset_id
+             WHERE p.estado <> 'verificado' AND p.proximo_intento <= ?1 AND a.borrado_icloud IS NULL
+               AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
+               AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
+               AND {media_sql}"
+        );
+        let (n, bytes): (i64, i64) = self.con.query_row(&sql, params![now, month, periods_json], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((n.max(0) as usize, bytes.max(0) as u64))
+    }
+
+    /// Streams up to `limit` pending parts after `after` (keyset pagination) in deterministic order.
+    pub fn pending_parts_batch(
+        &self,
+        now: i64,
+        month: Option<&str>,
+        periods: Option<&BTreeSet<(i32, u8)>>,
+        media: crate::config::MediaFilter,
+        after: Option<&PendingCursor>,
+        limit: usize,
+    ) -> Result<Vec<(PendingCursor, PartJob)>> {
+        let periods_json = periods_to_json(periods);
+        let media_sql = media_filter_sql(media);
+        let cursor_sql = if after.is_some() {
+            format!("AND (a.fecha_unix, p.asset_id, {TIPO_RANK_SQL}) > (?4, ?5, ?6)")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {JOB_COLUMNS}, a.fecha_unix, {TIPO_RANK_SQL}
+             FROM partes p JOIN assets a ON a.id = p.asset_id
+             WHERE p.estado <> 'verificado' AND p.proximo_intento <= ?1 AND a.borrado_icloud IS NULL
+               AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
+               AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
+               AND {media_sql}
+               {cursor_sql}
+             ORDER BY a.fecha_unix, p.asset_id, {TIPO_RANK_SQL}
+             LIMIT ?7"
+        );
+        let mut st = self.con.prepare(&sql)?;
+        let (c_ts, c_id, c_rk) = match after {
+            Some(c) => (c.fecha_unix, c.asset_id.as_str(), c.tipo_rank),
+            None => (0i64, "", 0i64),
+        };
+        let rows = st.query_map(params![now, month, periods_json, c_ts, c_id, c_rk, limit as i64], |r| {
+            let job = job_from_row(r)?;
+            let cursor = PendingCursor {
+                fecha_unix: r.get(11)?,
+                asset_id: job.asset_id.clone(),
+                tipo_rank: r.get(12)?,
+            };
+            Ok((cursor, job))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn pending_parts_filtered(
         &self,
         now: i64,
@@ -396,20 +494,8 @@ impl Registry {
         periods: Option<&BTreeSet<(i32, u8)>>,
         media: crate::config::MediaFilter,
     ) -> Result<Vec<PartJob>> {
-        let periods_json = periods.map(|set| {
-            let ym: Vec<String> = set.iter().map(|(y, m)| format!("{y:04}-{m:02}")).collect();
-            serde_json::to_string(&ym).expect("periods as JSON")
-        });
-        let media_sql = match media {
-            crate::config::MediaFilter::All => "1 = 1",
-            crate::config::MediaFilter::PhotosOnly => {
-                "p.tipo <> 'live' AND lower(p.extension) NOT IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')"
-            }
-            crate::config::MediaFilter::VideosOnly => {
-                "(p.tipo = 'live' OR lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))"
-            }
-            crate::config::MediaFilter::SkipLiveMov => "p.tipo <> 'live'",
-        };
+        let periods_json = periods_to_json(periods);
+        let media_sql = media_filter_sql(media);
         let sql = format!(
             "SELECT {JOB_COLUMNS}
              FROM partes p JOIN assets a ON a.id = p.asset_id
@@ -417,7 +503,7 @@ impl Registry {
                AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
                AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
                AND {media_sql}
-             ORDER BY a.fecha_unix, p.asset_id, CASE p.tipo WHEN 'original' THEN 0 WHEN 'live' THEN 1 WHEN 'alternative' THEN 2 WHEN 'alternativa' THEN 2 ELSE 3 END"
+             ORDER BY a.fecha_unix, p.asset_id, {TIPO_RANK_SQL}"
         );
         let mut st = self.con.prepare(&sql)?;
         let rows = st.query_map(params![now, month, periods_json], job_from_row)?;

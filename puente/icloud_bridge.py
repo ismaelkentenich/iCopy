@@ -158,6 +158,26 @@ def _part(kind: str, version: Any, extension: str) -> Dict[str, Any]:
 DERIVATIVES = {"resJPEGLarge", "resJPEGMed", "resJPEGThumb", "resVidMed", "resVidSmall"}
 
 
+class _AssetRef:
+    """Minimal cached reference for refresh/delete (~200 B instead of full ~12 KB PhotoAsset)."""
+    __slots__ = ("id", "_asset_record", "_master_record")
+
+    def __init__(self, asset: Any) -> None:
+        self.id = asset.id
+        ar = getattr(asset, "_asset_record", None) or {}
+        mr = getattr(asset, "_master_record", None) or {}
+        asset_rec: Dict[str, Any] = {}
+        if "recordName" in ar:
+            asset_rec["recordName"] = ar["recordName"]
+        if "recordChangeTag" in ar:
+            asset_rec["recordChangeTag"] = ar["recordChangeTag"]
+        master_rec: Dict[str, Any] = {}
+        if "recordName" in mr:
+            master_rec["recordName"] = mr["recordName"]
+        self._asset_record = asset_rec
+        self._master_record = master_rec
+
+
 def _fields(record: Any) -> Dict[str, Any]:
     if not isinstance(record, dict):
         return {}
@@ -526,7 +546,7 @@ class Bridge:
             if j is None:
                 skipped += 1
                 continue
-            self.cache[asset.id] = (name, lib, asset)
+            self.cache[asset.id] = (name, lib, _AssetRef(asset))
             total += 1
             respond({"asset": j})
         respond({"ok": True, "total": total, "skipped": skipped})
@@ -565,7 +585,7 @@ class Bridge:
                         missing.append(i)
                         self.cache.pop(i, None)
                         continue
-                    self.cache[i] = (library, lib, new_asset)
+                    self.cache[i] = (library, lib, _AssetRef(new_asset))
                     total += 1
                     respond({"asset": j})
         respond({"ok": True, "total": total, "missing": missing})

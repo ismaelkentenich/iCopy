@@ -262,7 +262,8 @@ fn cmd_copy(args: &[String]) -> Result<()> {
     let cancel = AtomicBool::new(false);
     let progress = |a: ProgressEvent| match a {
         ProgressEvent::Listing { seen } => eprint!("\rChecking iCloud... {seen} items      "),
-        ProgressEvent::Copying { done, total, current } => eprint!("\r[{done}/{total}] {current}                    "),
+        ProgressEvent::Copying { done, total, current }
+        | ProgressEvent::CopyingBytes { done, total, current, .. } => eprint!("\r[{done}/{total}] {current}                    "),
         ProgressEvent::RefreshingLinks { n, done, total } => eprint!("\r[{done}/{total}] Refreshing links ({n})...                    "),
     };
     loop {

@@ -4,14 +4,14 @@ use crate::download::{self, DownloadError};
 use crate::layout;
 use crate::logger;
 use crate::model::PartKind;
-use crate::registry::{PartJob, Registry};
+use crate::registry::{PartJob, PendingCursor, Registry};
 use crate::source::{IcloudSource, SourceError};
 use crate::verify::{self, VerifyError};
 use reqwest::blocking::Client;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,8 @@ pub struct RoundResult {
 pub enum ProgressEvent {
     Listing { seen: usize },
     Copying { done: usize, total: usize, current: String },
+    /// Periodic in-flight byte progress while a file is streaming from iCloud.
+    CopyingBytes { done: usize, total: usize, current: String, in_flight_bytes: u64 },
     /// Requesting fresh URLs for the next `n` assets (without re-listing).
     RefreshingLinks { n: usize, done: usize, total: usize },
 }
@@ -126,8 +128,59 @@ const CONSERVATIVE_RATE: u64 = 2 * 1024 * 1024;
 pub const RECENT_LISTING: i64 = 600;
 /// Parts whose links are refreshed together (the next expiring items in the queue).
 pub const REFRESH_BATCH: usize = 200;
+/// Maximum pending parts held in RAM at once while streaming jobs via keyset cursor.
+const QUEUE_BATCH: usize = 500;
 /// Along with one part's link, also refresh queued links expiring within this horizon.
 const REFRESH_HORIZON: i64 = 600;
+
+/// Bounded in-memory queue backed by keyset-paginated SQLite queries so huge libraries
+/// never allocate all pending URLs in RAM at once.
+struct JobBatcher<'a> {
+    buf: VecDeque<PartJob>,
+    cursor: Option<PendingCursor>,
+    exhausted: bool,
+    now_ts: i64,
+    month: Option<&'a str>,
+    periods: Option<&'a BTreeSet<(i32, u8)>>,
+    media: crate::config::MediaFilter,
+}
+
+impl<'a> JobBatcher<'a> {
+    fn new(now_ts: i64, month: Option<&'a str>, periods: Option<&'a BTreeSet<(i32, u8)>>, media: crate::config::MediaFilter) -> Self {
+        Self { buf: VecDeque::new(), cursor: None, exhausted: false, now_ts, month, periods, media }
+    }
+
+    fn refill(&mut self, registry: &Mutex<Registry>) -> anyhow::Result<()> {
+        if self.exhausted || self.buf.len() >= REFRESH_BATCH {
+            return Ok(());
+        }
+        let batch = registry.lock().unwrap().pending_parts_batch(
+            self.now_ts,
+            self.month,
+            self.periods,
+            self.media,
+            self.cursor.as_ref(),
+            QUEUE_BATCH,
+        )?;
+        if batch.len() < QUEUE_BATCH {
+            self.exhausted = true;
+        }
+        if let Some((last_cursor, _)) = batch.last() {
+            self.cursor = Some(last_cursor.clone());
+        }
+        for (_, job) in batch {
+            self.buf.push_back(job);
+        }
+        Ok(())
+    }
+
+    fn pop_front(&mut self, registry: &Mutex<Registry>) -> Option<PartJob> {
+        if self.buf.is_empty() {
+            let _ = self.refill(registry);
+        }
+        self.buf.pop_front()
+    }
+}
 /// Maximum times a single part can request a fresh link in one round (very long downloads).
 const MAX_PART_REFRESHES: u32 = 5;
 
@@ -260,26 +313,29 @@ pub fn run_round_with(
     if policy.media_filter != crate::config::MediaFilter::All {
         logger::write(&data_dir, &format!("INFO media filter active: {:?}", policy.media_filter));
     }
-    let jobs = registry
-        .lock()
-        .unwrap()
-        .pending_parts_filtered(now(), opt.month.as_deref(), policy.periods.as_ref(), policy.media_filter)?;
+    let query_now = now();
+    let (total, total_bytes) = registry.lock().unwrap().pending_parts_stats(
+        query_now,
+        opt.month.as_deref(),
+        policy.periods.as_ref(),
+        policy.media_filter,
+    )?;
     if !policy.download {
         logger::write(
             &data_dir,
-            &format!("INFO scan-only mode (auto-save off): {} pending file(s) ready for manual copy", jobs.len()),
+            &format!("INFO scan-only mode (auto-save off): {total} pending file(s) ready for manual copy"),
         );
         return Ok(result(RoundEnd::Complete, listed));
     }
+    let mut initial_batcher = JobBatcher::new(query_now, opt.month.as_deref(), policy.periods.as_ref(), policy.media_filter);
+    initial_batcher.refill(registry)?;
     // If right after listing all links already appear expired, re-listing would not help
     // (skewed clock or listing took longer than link lifetime): ignore `e` and try anyway.
-    let mut with_e = jobs.iter().filter(|t| url_expiry(&t.url).is_some()).peekable();
+    let mut with_e = initial_batcher.buf.iter().filter(|t| url_expiry(&t.url).is_some()).peekable();
     let trust_e = with_e.peek().is_none() || !with_e.all(|t| expires_soon(&t.url, t.size, list_end));
     if !trust_e {
         logger::write(&data_dir, "WARN all links appear expired right after listing (skewed clock?); trying anyway");
     }
-    let total = jobs.len();
-    let total_bytes: u64 = jobs.iter().map(|j| j.size).sum();
     if total == 0 {
         logger::write(&data_dir, "INFO library up to date: 0 pending files");
     } else {
@@ -292,11 +348,12 @@ pub fn run_round_with(
             ),
         );
     }
-    let queue = Mutex::new(VecDeque::from(jobs));
+    let queue = Mutex::new(initial_batcher);
     let done = AtomicUsize::new(0);
     let verified = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let deferred = AtomicUsize::new(0);
+    let in_flight_bytes = AtomicU64::new(0);
     let relist = AtomicBool::new(false);
     // A link expired mid-download and could not be refreshed: remaining queued items wait for next listing.
     let stop = AtomicBool::new(false);
@@ -317,7 +374,7 @@ pub fn run_round_with(
                 if cancel.load(Ordering::Relaxed) || no_space.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let Some(mut t) = queue.lock().unwrap().pop_front() else { break };
+                let Some(mut t) = queue.lock().unwrap().pop_front(registry) else { break };
                 // Link about to expire: request fresh links for this and upcoming queued items without
                 // re-listing. If unavailable, skip without counting as failure and continue with others.
                 if trust_e && expires_soon(&t.url, t.size, now()) {
@@ -345,7 +402,19 @@ pub fn run_round_with(
                 let current = format!("{} ({})", t.base_name, t.kind.as_str());
                 progress(ProgressEvent::Copying { done: done.load(Ordering::Relaxed), total, current: current.clone() });
                 let refreshed_info = refresher.refreshed.lock().unwrap().get(&(t.asset_id.clone(), t.kind)).copied();
-                match process_part(dest, registry, http, &t, cancel) {
+                let tracker = InFlightTracker::new(&in_flight_bytes);
+                let on_bytes = |written: u64, _size: u64| {
+                    let live = tracker.update(written);
+                    progress(ProgressEvent::CopyingBytes {
+                        done: done.load(Ordering::Relaxed),
+                        total,
+                        current: current.clone(),
+                        in_flight_bytes: live,
+                    });
+                };
+                let part_res = process_part(dest, registry, http, &t, cancel, Some(&on_bytes));
+                drop(tracker);
+                match part_res {
                     Ok(v) => {
                         if let Err(e) = registry.lock().unwrap().mark_verified_with(&t.asset_id, t.kind, &v.sha, v.atypical) {
                             logger::write(&data_dir, &format!("ERROR registry {}: {e:#}", t.asset_id));
@@ -373,7 +442,7 @@ pub fn run_round_with(
                         let next = if refreshed_info.map_or(0, |r| r.1) < MAX_PART_REFRESHES { refresh(&t) } else { Refreshed::Missing };
                         match next {
                             Refreshed::New(n) => {
-                                queue.lock().unwrap().push_front(n);
+                                queue.lock().unwrap().buf.push_front(n);
                                 continue;
                             }
                             Refreshed::Missing => {
@@ -408,7 +477,8 @@ pub fn run_round_with(
     });
 
     if stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) && !no_space.load(Ordering::Relaxed) {
-        deferred.fetch_add(queue.lock().unwrap().len(), Ordering::Relaxed);
+        let already_accounted = verified.load(Ordering::Relaxed) + failed.load(Ordering::Relaxed) + deferred.load(Ordering::Relaxed);
+        deferred.fetch_add(total.saturating_sub(already_accounted), Ordering::Relaxed);
     }
     let (batches, links) = (refresher.batches.load(Ordering::Relaxed), refresher.links.load(Ordering::Relaxed));
     if batches > 0 {
@@ -444,7 +514,7 @@ pub fn run_round_with(
 fn refresh_links(
     r: &Refresher,
     t: &PartJob,
-    queue: &Mutex<VecDeque<PartJob>>,
+    queue: &Mutex<JobBatcher<'_>>,
     registry: &Mutex<Registry>,
     data_dir: &Path,
     cancel: &AtomicBool,
@@ -461,9 +531,10 @@ fn refresh_links(
     let start = now();
     let mut ids: Vec<String> = vec![t.asset_id.clone()];
     {
-        let c = queue.lock().unwrap();
+        let mut c = queue.lock().unwrap();
+        let _ = c.refill(registry);
         let mut seen: HashSet<&str> = HashSet::from([t.asset_id.as_str()]);
-        for j in c.iter().filter(|j| expires_soon(&j.url, j.size, start + REFRESH_HORIZON)).take(REFRESH_BATCH - 1) {
+        for j in c.buf.iter().filter(|j| expires_soon(&j.url, j.size, start + REFRESH_HORIZON)).take(REFRESH_BATCH - 1) {
             if seen.insert(j.asset_id.as_str()) {
                 ids.push(j.asset_id.clone());
             }
@@ -526,10 +597,10 @@ fn refresh_links(
     }
     {
         let mut c = queue.lock().unwrap();
-        let before = c.len();
-        c.retain(|j| !missing.contains(j.asset_id.as_str()));
-        deferred.fetch_add(before - c.len(), Ordering::Relaxed);
-        for j in c.iter_mut() {
+        let before = c.buf.len();
+        c.buf.retain(|j| !missing.contains(j.asset_id.as_str()));
+        deferred.fetch_add(before - c.buf.len(), Ordering::Relaxed);
+        for j in c.buf.iter_mut() {
             if let Some(n) = fresh.get(&(j.asset_id.clone(), j.kind)) {
                 *j = n.clone();
             }
@@ -543,7 +614,46 @@ fn refresh_links(
     }
 }
 
-fn process_part(dest: &Path, registry: &Mutex<Registry>, http: &Client, t: &PartJob, cancel: &AtomicBool) -> Result<Verified, PartError> {
+/// Tracks one worker's in-flight downloaded bytes and automatically subtracts them on drop
+/// so concurrent progress stays accurate and never double-counts once verified.
+struct InFlightTracker<'a> {
+    shared: &'a AtomicU64,
+    reported: AtomicU64,
+}
+
+impl<'a> InFlightTracker<'a> {
+    fn new(shared: &'a AtomicU64) -> Self {
+        Self { shared, reported: AtomicU64::new(0) }
+    }
+
+    fn update(&self, written: u64) -> u64 {
+        let prev = self.reported.swap(written, Ordering::Relaxed);
+        if written >= prev {
+            self.shared.fetch_add(written - prev, Ordering::Relaxed) + (written - prev)
+        } else {
+            let diff = prev - written;
+            self.shared.fetch_sub(diff, Ordering::Relaxed).saturating_sub(diff)
+        }
+    }
+}
+
+impl Drop for InFlightTracker<'_> {
+    fn drop(&mut self) {
+        let prev = self.reported.swap(0, Ordering::Relaxed);
+        if prev > 0 {
+            self.shared.fetch_sub(prev, Ordering::Relaxed);
+        }
+    }
+}
+
+fn process_part(
+    dest: &Path,
+    registry: &Mutex<Registry>,
+    http: &Client,
+    t: &PartJob,
+    cancel: &AtomicBool,
+    on_bytes: Option<&dyn Fn(u64, u64)>,
+) -> Result<Verified, PartError> {
     let rel = match &t.path {
         Some(r) => r.clone(),
         None => {
@@ -582,7 +692,8 @@ fn process_part(dest: &Path, registry: &Mutex<Registry>, http: &Client, t: &Part
     }
     let part = download::part_path(&final_path);
     let identity = format!("{}:{}", t.size, t.checksum);
-    download::download(http, &t.url, &part, t.size, &identity, cancel).map_err(download_error)?;
+    download::download_with_progress(http, &t.url, &part, t.size, &identity, cancel, download::READ_TIMEOUT, on_bytes)
+        .map_err(download_error)?;
     let (sha, atypical) = match verify::verify_file(&part, t.size, &t.extension) {
         Ok(sha) => (sha, false),
         // Exact size but non-standard structure: may be the original as stored by Apple

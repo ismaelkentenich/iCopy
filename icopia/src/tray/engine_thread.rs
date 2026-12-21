@@ -364,17 +364,23 @@ fn one_round(
     // What the last complete listing returned: expected total while re-listing.
     let expected = registry.lock().unwrap().last_listing_assets().ok().flatten();
     let on_progress = |a: ProgressEvent| {
-        let (phase, current, last) = match a {
-            ProgressEvent::Listing { seen } => (Phase::Listing { seen }, None, false),
-            ProgressEvent::Copying { done, total, current } => (Phase::Copying { done, total }, Some(current), done == total),
+        let (phase, current, in_flight, last) = match a {
+            ProgressEvent::Listing { seen } => (Phase::Listing { seen }, None, 0, false),
+            ProgressEvent::Copying { done, total, current } => (Phase::Copying { done, total }, Some(current), 0, done == total),
+            ProgressEvent::CopyingBytes { done, total, current, in_flight_bytes } => {
+                (Phase::Copying { done, total }, Some(current), in_flight_bytes, false)
+            }
             // Brief, without re-listing: always show (not dropped by the rate limit).
-            ProgressEvent::RefreshingLinks { n, done, total } => (Phase::Copying { done, total }, Some(tf(T::AvRenovando, &[("n", &n)])), true),
+            ProgressEvent::RefreshingLinks { n, done, total } => (Phase::Copying { done, total }, Some(tf(T::AvRenovando, &[("n", &n)])), 0, true),
         };
         let mut r = throttle.lock().unwrap();
         if let (Phase::Copying { total, .. }, None) = (&phase, &r.3) {
             // First file of the round: measure its work to show its own progress.
             let reg = registry.lock().unwrap();
-            let bytes = reg.pending_parts_in(engine::now(), None, periods.as_ref()).map(|v| v.iter().map(|t| t.size).sum()).unwrap_or(0);
+            let bytes = reg
+                .pending_parts_stats(engine::now(), None, periods.as_ref(), cfg.media_filter)
+                .map(|(_, b)| b)
+                .unwrap_or(0);
             if let Ok(p) = reg.progress() {
                 r.2 = p;
             }
@@ -393,6 +399,7 @@ fn one_round(
         }
         let mut e = UiState::with_progress(phase, &r.2);
         e.detail.current = current;
+        e.detail.in_flight_bytes = in_flight;
         e.detail.round = r.3.clone();
         e.detail.refreshing_links = refreshing && matches!(e.phase, Phase::Listing { .. });
         if matches!(e.phase, Phase::Listing { .. }) {
