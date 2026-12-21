@@ -294,6 +294,13 @@ pub struct Panel {
     release: Option<ReleaseProgress>,
     /// Current footer layout (minimum height at 96 dpi and whether release button is shown).
     footer: panel_gdi::Footer,
+    /// Throttles expensive disk/SQLite/registry reads during periodic UI ticks.
+    last_free_load: Option<Instant>,
+    last_periods_load: Option<Instant>,
+    last_accounts_load: Option<Instant>,
+    last_logs_load: Option<Instant>,
+    last_theme_check: Option<Instant>,
+    last_taskbar: Option<(TaskbarState, u64)>,
 }
 
 impl Panel {
@@ -343,6 +350,12 @@ impl Panel {
             t0: Instant::now(),
             release: None,
             footer: panel_gdi::Footer::default(),
+            last_free_load: Some(Instant::now()),
+            last_periods_load: Some(Instant::now()),
+            last_accounts_load: Some(Instant::now()),
+            last_logs_load: None,
+            last_theme_check: Some(Instant::now()),
+            last_taskbar: None,
         }
     }
 
@@ -404,16 +417,20 @@ impl Panel {
             self.tab = tab;
             if tab == Tab::Accounts {
                 self.reload_accounts();
+                self.last_accounts_load = Some(Instant::now());
             } else if tab == Tab::FreeSpace {
                 let prev_largest = self.free.quick_largest_first;
                 self.free = load_free_space_view();
                 self.free.quick_largest_first = prev_largest;
                 self.sync_free_release_fields();
+                self.last_free_load = Some(Instant::now());
             } else if tab == Tab::Settings && !self.settings.dirty {
                 self.reload_settings();
+                self.last_periods_load = Some(Instant::now());
             } else if tab == Tab::Logs {
                 self.logs.scroll = 0;
                 self.reload_logs();
+                self.last_logs_load = Some(Instant::now());
             }
             self.hover = self.hit();
             self.refresh(state);
@@ -577,7 +594,7 @@ impl Panel {
 
     fn update_min_size(&self) {
         let min_h = (self.footer.height + panel_gdi::TAB_BAR_H).max(604);
-        self.window.set_min_inner_size(Some(LogicalSize::new(580.0, min_h as f64)));
+        self.window.set_min_inner_size(Some(LogicalSize::new(760.0, min_h as f64)));
     }
 
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
@@ -589,15 +606,15 @@ impl Panel {
             .and_then(|p| release_view(p, chrono::Utc::now().timestamp()))
             .is_some_and(|v| v.fraction.is_none());
         if self.tab == Tab::FreeSpace {
-            return if animate_release { Duration::from_millis(50) } else { Duration::from_secs(1) };
+            return if animate_release { Duration::from_millis(100) } else { Duration::from_secs(2) };
         }
         if self.tab != Tab::Backup {
-            return Duration::from_secs(1);
+            return Duration::from_secs(2);
         }
         if indicator(state).pulses() || animate_release {
-            Duration::from_millis(50)
+            Duration::from_millis(100)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(2)
         }
     }
 
@@ -615,19 +632,27 @@ impl Panel {
     pub fn refresh(&mut self, state: &UiState) {
         if self.is_visible() && !self.is_minimized() {
             match self.tab {
-                Tab::Backup | Tab::Accounts => self.reload_accounts(),
+                Tab::Backup | Tab::Accounts => {
+                    if self.last_accounts_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        self.reload_accounts();
+                        self.last_accounts_load = Some(Instant::now());
+                    }
+                }
                 Tab::FreeSpace => {
-                    let prev_confirm = self.free.confirm_restore;
-                    let prev_scroll = self.free.scroll;
-                    let prev_largest = self.free.quick_largest_first;
-                    let prev_order_open = self.free.order_dropdown_open;
-                    self.free = load_free_space_view();
-                    self.free.quick_largest_first = prev_largest;
-                    self.free.order_dropdown_open = prev_order_open;
-                    self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
+                    if self.last_free_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                        let prev_confirm = self.free.confirm_restore;
+                        let prev_scroll = self.free.scroll;
+                        let prev_largest = self.free.quick_largest_first;
+                        let prev_order_open = self.free.order_dropdown_open;
+                        self.free = load_free_space_view();
+                        self.free.quick_largest_first = prev_largest;
+                        self.free.order_dropdown_open = prev_order_open;
+                        self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
+                        let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
+                        self.free.scroll = prev_scroll.clamp(0, max_f);
+                        self.last_free_load = Some(Instant::now());
+                    }
                     self.sync_free_release_fields();
-                    let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
-                    self.free.scroll = prev_scroll.clamp(0, max_f);
                     self.free.verifying = match state.phase {
                         Phase::Verifying { done, total } => Some((done, total)),
                         _ => None,
@@ -639,9 +664,17 @@ impl Panel {
                         self.settings_saved_at = None;
                     }
                     self.settings.saved_flash = flash;
-                    self.settings.available_periods = load_available_periods();
+                    if self.last_periods_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                        self.settings.available_periods = load_available_periods();
+                        self.last_periods_load = Some(Instant::now());
+                    }
                 }
-                Tab::Logs => self.reload_logs(),
+                Tab::Logs => {
+                    if self.last_logs_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        self.reload_logs();
+                        self.last_logs_load = Some(Instant::now());
+                    }
+                }
                 Tab::Help => {}
             }
             let f = panel_gdi::footer(&self.current_view(state));
@@ -653,10 +686,13 @@ impl Panel {
                 }
                 self.hover = None;
             }
-            let dark = panel_gdi::dark_theme();
-            if dark != self.dark {
-                self.dark = dark;
-                apply_dark_titlebar(self.window.hwnd() as HWND, dark);
+            if self.last_theme_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                self.last_theme_check = Some(Instant::now());
+                let dark = panel_gdi::dark_theme();
+                if dark != self.dark {
+                    self.dark = dark;
+                    apply_dark_titlebar(self.window.hwnd() as HWND, dark);
+                }
             }
             self.paint(state);
             self.blit();
@@ -682,17 +718,22 @@ impl Panel {
         let v = self.current_view(state);
         let l = self.canvas.as_mut().expect("canvas");
         panel_gdi::paint_window(l, self.tab, &v, &self.accounts, &self.free, &self.settings, &self.logs, self.dark, self.scale, self.hover, pulse);
-        // Update main window taskbar progress overlay.
-        let hwnd = self.window.hwnd() as HWND;
-        if state.working() {
+        // Update main window taskbar progress overlay only when state/value actually changes.
+        let desired_tb = if state.working() {
             match v.fraction {
-                Some(fr) => taskbar_progress::set_progress(hwnd, TaskbarState::Normal, (fr.clamp(0.0, 1.0) * 1000.0).round() as u64, 1000),
-                None => taskbar_progress::set_progress(hwnd, TaskbarState::Indeterminate, 0, 0),
+                Some(fr) => (TaskbarState::Normal, (fr.clamp(0.0, 1.0) * 1000.0).round() as u64),
+                None => (TaskbarState::Indeterminate, 0),
             }
         } else if matches!(state.phase, Phase::Paused) {
-            taskbar_progress::set_progress(hwnd, TaskbarState::Paused, 1, 1);
+            (TaskbarState::Paused, 1)
         } else {
-            taskbar_progress::set_progress(hwnd, TaskbarState::None, 0, 0);
+            (TaskbarState::None, 0)
+        };
+        if self.last_taskbar != Some(desired_tb) {
+            self.last_taskbar = Some(desired_tb);
+            let hwnd = self.window.hwnd() as HWND;
+            let total = if desired_tb.0 == TaskbarState::Normal { 1000 } else { desired_tb.1 };
+            taskbar_progress::set_progress(hwnd, desired_tb.0, desired_tb.1, total);
         }
     }
 
@@ -1003,12 +1044,14 @@ impl Panel {
                 let h = self.hit();
                 if h != self.hover {
                     self.hover = h;
-                    self.refresh(state);
+                    self.paint(state);
+                    self.blit();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 if !self.dragging_scroll && self.hover.take().is_some() {
-                    self.refresh(state);
+                    self.paint(state);
+                    self.blit();
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if self.tab == Tab::Settings => {

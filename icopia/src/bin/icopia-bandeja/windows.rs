@@ -403,7 +403,6 @@ pub fn main() {
                     _ => {}
                 }
                 if let Some(p) = panel.as_mut() {
-                    p.reload_accounts();
                     p.state_changed(&state, &e);
                 }
                 state = e;

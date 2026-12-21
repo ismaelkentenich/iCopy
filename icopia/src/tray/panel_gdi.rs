@@ -740,35 +740,145 @@ impl Canvas {
     }
 
     /// Anti-aliased rounded rectangle (coordinates in physical pixels).
+    /// Uses fast zero-sqrt interior fills for straight edges and rounded-rect bodies,
+    /// reserving SDF corner math strictly for the 4 small corner arcs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn box_fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
         let (width, height) = (self.width, self.height);
         let px = self.pixels_mut();
-        let r = r.min(w / 2.0).min(h / 2.0);
-        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+        let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
         let x0 = (x.floor() as i32).max(0);
         let x1 = ((x + w).ceil() as i32).min(width);
         let y0 = (y.floor() as i32).max(0);
         let y1 = ((y + h).ceil() as i32).min(height);
-        for py in y0..y1 {
-            for pxl in x0..x1 {
-                let qx = (pxl as f32 + 0.5 - cx).abs() - hx;
-                let qy = (py as f32 + 0.5 - cy).abs() - hy;
-                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-                let d = outside + qx.max(qy).min(0.0) - r;
-                // For straight shapes, exact per-pixel coverage at edges.
-                let cov = (0.5 - d).clamp(0.0, 1.0)
-                    * ((pxl as f32 + 1.0).min(x + w) - (pxl as f32).max(x)).clamp(0.0, 1.0)
-                    * ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).clamp(0.0, 1.0);
-                let a = cov * alpha;
-                if a <= 0.0 {
-                    continue;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let fill_span = |px: &mut [u8], py: i32, sx0: i32, sx1: i32| {
+            if sx0 >= sx1 {
+                return;
+            }
+            let row_start = (py * width + sx0) as usize * 4;
+            let row_end = (py * width + sx1) as usize * 4;
+            if alpha >= 1.0 {
+                let bgra = [c[2], c[1], c[0], 255u8];
+                for chunk in px[row_start..row_end].as_chunks_mut::<4>().0 {
+                    *chunk = bgra;
                 }
+            } else {
+                let a_u = (alpha * 256.0).round() as u32;
+                let inv_u = 256 - a_u;
+                let (cb, cg, cr) = (c[2] as u32 * a_u, c[1] as u32 * a_u, c[0] as u32 * a_u);
+                for chunk in px[row_start..row_end].as_chunks_mut::<4>().0 {
+                    chunk[0] = ((chunk[0] as u32 * inv_u + cb) >> 8) as u8;
+                    chunk[1] = ((chunk[1] as u32 * inv_u + cg) >> 8) as u8;
+                    chunk[2] = ((chunk[2] as u32 * inv_u + cr) >> 8) as u8;
+                    chunk[3] = 255;
+                }
+            }
+        };
+
+        let ix0 = (x.ceil() as i32).clamp(x0, x1);
+        let ix1 = ((x + w).floor() as i32).clamp(ix0, x1);
+        let iy0 = (y.ceil() as i32).clamp(y0, y1);
+        let iy1 = ((y + h).floor() as i32).clamp(iy0, y1);
+
+        // Fast path 1: straight rectangle (r == 0). Zero sqrt, SIMD-friendly interior fill.
+        if r <= 0.001 {
+            for py in y0..y1 {
+                if py >= iy0 && py < iy1 {
+                    if x0 < ix0 {
+                        let cov = ((x0 as f32 + 1.0).min(x + w) - (x0 as f32).max(x)).clamp(0.0, 1.0);
+                        let a = cov * alpha;
+                        if a > 0.0 {
+                            let i = ((py * width + x0) * 4) as usize;
+                            for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+                                px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                            }
+                            px[i + 3] = 255;
+                        }
+                    }
+                    fill_span(px, py, ix0, ix1);
+                    if ix1 < x1 {
+                        let pxl = ix1;
+                        let cov = ((pxl as f32 + 1.0).min(x + w) - (pxl as f32).max(x)).clamp(0.0, 1.0);
+                        let a = cov * alpha;
+                        if a > 0.0 {
+                            let i = ((py * width + pxl) * 4) as usize;
+                            for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+                                px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                            }
+                            px[i + 3] = 255;
+                        }
+                    }
+                } else {
+                    let ycov = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).clamp(0.0, 1.0);
+                    for pxl in x0..x1 {
+                        let xcov = ((pxl as f32 + 1.0).min(x + w) - (pxl as f32).max(x)).clamp(0.0, 1.0);
+                        let a = xcov * ycov * alpha;
+                        if a > 0.0 {
+                            let i = ((py * width + pxl) * 4) as usize;
+                            for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+                                px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                            }
+                            px[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Fast path 2: rounded rectangle — fast-fill flat interior spans, SDF only on the 4 corner boxes.
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+        let rx0 = ((x + r).ceil() as i32).clamp(ix0, ix1);
+        let rx1 = ((x + w - r).floor() as i32).clamp(rx0, ix1);
+        let ry0 = ((y + r).ceil() as i32).clamp(iy0, iy1);
+        let ry1 = ((y + h - r).floor() as i32).clamp(ry0, iy1);
+
+        let sdf_pixel = |px: &mut [u8], py: i32, pxl: i32| {
+            let qx = (pxl as f32 + 0.5 - cx).abs() - hx;
+            let qy = (py as f32 + 0.5 - cy).abs() - hy;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let d = outside + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0)
+                * ((pxl as f32 + 1.0).min(x + w) - (pxl as f32).max(x)).clamp(0.0, 1.0)
+                * ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).clamp(0.0, 1.0);
+            let a = cov * alpha;
+            if a > 0.0 {
                 let i = ((py * width + pxl) * 4) as usize;
-                for (k, channel) in [2usize, 1, 0].into_iter().enumerate() {
-                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[channel] as f32 * a).round() as u8;
+                for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
                 }
                 px[i + 3] = 255;
+            }
+        };
+
+        for py in y0..y1 {
+            if py >= ry0 && py < ry1 {
+                for pxl in x0..ix0 {
+                    sdf_pixel(px, py, pxl);
+                }
+                fill_span(px, py, ix0, ix1);
+                for pxl in ix1..x1 {
+                    sdf_pixel(px, py, pxl);
+                }
+            } else if py >= iy0 && py < iy1 {
+                for pxl in x0..rx0 {
+                    sdf_pixel(px, py, pxl);
+                }
+                fill_span(px, py, rx0, rx1);
+                for pxl in rx1..x1 {
+                    sdf_pixel(px, py, pxl);
+                }
+            } else {
+                for pxl in x0..x1 {
+                    sdf_pixel(px, py, pxl);
+                }
             }
         }
     }
@@ -1624,6 +1734,22 @@ pub fn paint_window(
     paint_shell(l, tab, v, accounts, free, settings, dark, scale, hover, pulse);
 }
 
+fn cached_app_icon(side: u32) -> Vec<u8> {
+    use std::sync::{Mutex, OnceLock};
+    type CachedIcon = Option<(u32, Vec<u8>)>;
+    static CACHE: OnceLock<Mutex<CachedIcon>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap();
+    if let Some((cached_side, ref rgba)) = *guard {
+        if cached_side == side {
+            return rgba.clone();
+        }
+    }
+    let rgba = icon::paint(side, APP);
+    *guard = Some((side, rgba.clone()));
+    rgba
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shell(
     l: &mut Canvas,
@@ -1686,10 +1812,10 @@ fn paint_shell(
     l.box_fill(0.0, 0.0, sw, h, 0.0, p.footer, 1.0);
     l.box_fill(sw - scale.round().max(1.0), 0.0, scale.round().max(1.0), h, 0.0, p.line, 1.0);
 
-    // Brand header badge + app icon.
+    // Brand header badge + cached app icon.
     l.box_fill(e(16), e(14), e(32), e(32), e(9), p.accent_btn, if dark { 0.24 } else { 0.14 });
     let side = e(22).round() as i32;
-    let glyph = icon::paint(side as u32, APP);
+    let glyph = cached_app_icon(side as u32);
     l.image(&glyph, side, e(21).round() as i32, e(19).round() as i32);
 
     // Navigation items with left emerald active indicator pill.
@@ -3537,7 +3663,7 @@ fn paint_backup_body(
     let extra_v = (eff_h - min_h).max(0);
     let oy = (extra_v / 3).min(72);
     let side = e(20).round() as i32;
-    let glyph = icon::paint(side as u32, APP);
+    let glyph = cached_app_icon(side as u32);
     l.image(&glyph, side, left_x.round() as i32, e(oy + 18).round() as i32);
 
     let label = v.indicator.text();

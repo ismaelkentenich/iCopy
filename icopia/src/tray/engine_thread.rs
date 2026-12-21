@@ -464,8 +464,9 @@ fn one_round(
                 }
                 RoundEnd::DestMissing => Phase::DestMissing,
             };
+            let retry_hint = if download { next_retry } else { None };
             let wait = if cfg.auto_check {
-                scheduler::wait_after_round(&r, next_retry, engine::now(), cfg.interval_hours)
+                scheduler::wait_after_round(&r, retry_hint, engine::now(), cfg.interval_hours)
             } else {
                 None
             };
