@@ -245,6 +245,7 @@ fn load_settings_view() -> SettingsView {
         autostart: autostart::is_enabled(),
         auto_update: cfg.auto_update,
         saved_flash: false,
+        dirty: false,
         open_dropdown: None,
         scroll: 0,
     }
@@ -308,7 +309,7 @@ impl Panel {
             .with_visible(false)
             .with_always_on_top(false)
             .with_window_icon(win_icon)
-            .with_min_inner_size(LogicalSize::new(580.0, min_h as f64))
+            .with_min_inner_size(LogicalSize::new(760.0, min_h as f64))
             .with_inner_size(LogicalSize::new(panel_gdi::DEFAULT_WIDTH as f64, panel_gdi::DEFAULT_HEIGHT as f64))
             .build(target)
             .expect("main window");
@@ -392,7 +393,35 @@ impl Panel {
         let _ = autostart::set_enabled(self.settings.autostart);
         self.settings_saved_at = Some(Instant::now());
         self.settings.saved_flash = true;
+        self.settings.dirty = false;
         true
+    }
+
+    fn switch_to_tab(&mut self, tab: Tab, state: &UiState) {
+        self.settings.open_dropdown = None;
+        self.free.order_dropdown_open = false;
+        if tab != self.tab {
+            self.tab = tab;
+            if tab == Tab::Accounts {
+                self.reload_accounts();
+            } else if tab == Tab::FreeSpace {
+                let prev_largest = self.free.quick_largest_first;
+                self.free = load_free_space_view();
+                self.free.quick_largest_first = prev_largest;
+                self.sync_free_release_fields();
+            } else if tab == Tab::Settings && !self.settings.dirty {
+                self.reload_settings();
+            } else if tab == Tab::Logs {
+                self.logs.scroll = 0;
+                self.reload_logs();
+            }
+            self.hover = self.hit();
+            self.refresh(state);
+        } else {
+            self.hover = self.hit();
+            self.paint(state);
+            self.blit();
+        }
     }
 
     /// Reloads process logs for the currently selected log source.
@@ -855,11 +884,13 @@ impl Panel {
                     match &event.logical_key {
                         Key::ArrowUp if count > 0 => {
                             sel.apply((cur + count - 1) % count, &mut self.settings);
+                            self.settings.dirty = true;
                             self.paint(state);
                             self.blit();
                         }
                         Key::ArrowDown if count > 0 => {
                             sel.apply((cur + 1) % count, &mut self.settings);
+                            self.settings.dirty = true;
                             self.paint(state);
                             self.blit();
                         }
@@ -897,6 +928,7 @@ impl Panel {
                 match &event.logical_key {
                     Key::Backspace => {
                         self.settings.periods_input.pop();
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                     }
@@ -919,6 +951,7 @@ impl Panel {
                                     self.settings.periods_input.push(ch);
                                 }
                             }
+                            self.settings.dirty = true;
                             self.paint(state);
                             self.blit();
                         }
@@ -931,6 +964,7 @@ impl Panel {
                                 self.settings.periods_input.push(ch);
                             }
                         }
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                     }
@@ -1074,37 +1108,27 @@ impl Panel {
                     }
                     Hit::SetDropdownOption(sel, idx) => {
                         sel.apply(idx, &mut self.settings);
+                        self.settings.dirty = true;
                         self.settings.open_dropdown = None;
                         self.hover = self.hit();
                         self.paint(state);
                         self.blit();
                         return None;
                     }
-                    Hit::Tab(tab) => {
-                        self.settings.open_dropdown = None;
-                        self.free.order_dropdown_open = false;
-                        if tab != self.tab {
-                            self.tab = tab;
-                            if tab == Tab::Accounts {
-                                self.reload_accounts();
-                            } else if tab == Tab::FreeSpace {
-                                let prev_largest = self.free.quick_largest_first;
-                                self.free = load_free_space_view();
-                                self.free.quick_largest_first = prev_largest;
-                                self.sync_free_release_fields();
-                            } else if tab == Tab::Settings {
-                                self.reload_settings();
-                            } else if tab == Tab::Logs {
-                                self.logs.scroll = 0;
-                                self.reload_logs();
-                            }
-                            self.hover = self.hit();
-                            self.refresh(state);
-                        } else {
-                            self.hover = self.hit();
-                            self.paint(state);
-                            self.blit();
-                        }
+                    Hit::Tab(tab) | Hit::HelpJumpTab(tab) => {
+                        self.switch_to_tab(tab, state);
+                        return None;
+                    }
+                    Hit::BackupAccountChip => {
+                        self.switch_to_tab(Tab::Accounts, state);
+                        return None;
+                    }
+                    Hit::BackupFreeKpi => {
+                        self.switch_to_tab(Tab::FreeSpace, state);
+                        return None;
+                    }
+                    Hit::BackupModeChip => {
+                        self.switch_to_tab(Tab::Settings, state);
                         return None;
                     }
                     Hit::SetAutoCheck
@@ -1134,6 +1158,7 @@ impl Panel {
                     Hit::SetScopeAll => {
                         self.settings.use_periods = false;
                         self.settings.periods_focused = false;
+                        self.settings.dirty = true;
                         self.clamp_scrolls();
                         self.paint(state);
                         self.blit();
@@ -1142,6 +1167,7 @@ impl Panel {
                     Hit::SetScopePeriods => {
                         self.settings.use_periods = true;
                         self.settings.periods_focused = true;
+                        self.settings.dirty = true;
                         self.clamp_scrolls();
                         self.paint(state);
                         self.blit();
@@ -1168,6 +1194,7 @@ impl Panel {
                             _ => self.settings.periods_input.clear(),
                         }
                         self.settings.periods_focused = true;
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                         return None;
@@ -1189,6 +1216,7 @@ impl Panel {
                             }
                         }
                         self.settings.periods_input = crate::criteria::format_periods(&set);
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                         return None;
@@ -1211,18 +1239,21 @@ impl Panel {
                             set.insert((yr, m));
                         }
                         self.settings.periods_input = crate::criteria::format_periods(&set);
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                         return None;
                     }
                     Hit::SetAutostart => {
                         self.settings.autostart = !self.settings.autostart;
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                         return None;
                     }
                     Hit::SetAutoUpdate => {
                         self.settings.auto_update = !self.settings.auto_update;
+                        self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
                         return None;
@@ -1256,6 +1287,7 @@ impl Panel {
                         self.settings.domain = def.domain;
                         self.settings.language = def.language;
                         self.settings.auto_update = def.auto_update;
+                        self.settings.dirty = true;
                         self.settings.open_dropdown = None;
                         self.settings.scroll = 0;
                         self.paint(state);
@@ -1272,7 +1304,9 @@ impl Panel {
                         return None;
                     }
                     Hit::BackupButton(Button::Pause) => return Some(Action::Primary(primary_action(state))),
-                    Hit::BackupButton(Button::Folder) | Hit::HelpOpenFolder => return Some(Action::OpenFolder),
+                    Hit::BackupButton(Button::Folder) | Hit::BackupDestChip | Hit::AccountsOpenDest | Hit::HelpOpenFolder => {
+                        return Some(Action::OpenFolder);
+                    }
                     Hit::BackupButton(Button::Release) | Hit::BackupReleaseCard | Hit::FreeActiveOpen => return Some(Action::Release),
                     Hit::FreeActivePause => return Some(Action::ReleaseTogglePause),
                     Hit::FreeQuickGoal(gb) => {

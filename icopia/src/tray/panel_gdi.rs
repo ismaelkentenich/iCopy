@@ -9,11 +9,13 @@ use windows_sys::Win32::Graphics::Gdi as gdi;
 /// Minimum panel size in pixels at 96 dpi (without the free-up-space section).
 pub const WIDTH: i32 = 360;
 pub const HEIGHT: i32 = 372;
+/// Fixed left navigation sidebar width in logical pixels at 96 dpi.
+pub const SIDEBAR_W: i32 = 204;
 /// Comfortable default window size in logical pixels at 96 dpi.
-pub const DEFAULT_WIDTH: i32 = 660;
-pub const DEFAULT_HEIGHT: i32 = 624;
-/// Top tab bar height in pixels at 96 dpi (used by the main desktop window).
-pub const TAB_BAR_H: i32 = 44;
+pub const DEFAULT_WIDTH: i32 = 940;
+pub const DEFAULT_HEIGHT: i32 = 696;
+/// Top header bar height in pixels at 96 dpi (inside the desktop main pane).
+pub const TAB_BAR_H: i32 = 52;
 /// Maximum content column width when the window is wide or maximized (divisible cleanly for 2 & 3 buttons).
 const MAX_CONTENT_WIDTH: i32 = 762;
 const P: i32 = 16;
@@ -153,6 +155,8 @@ pub struct SettingsView {
     pub autostart: bool,
     pub auto_update: bool,
     pub saved_flash: bool,
+    /// True when the user modified settings that haven't been saved yet.
+    pub dirty: bool,
     /// Currently open select dropdown in Settings, if any.
     pub open_dropdown: Option<SettingSelect>,
     /// Vertical scroll offset in 96-dpi pixels for the Settings body.
@@ -388,7 +392,7 @@ impl SettingSelect {
 
     pub fn box_rect(self, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
         let (rx, ry, rw, rh) = self.row_rect(use_periods, canvas_w);
-        (rx + rw - 156, ry + 4, 146, rh - 8)
+        (rx + rw - 160, ry + (rh - 26) / 2, 148, 26)
     }
 }
 
@@ -448,8 +452,13 @@ pub enum Hit {
     Tab(Tab),
     BackupButton(Button),
     BackupReleaseCard,
+    BackupFreeKpi,
+    BackupAccountChip,
+    BackupModeChip,
+    BackupDestChip,
     AccountRow(usize),
     AccountsSyncAll,
+    AccountsOpenDest,
     AddAccount,
     SignInActive,
     LogoutActive,
@@ -500,6 +509,7 @@ pub enum Hit {
     LogsOpenFolder,
     LogsClear,
     Scrollbar,
+    HelpJumpTab(Tab),
     HelpOpenFolder,
 }
 
@@ -530,12 +540,41 @@ impl Footer {
     }
 }
 
-/// Horizontal content bounds `(offset_x, content_width)` at 96 dpi.
+/// Horizontal content bounds `(offset_x, content_width)` at 96 dpi (classic single-view panel).
 /// Centers the content cleanly when the window is wider than `MAX_CONTENT_WIDTH`.
 pub fn content_bounds(canvas_w: i32) -> (i32, i32) {
     let cw = canvas_w.clamp(WIDTH, MAX_CONTENT_WIDTH);
     let ox = ((canvas_w - cw) / 2).max(0);
     (ox, cw)
+}
+
+/// Horizontal content bounds `(offset_x, content_width)` for the desktop window's main pane
+/// (positioned cleanly to the right of the fixed left sidebar).
+pub fn desktop_bounds(canvas_w: i32) -> (i32, i32) {
+    let avail = (canvas_w - SIDEBAR_W).max(WIDTH);
+    let cw = avail.clamp(WIDTH, MAX_CONTENT_WIDTH);
+    let ox = SIDEBAR_W + ((avail - cw) / 2).max(0);
+    (ox, cw)
+}
+
+/// Footer button rectangle inside the desktop main pane (to the right of the sidebar).
+pub fn desktop_button_rect_in(b: Button, footer: Footer, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let buttons = footer.buttons();
+    let n = buttons.len() as i32;
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let w = (cw - 2 * P - 10 * (n - 1)) / n;
+    let h = canvas_h.max(footer.height);
+    let y = h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    let i = buttons.iter().position(|&x| x == b).unwrap_or(0) as i32;
+    (ox + P + i * (w + 10), y, w, 34)
+}
+
+/// Desktop Backup footer button under `(x, y)` at 96 dpi.
+pub fn desktop_button_at_in(x: f64, y: f64, footer: Footer, canvas_w: i32, canvas_h: i32) -> Option<Button> {
+    footer.buttons().into_iter().find(|&b| {
+        let (bx, by, bw, bh) = desktop_button_rect_in(b, footer, canvas_w, canvas_h);
+        x >= bx as f64 && x < (bx + bw) as f64 && y >= by as f64 && y < (by + bh) as f64
+    })
 }
 
 /// Rectangle `(x, y, width, height)` of a button, in pixels at 96 dpi for the default `WIDTH`.
@@ -605,49 +644,49 @@ pub(crate) struct Palette {
 }
 
 pub(crate) const LIGHT: Palette = Palette {
-    bg: [244, 247, 250],
-    footer: [235, 240, 245],
-    line: [224, 224, 224],
+    bg: [244, 247, 246],
+    footer: [249, 251, 250],
+    line: [226, 232, 230],
     card: [255, 255, 255],
-    card_border: [209, 218, 227],
-    text: [27, 27, 27],
-    secondary: [96, 96, 96],
-    track: [214, 214, 214],
-    accent: [0, 95, 184],
+    card_border: [221, 229, 226],
+    text: [20, 26, 23],
+    secondary: [94, 106, 100],
+    track: [222, 229, 226],
+    accent: [16, 118, 72],
     accent_text: [255, 255, 255],
-    accent_btn: [0, 95, 184],
-    accent_btn_hover: [0, 84, 163],
-    btn: [251, 251, 251],
-    btn_hover: [227, 239, 251],
-    btn_border: [172, 185, 198],
-    green: [15, 123, 15],
-    gray: [138, 138, 138],
-    orange: [157, 71, 0],
+    accent_btn: [19, 118, 73],
+    accent_btn_hover: [14, 96, 59],
+    btn: [255, 255, 255],
+    btn_hover: [232, 245, 238],
+    btn_border: [196, 208, 203],
+    green: [16, 128, 67],
+    gray: [134, 144, 139],
+    orange: [176, 82, 0],
     red: [196, 43, 28],
     amber: [160, 88, 0],
 };
 
 pub(crate) const DARK: Palette = Palette {
-    bg: [28, 33, 39],
-    footer: [24, 28, 34],
-    line: [56, 56, 56],
-    card: [39, 46, 54],
-    card_border: [63, 74, 86],
-    text: [255, 255, 255],
-    secondary: [200, 200, 200],
-    track: [72, 72, 72],
-    accent: [96, 205, 255],
+    bg: [20, 24, 29],
+    footer: [16, 20, 25],
+    line: [43, 52, 62],
+    card: [29, 35, 42],
+    card_border: [48, 58, 69],
+    text: [246, 250, 248],
+    secondary: [166, 178, 173],
+    track: [54, 64, 75],
+    accent: [52, 211, 153],
     accent_text: [255, 255, 255],
-    accent_btn: [0, 95, 184],
-    accent_btn_hover: [0, 108, 207],
-    btn: [55, 55, 55],
-    btn_hover: [55, 73, 91],
-    btn_border: [95, 109, 123],
-    green: [108, 203, 95],
-    gray: [150, 150, 150],
-    orange: [252, 160, 70],
-    red: [255, 153, 164],
-    amber: [255, 189, 66],
+    accent_btn: [16, 114, 69],
+    accent_btn_hover: [18, 130, 79],
+    btn: [38, 46, 55],
+    btn_hover: [38, 58, 52],
+    btn_border: [68, 80, 93],
+    green: [74, 222, 128],
+    gray: [136, 148, 144],
+    orange: [251, 146, 60],
+    red: [248, 113, 113],
+    amber: [251, 191, 36],
 };
 
 fn colorref(c: Rgb) -> u32 {
@@ -840,52 +879,56 @@ pub(crate) fn wrapped_text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32
 
 /// Paints the full panel (classic single-view layout, used by examples and tests).
 pub fn paint(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Option<Button>, pulse: f32) {
-    paint_backup_body(l, v, dark, scale, hover, false, pulse, 0, None);
+    paint_backup_body(l, v, dark, scale, hover.map(Hit::BackupButton), pulse, 0, None, None, None);
 }
 
-/// Rectangle `(x, y, w, h)` of a tab pill in the top bar at 96 dpi.
-pub fn tab_rect(tab: Tab, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let tab_w = if cw >= 640 { 72 } else { 64 };
-    let gap = 4;
-    let total = tab_w * 6 + gap * 5;
-    let start_x = ox + cw - P - total;
-    let i = match tab {
-        Tab::Backup => 0,
-        Tab::Accounts => 1,
-        Tab::FreeSpace => 2,
-        Tab::Settings => 3,
-        Tab::Logs => 4,
-        Tab::Help => 5,
+/// Rectangle `(x, y, w, h)` of a navigation item in the left sidebar at 96 dpi.
+pub fn tab_rect(tab: Tab, _canvas_w: i32) -> (i32, i32, i32, i32) {
+    let y = match tab {
+        Tab::Backup => 92,
+        Tab::FreeSpace => 132,
+        Tab::Accounts => 172,
+        Tab::Settings => 244,
+        Tab::Logs => 284,
+        Tab::Help => 324,
     };
-    (start_x + i * (tab_w + gap), 8, tab_w, 28)
+    (12, y, SIDEBAR_W - 24, 36)
 }
 
-const FREE_BASE_Y: i32 = TAB_BAR_H + 62;
+/// Bottom account & status mini-card in the left sidebar at 96 dpi.
+pub fn sidebar_account_rect(canvas_h: i32) -> (i32, i32, i32, i32) {
+    (12, (canvas_h - 74).max(380), SIDEBAR_W - 24, 60)
+}
+
+const FREE_BASE_Y: i32 = TAB_BAR_H + 110;
 const FREE_ACTIVE_H: i32 = 96;
-const FREE_SUM_H: i32 = 96;
-const FREE_GOAL_H: i32 = 40;
-const FREE_ROW_H: i32 = 46;
+const FREE_SUM_H: i32 = 104;
+const FREE_GOAL_H: i32 = 54;
+const FREE_ROW_H: i32 = 54;
 
 fn free_active_offset(has_active_release: bool) -> i32 {
     if has_active_release { FREE_ACTIVE_H + 10 } else { 0 }
 }
 
 fn free_goal_y(has_active_release: bool) -> i32 {
-    FREE_BASE_Y + free_active_offset(has_active_release) + FREE_SUM_H + 10
+    FREE_BASE_Y + free_active_offset(has_active_release) + FREE_SUM_H + 28
 }
 
 fn free_list_y(has_active_release: bool) -> i32 {
     free_goal_y(has_active_release) + FREE_GOAL_H + 10
 }
 
+fn free_hist_card_y(has_active_release: bool, presets_len: usize) -> i32 {
+    free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 36
+}
+
 pub fn free_content_bottom_with(has_active_release: bool, presets_len: usize, hist_count: usize) -> i32 {
-    let list_bottom = free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 14;
+    let list_bottom = free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 16;
     let hist = hist_count.min(MAX_FREE_HISTORY);
     if hist > 0 {
-        list_bottom + 30 + hist as i32 * 30 + 10 + 38
+        free_hist_card_y(has_active_release, presets_len) + 34 + hist as i32 * 34 + 12 + 52
     } else {
-        list_bottom + 42
+        list_bottom + 54
     }
 }
 
@@ -913,7 +956,7 @@ pub fn scrollbar_track_rect(
     canvas_w: i32,
     canvas_h: i32,
 ) -> Option<(i32, i32, i32, i32)> {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let footer_y = canvas_h - FOOTER_HEIGHT;
     match tab {
         Tab::Settings if settings_max_scroll(settings.use_periods, canvas_h) > 0 => {
@@ -930,39 +973,63 @@ pub fn scrollbar_track_rect(
     }
 }
 
-pub fn backup_release_card_rect(footer: Footer, canvas_w: i32, canvas_h: i32) -> Option<(i32, i32, i32, i32)> {
+pub fn top_account_chip_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + cw - P - 210, 11, 210, 30)
+}
+
+pub fn top_mode_chip_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + cw - P - 428, 11, 208, 30)
+}
+
+pub fn backup_kpi_rect(idx: i32, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let usable = cw - 2 * P;
+    let gap = 12;
+    let w = (usable - 2 * gap) / 3;
+    let x = ox + P + idx * (w + gap);
+    let final_w = if idx == 2 { usable - 2 * (w + gap) } else { w };
+    (x, TAB_BAR_H + 62, final_w, 106)
+}
+
+pub fn backup_release_card_rect(footer: Footer, canvas_w: i32, _canvas_h: i32) -> Option<(i32, i32, i32, i32)> {
     if footer.height <= HEIGHT {
         return None;
     }
-    let min_h = footer.height + TAB_BAR_H;
-    let eff_h = canvas_h.max(min_h);
-    let extra_v = (eff_h - min_h).max(0);
-    let oy = TAB_BAR_H + (extra_v / 3).min(72);
-    let (ox, cw) = content_bounds(canvas_w);
-    Some((ox + P, oy + RELEASE_Y, cw - 2 * P, RELEASE_HEIGHT))
+    let (ox, cw) = desktop_bounds(canvas_w);
+    Some((ox + P, TAB_BAR_H + 392, cw - 2 * P, RELEASE_HEIGHT))
+}
+
+pub fn backup_dest_card_rect(footer: Footer, canvas_w: i32, _canvas_h: i32) -> Option<(i32, i32, i32, i32)> {
+    if footer.height > HEIGHT {
+        return None;
+    }
+    let (ox, cw) = desktop_bounds(canvas_w);
+    Some((ox + P, TAB_BAR_H + 392, cw - 2 * P, 58))
 }
 
 pub fn free_active_open_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + cw - P - 124, FREE_BASE_Y + 8, 112, 24)
 }
 
 pub fn free_active_pause_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + cw - P - 214, FREE_BASE_Y + 8, 84, 24)
 }
 
 pub fn free_quick_goal_rect(has_active: bool, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, _) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let gy = free_goal_y(has_active);
-    let x0 = ox + P + 98;
-    (x0 + idx as i32 * 64, gy + 8, 58, 24)
+    let x0 = ox + cw - P - 306;
+    (x0 + idx as i32 * 64, gy + 14, 58, 26)
 }
 
 pub fn free_quick_order_rect(has_active: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let gy = free_goal_y(has_active);
-    (ox + cw - P - 108, gy + 8, 96, 24)
+    (ox + cw - P - 112, gy + 14, 100, 26)
 }
 
 const DROPDOWN_ITEM_H: i32 = 28;
@@ -1024,7 +1091,7 @@ pub fn settings_dropdown_option_rect(
 }
 
 pub fn free_row_rect_with(has_active: bool, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + P, free_list_y(has_active) + 2 + idx as i32 * FREE_ROW_H, cw - 2 * P, FREE_ROW_H)
 }
 
@@ -1033,16 +1100,16 @@ pub fn free_row_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
 }
 
 pub fn free_icloud_btn_rect(has_active: bool, presets_len: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let card_y = free_list_y(has_active) + presets_len as i32 * FREE_ROW_H + 14;
-    (ox + cw - P - 122, card_y + 4, 110, 22)
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let card_y = free_hist_card_y(has_active, presets_len);
+    (ox + cw - P - 126, card_y + 6, 114, 24)
 }
 
 pub fn free_restore_btn_rect_with(has_active: bool, presets_len: usize, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let card_y = free_list_y(has_active) + presets_len as i32 * FREE_ROW_H + 14;
-    let row_y = card_y + 28 + idx as i32 * 30;
-    (ox + cw - P - 102, row_y + 2, 90, 24)
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let card_y = free_hist_card_y(has_active, presets_len);
+    let row_y = card_y + 34 + idx as i32 * 34;
+    (ox + cw - P - 104, row_y + 4, 92, 26)
 }
 
 pub fn free_restore_btn_rect(presets_len: usize, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
@@ -1050,33 +1117,41 @@ pub fn free_restore_btn_rect(presets_len: usize, idx: usize, canvas_w: i32) -> (
 }
 
 pub fn free_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let w = (cw - 2 * P - 24) / 4;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
-    (ox + P + idx * (w + 8), y, w, 32)
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    (ox + P + idx * (w + 8), y, w, 34)
+}
+
+pub fn accounts_open_dest_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + cw - P - 92, TAB_BAR_H + 78, 80, 26)
 }
 
 pub fn accounts_sync_all_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let w = 144;
-    (ox + cw - P - w, TAB_BAR_H + 14, w, 26)
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + P, TAB_BAR_H + 126, cw - 2 * P, 48)
 }
 
-const SET_SYNC_Y: i32 = TAB_BAR_H + 62;
-const SET_ROW_H: i32 = 34;
-const SET_SCOPE_Y: i32 = SET_SYNC_Y + SET_ROW_H * 4 + 12;
+const SET_SYNC_Y: i32 = TAB_BAR_H + 80;
+const SET_ROW_H: i32 = 46;
+const SET_SCOPE_Y: i32 = SET_SYNC_Y + SET_ROW_H * 4 + 34;
+
+fn settings_scope_card_h(use_periods: bool) -> i32 {
+    if use_periods { 200 } else { 70 }
+}
 
 fn settings_storage_card_y(use_periods: bool) -> i32 {
-    SET_SCOPE_Y + if use_periods { 184 } else { 48 } + 10
+    SET_SCOPE_Y + settings_scope_card_h(use_periods) + 34
 }
 
 fn settings_app_card_y(use_periods: bool) -> i32 {
-    settings_storage_card_y(use_periods) + SET_ROW_H * 5 + 14
+    settings_storage_card_y(use_periods) + SET_ROW_H * 5 + 34
 }
 
 /// Total scrollable content height of Settings tab at 96 dpi.
 pub fn settings_content_bottom(use_periods: bool) -> i32 {
-    settings_app_card_y(use_periods) + SET_ROW_H * 5 + 20
+    settings_app_card_y(use_periods) + SET_ROW_H * 5 + 24
 }
 
 pub fn settings_max_scroll(use_periods: bool, canvas_h: i32) -> i32 {
@@ -1085,84 +1160,83 @@ pub fn settings_max_scroll(use_periods: bool, canvas_h: i32) -> i32 {
 }
 
 pub fn settings_sync_row_rect(row: i32, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + P, SET_SYNC_Y + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
 }
 
 pub fn settings_storage_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + P, settings_storage_card_y(use_periods) + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
 }
 
 pub fn settings_scope_pill_rect(periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let pill_w = 104;
-    let gap = 6;
-    let total = pill_w * 2 + gap;
-    let start_x = ox + cw - P - 12 - total;
-    let i = i32::from(periods);
-    (start_x + i * (pill_w + gap), SET_SCOPE_Y + 10, pill_w, 26)
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let inner_w = cw - 2 * P - 24;
+    let gap = 10;
+    let card_w = (inner_w - gap) / 2;
+    let x0 = ox + P + 12 + i32::from(periods) * (card_w + gap);
+    (x0, SET_SCOPE_Y + 10, card_w, 50)
 }
 
 pub fn settings_periods_input_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    (ox + P + 12, SET_SCOPE_Y + 44, cw - 2 * P - 24, 28)
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + P + 12, SET_SCOPE_Y + 68, cw - 2 * P - 24, 28)
 }
 
 pub fn settings_period_quick_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let inner_w = cw - 2 * P - 24;
     let w = (inner_w - 18) / 4;
-    (ox + P + 12 + idx as i32 * (w + 6), SET_SCOPE_Y + 148, w, 24)
+    (ox + P + 12 + idx as i32 * (w + 6), SET_SCOPE_Y + 164, w, 24)
 }
 
 pub fn settings_check_now_rect(has_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     if has_periods {
         let w = 112;
-        (ox + cw - P - 12 - w, SET_SCOPE_Y + 93, w, 20)
+        (ox + cw - P - 12 - w, SET_SCOPE_Y + 116, w, 20)
     } else {
         let w = 136;
-        (ox + cw - P - 12 - w, SET_SCOPE_Y + 100, w, 28)
+        (ox + cw - P - 12 - w, SET_SCOPE_Y + 120, w, 28)
     }
 }
 
 pub fn settings_back_years_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, _) = content_bounds(canvas_w);
-    (ox + P + 12, SET_SCOPE_Y + 93, 86, 20)
+    let (ox, _) = desktop_bounds(canvas_w);
+    (ox + P + 12, SET_SCOPE_Y + 116, 86, 20)
 }
 
 pub fn settings_year_chip_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let inner_w = cw - 2 * P - 24;
     let cols = 4;
     let w = (inner_w - 6 * (cols - 1)) / cols;
     let (r, c) = (idx as i32 / cols, idx as i32 % cols);
-    (ox + P + 12 + c * (w + 6), SET_SCOPE_Y + 118 + r * 30, w, 26)
+    (ox + P + 12 + c * (w + 6), SET_SCOPE_Y + 140 + r * 28, w, 25)
 }
 
 pub fn settings_month_chip_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let inner_w = cw - 2 * P - 24;
     let cols = 6;
     let w = (inner_w - 5 * (cols - 1)) / cols;
     let (r, c) = (idx as i32 / cols, idx as i32 % cols);
-    (ox + P + 12 + c * (w + 5), SET_SCOPE_Y + 118 + r * 30, w, 26)
+    (ox + P + 12 + c * (w + 5), SET_SCOPE_Y + 140 + r * 28, w, 25)
 }
 
 pub fn settings_app_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + P, settings_app_card_y(use_periods) + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
 }
 
 pub fn settings_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let w = (cw - 2 * P - 8) / 2;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
-    (ox + P + idx * (w + 8), y, w, 32)
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    (ox + P + idx * (w + 8), y, w, 34)
 }
 
-const LOGS_CARD_TOP: i32 = TAB_BAR_H + 66;
+const LOGS_CARD_TOP: i32 = TAB_BAR_H + 80;
 const LOGS_LINE_H: i32 = 17;
 
 /// Number of log lines that fit vertically in the Logs card at 96 dpi.
@@ -1173,8 +1247,8 @@ pub fn logs_visible_lines(canvas_h: i32) -> usize {
 
 /// Rectangle `(x, y, w, h)` of a log source pill (`App` / `iCloud`) at 96 dpi.
 pub fn logs_source_rect(source: LogSource, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
-    let pill_w = 68;
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let pill_w = 72;
     let gap = 6;
     let total = pill_w * 2 + gap;
     let start_x = ox + cw - P - total;
@@ -1187,36 +1261,48 @@ pub fn logs_source_rect(source: LogSource, canvas_w: i32) -> (i32, i32, i32, i32
 
 /// Rectangle `(x, y, w, h)` of a footer button in the Logs tab (5 buttons) at 96 dpi.
 pub fn logs_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let w = (cw - 2 * P - 32) / 5;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
-    (ox + P + idx * (w + 8), y, w, 32)
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    (ox + P + idx * (w + 8), y, w, 34)
 }
 
 const MAX_ACCOUNT_ROWS: usize = 6;
-const ACCOUNT_ROW_H: i32 = 40;
-const ACCOUNTS_LIST_Y: i32 = TAB_BAR_H + 132;
+const ACCOUNT_ROW_H: i32 = 46;
+const ACCOUNTS_LIST_Y: i32 = TAB_BAR_H + 202;
 
 /// Rectangle `(x, y, w, h)` of an account row in the Accounts tab at 96 dpi.
 pub fn account_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     (ox + P, ACCOUNTS_LIST_Y + 2 + index as i32 * ACCOUNT_ROW_H, cw - 2 * P, ACCOUNT_ROW_H)
 }
 
 /// Rectangle `(x, y, w, h)` of a footer button in the Accounts tab at 96 dpi.
 pub fn accounts_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let w = (cw - 2 * P - 16) / 3;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
-    (ox + P + idx * (w + 8), y, w, 32)
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    (ox + P + idx * (w + 8), y, w, 34)
+}
+
+pub const HELP_TABS: [(Tab, T); 4] = [
+    (Tab::Accounts, T::AyudaPaso1),
+    (Tab::Backup, T::AyudaPaso2),
+    (Tab::Settings, T::AyudaPaso3),
+    (Tab::FreeSpace, T::AyudaPaso4),
+];
+
+pub fn help_step_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + P + 8, TAB_BAR_H + 158 + index as i32 * 48, cw - 2 * P - 16, 44)
 }
 
 /// Rectangle `(x, y, w, h)` of the footer button in the Help tab at 96 dpi.
 pub fn help_footer_rect(canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let w = 180.min(cw - 2 * P);
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
-    (ox + cw - P - w, y, w, 32)
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
+    (ox + cw - P - w, y, w, 34)
 }
 
 fn in_rect(x: f64, y: f64, (rx, ry, rw, rh): (i32, i32, i32, i32)) -> bool {
@@ -1242,6 +1328,12 @@ pub fn hit_at(
         if in_rect(x, y, tab_rect(t_item, canvas_w)) {
             return Some(Hit::Tab(t_item));
         }
+    }
+    if in_rect(x, y, sidebar_account_rect(canvas_h)) || in_rect(x, y, top_account_chip_rect(canvas_w)) {
+        return Some(Hit::BackupAccountChip);
+    }
+    if in_rect(x, y, top_mode_chip_rect(canvas_w)) {
+        return Some(Hit::BackupModeChip);
     }
     if tab == Tab::Settings {
         if let Some(sel) = settings.open_dropdown {
@@ -1284,17 +1376,28 @@ pub fn hit_at(
     }
     match tab {
         Tab::Backup => {
-            if let Some(b) = button_at_in(x, y, footer, canvas_w, canvas_h) {
+            if let Some(b) = desktop_button_at_in(x, y, footer, canvas_w, canvas_h) {
                 return Some(Hit::BackupButton(b));
+            }
+            if in_rect(x, y, backup_kpi_rect(2, canvas_w)) {
+                return Some(Hit::BackupFreeKpi);
             }
             if let Some(rc) = backup_release_card_rect(footer, canvas_w, canvas_h) {
                 if in_rect(x, y, rc) {
                     return Some(Hit::BackupReleaseCard);
                 }
             }
+            if let Some(dc) = backup_dest_card_rect(footer, canvas_w, canvas_h) {
+                if in_rect(x, y, dc) {
+                    return Some(Hit::BackupDestChip);
+                }
+            }
             None
         }
         Tab::Accounts => {
+            if in_rect(x, y, accounts_open_dest_rect(canvas_w)) {
+                return Some(Hit::AccountsOpenDest);
+            }
             if in_rect(x, y, accounts_sync_all_rect(canvas_w)) {
                 return Some(Hit::AccountsSyncAll);
             }
@@ -1481,11 +1584,21 @@ pub fn hit_at(
             }
             None
         }
-        Tab::Help => in_rect(x, y, help_footer_rect(canvas_w, canvas_h)).then_some(Hit::HelpOpenFolder),
+        Tab::Help => {
+            if in_rect(x, y, help_footer_rect(canvas_w, canvas_h)) {
+                return Some(Hit::HelpOpenFolder);
+            }
+            for (idx, (target_tab, _)) in HELP_TABS.iter().enumerate() {
+                if in_rect(x, y, help_step_row_rect(idx, canvas_w)) {
+                    return Some(Hit::HelpJumpTab(*target_tab));
+                }
+            }
+            None
+        }
     }
 }
 
-/// Paints the full tabbed main desktop window.
+/// Paints the full desktop window with Left Sidebar navigation and Top Context Header Bar.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_window(
     l: &mut Canvas,
@@ -1501,64 +1614,180 @@ pub fn paint_window(
     pulse: f32,
 ) {
     match tab {
-        Tab::Backup => {
-            let btn_hover = match hover {
-                Some(Hit::BackupButton(b)) => Some(b),
-                _ => None,
-            };
-            let card_hover = hover == Some(Hit::BackupReleaseCard);
-            paint_backup_body(l, v, dark, scale, btn_hover, card_hover, pulse, TAB_BAR_H, accounts.active.as_deref());
-        }
+        Tab::Backup => paint_backup_body(l, v, dark, scale, hover, pulse, TAB_BAR_H, Some(accounts), Some(settings), Some(free)),
         Tab::Accounts => paint_accounts_body(l, accounts, dark, scale, hover),
         Tab::FreeSpace => paint_free_body(l, free, dark, scale, hover, pulse),
         Tab::Settings => paint_settings_body(l, settings, dark, scale, hover),
         Tab::Logs => paint_logs_body(l, logs, dark, scale, hover),
         Tab::Help => paint_help_body(l, dark, scale, hover),
     }
-    paint_tab_bar(l, tab, dark, scale, hover);
+    paint_shell(l, tab, v, accounts, free, settings, dark, scale, hover, pulse);
 }
 
-fn paint_tab_bar(l: &mut Canvas, active_tab: Tab, dark: bool, scale: f32, hover: Option<Hit>) {
+#[allow(clippy::too_many_arguments)]
+fn paint_shell(
+    l: &mut Canvas,
+    active_tab: Tab,
+    v: &View,
+    accounts: &AccountsView,
+    free: &FreeSpaceView,
+    settings: &SettingsView,
+    dark: bool,
+    scale: f32,
+    hover: Option<Hit>,
+    pulse: f32,
+) {
     let p = if dark { &DARK } else { &LIGHT };
     let e = |x: i32| x as f32 * scale;
-    let w = l.width as f32;
+    let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
-    let (ox, _) = content_bounds(canvas_w);
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, _) = desktop_bounds(canvas_w);
+    let sw = e(SIDEBAR_W);
+    let settings_dirty = settings.dirty && !settings.saved_flash;
 
-    l.box_fill(0.0, 0.0, w, e(TAB_BAR_H), 0.0, p.footer, 1.0);
-    l.box_fill(0.0, e(TAB_BAR_H) - scale.round().max(1.0), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+    // 1. Top Header Bar (to the right of the sidebar, cleanly clipping scrolled content).
+    l.box_fill(sw, 0.0, w - sw, e(TAB_BAR_H), 0.0, p.footer, 1.0);
+    l.box_fill(sw, e(TAB_BAR_H) - scale.round().max(1.0), w - sw, scale.round().max(1.0), 0.0, p.line, 1.0);
 
-    let side = e(20).round() as i32;
+    // Live health status pill on left of Top Header Bar.
+    let ind_color = match v.indicator {
+        Indicator::Live => p.green,
+        Indicator::UpToDate | Indicator::Waiting => p.green,
+        Indicator::Paused | Indicator::SignIn | Indicator::Attention => p.orange,
+        Indicator::Error => p.red,
+    };
+    let f_sm_b = Font::new(e(12), true);
+    let status_lbl = v.indicator.text();
+    let status_w = (text_width(l.dc, &f_sm_b, status_lbl) + e(34)).max(e(92));
+    l.box_fill(e(ox + P), e(12), status_w, e(28), e(14), ind_color, if dark { 0.16 } else { 0.11 });
+    let dot_cx = e(ox + P + 14);
+    let dot_cy = e(26);
+    if v.indicator.pulses() {
+        let radius = e(4) + e(5) * pulse;
+        l.box_fill(dot_cx - radius, dot_cy - radius, radius * 2.0, radius * 2.0, radius, ind_color, 0.35 * (1.0 - pulse));
+    }
+    l.box_fill(dot_cx - e(4), dot_cy - e(4), e(8), e(8), e(4), ind_color, 1.0);
+
+    // Active Sync Mode chip + Account profile chip on right of Top Header Bar.
+    let (mx, my, mw, mh) = top_mode_chip_rect(canvas_w);
+    let mode_hov = hover == Some(Hit::BackupModeChip);
+    l.box_fill(e(mx), e(my), e(mw), e(mh), e(15), if mode_hov { p.accent } else { p.card_border }, 1.0);
+    l.box_fill(e(mx) + 1.0, e(my) + 1.0, e(mw) - 2.0, e(mh) - 2.0, e(14), if mode_hov { p.btn_hover } else { p.card }, 1.0);
+
+    let (ax, ay, aw, ah) = top_account_chip_rect(canvas_w);
+    let acc_hov = hover == Some(Hit::BackupAccountChip);
+    l.box_fill(e(ax), e(ay), e(aw), e(ah), e(15), if acc_hov { p.accent } else { p.card_border }, 1.0);
+    l.box_fill(e(ax) + 1.0, e(ay) + 1.0, e(aw) - 2.0, e(ah) - 2.0, e(14), if acc_hov { p.btn_hover } else { p.card }, 1.0);
+    l.box_fill(e(ax + 4), e(ay + 4), e(22), e(22), e(11), p.accent_btn, 1.0);
+    paint_chevron(l, e(ax + aw - 13), e(ay + ah / 2), 3.0 * scale, false, p.secondary, scale);
+
+    // 2. Fixed Left Sidebar Rail (Donezo / Coinview inspired).
+    l.box_fill(0.0, 0.0, sw, h, 0.0, p.footer, 1.0);
+    l.box_fill(sw - scale.round().max(1.0), 0.0, scale.round().max(1.0), h, 0.0, p.line, 1.0);
+
+    // Brand header badge + app icon.
+    l.box_fill(e(16), e(14), e(32), e(32), e(9), p.accent_btn, if dark { 0.24 } else { 0.14 });
+    let side = e(22).round() as i32;
     let glyph = icon::paint(side as u32, APP);
-    l.image(&glyph, side, e(ox + P).round() as i32, e(12).round() as i32);
+    l.image(&glyph, side, e(21).round() as i32, e(19).round() as i32);
 
+    // Navigation items with left emerald active indicator pill.
     for tab in Tab::ALL {
         let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
         let is_active = tab == active_tab;
         let is_hover = hover == Some(Hit::Tab(tab));
         if is_active {
-            l.box_fill(e(tx), e(ty), e(tw), e(th), e(6), p.accent_btn, 1.0);
+            // Signature Donezo vertical left indicator bar + soft emerald pill background.
+            l.box_fill(0.0, e(ty + 6), e(4), e(th - 12), e(2), p.accent_btn, 1.0);
+            l.box_fill(e(tx), e(ty), e(tw), e(th), e(9), p.accent_btn, if dark { 0.22 } else { 0.12 });
         } else if is_hover {
-            l.box_fill(e(tx), e(ty), e(tw), e(th), e(6), p.btn_border, 1.0);
-            l.box_fill(e(tx) + 1.0, e(ty) + 1.0, e(tw) - 2.0, e(th) - 2.0, e(5), p.btn_hover, 1.0);
+            l.box_fill(e(tx), e(ty), e(tw), e(th), e(9), p.btn_hover, 0.9);
+        }
+        if tab == Tab::FreeSpace && free.all_bytes > 0 {
+            l.box_fill(e(tx + tw - 54), e(ty + 8), e(46), e(20), e(10), p.accent_btn, if is_active { 1.0 } else { 0.16 });
+        }
+        if tab == Tab::Settings && settings_dirty {
+            l.box_fill(e(tx + tw - 16), e(ty + 14), e(8), e(8), e(4), p.orange, 1.0);
         }
     }
 
-    let f_name = Font::new(e(14), true);
-    let f_sm = Font::new(e(12), false);
+    // Bottom Sidebar Account & Status Mini-Card.
+    let (sax, say, saw, sah) = sidebar_account_rect(canvas_h);
+    l.box_fill(e(sax), e(say), e(saw), e(sah), e(11), if acc_hov { p.accent } else { p.card_border }, 1.0);
+    l.box_fill(e(sax) + 1.0, e(say) + 1.0, e(saw) - 2.0, e(sah) - 2.0, e(10), if acc_hov { p.btn_hover } else { p.card }, 1.0);
+    l.box_fill(e(sax + 10), e(say + 14), e(32), e(32), e(16), p.accent_btn, 1.0);
+    l.box_fill(e(sax + 34), e(say + 38), e(10), e(10), e(5), ind_color, 1.0);
+
+    // ---- Shell Text ----
+    let f_brand = Font::new(e(16), true);
+    let f_xs = Font::new(e(10), true);
+    let f_sm = Font::new(e(11), false);
     let f_tab = Font::new(e(13), true);
     let f_tab_norm = Font::new(e(13), false);
+    let f_icon = Font::family(e(15), false, "Segoe MDL2 Assets");
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
-    text(dc, &f_name, "iCopy", p.text, (e(ox + P + 26), e(10), e(60), e(24)), Align::Left);
+
+    // Top bar text.
+    text(dc, &f_sm_b, status_lbl, ind_color, (e(ox + P + 24), e(12), status_w - e(28), e(28)), Align::Left);
+    let mode_lbl = {
+        let sync_part = if !settings.auto_save {
+            t(T::CopiaModoSoloListar).to_string()
+        } else if settings.auto_check {
+            crate::i18n::tf(T::CopiaModoAuto, &[("h", &settings.interval_hours)])
+        } else {
+            t(T::CopiaModoManual).to_string()
+        };
+        let scope_part = if settings.use_periods && !settings.periods_input.trim().is_empty() {
+            crate::i18n::tf(T::CopiaAlcancePeriodos, &[("p", &settings.periods_input.trim())])
+        } else {
+            t(T::CopiaAlcanceTodo).to_string()
+        };
+        format!("{sync_part} · {scope_part}")
+    };
+    text(dc, &f_sm, &mode_lbl, p.secondary, (e(mx + 12), e(my), e(mw - 24), e(mh)), Align::Center);
+
+    let acc_lbl = accounts.active.as_deref().unwrap_or_else(|| t(T::BotIniciarSesion));
+    let initial: String = acc_lbl.chars().next().unwrap_or('i').to_uppercase().collect();
+    text(dc, &f_sm_b, &initial, [255, 255, 255], (e(ax + 4), e(ay + 4), e(22), e(22)), Align::Center);
+    text(dc, &f_sm_b, acc_lbl, p.text, (e(ax + 32), e(ay), e(aw - 52), e(ah)), Align::Left);
+
+    // Sidebar brand & section headers.
+    text(dc, &f_brand, "iCopy", p.text, (e(56), e(13), e(80), e(20)), Align::Left);
     let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
-    text(dc, &f_sm, &ver, p.secondary, (e(ox + P + 74), e(11), e(60), e(22)), Align::Left);
+    text(dc, &f_sm, &ver, p.secondary, (e(56), e(33), e(80), e(14)), Align::Left);
+
+    text(dc, &f_xs, t(T::NavSecPrincipal), p.secondary, (e(20), e(70), e(SIDEBAR_W - 32), e(16)), Align::Left);
+    text(dc, &f_xs, t(T::NavSecSistema), p.secondary, (e(20), e(222), e(SIDEBAR_W - 32), e(16)), Align::Left);
+
     for tab in Tab::ALL {
         let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
         let is_active = tab == active_tab;
-        let (font, color) = if is_active { (&f_tab, p.accent_text) } else { (&f_tab_norm, p.text) };
-        text(dc, font, tab.label(), color, (e(tx), e(ty), e(tw), e(th)), Align::Center);
+        let glyph_ch = match tab {
+            Tab::Backup => "\u{E753}",
+            Tab::FreeSpace => "\u{E74D}",
+            Tab::Accounts => "\u{E77B}",
+            Tab::Settings => "\u{E713}",
+            Tab::Logs => "\u{E9D5}",
+            Tab::Help => "\u{E897}",
+        };
+        let (font, color) = if is_active { (&f_tab, p.accent) } else { (&f_tab_norm, p.text) };
+        let icon_col = if is_active { p.accent } else { p.secondary };
+        text(dc, &f_icon, glyph_ch, icon_col, (e(tx + 10), e(ty), e(22), e(th)), Align::Center);
+        let lbl_w = if tab == Tab::FreeSpace && free.all_bytes > 0 { tw - 94 } else { tw - 44 };
+        text(dc, font, tab.label(), color, (e(tx + 38), e(ty), e(lbl_w), e(th)), Align::Left);
+        if tab == Tab::FreeSpace && free.all_bytes > 0 {
+            let b_txt = crate::tray::panel::bytes_dec(free.all_bytes);
+            let b_col = if is_active { [255, 255, 255] } else { p.accent };
+            text(dc, &f_xs, &b_txt, b_col, (e(tx + tw - 54), e(ty + 8), e(46), e(20)), Align::Center);
+        }
     }
+
+    // Sidebar bottom account mini-card text.
+    text(dc, &f_tab, &initial, [255, 255, 255], (e(sax + 10), e(say + 14), e(32), e(32)), Align::Center);
+    text(dc, &f_sm_b, acc_lbl, p.text, (e(sax + 48), e(say + 12), e(saw - 56), e(18)), Align::Left);
+    text(dc, &f_sm, status_lbl, p.secondary, (e(sax + 48), e(say + 32), e(saw - 56), e(16)), Align::Left);
 }
 
 fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scale: f32, hover: Option<Hit>) {
@@ -1567,7 +1796,7 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let left_x = e(ox + P);
     let usable_w = e(cw - 2 * P);
     let footer_y = canvas_h - FOOTER_HEIGHT;
@@ -1576,22 +1805,30 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
     l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
     l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
 
-    // Sync all accounts toggle pill.
-    let (sax, say, saw, sah) = accounts_sync_all_rect(canvas_w);
-    let sa_hover = hover == Some(Hit::AccountsSyncAll);
-    let (sa_bg, sa_border) = if accounts.sync_all {
-        (p.accent_btn, p.accent_btn)
-    } else {
-        (if sa_hover { p.btn_hover } else { p.btn }, p.btn_border)
-    };
-    l.box_fill(e(sax), e(say), e(saw), e(sah), e(5), sa_border, 1.0);
-    l.box_fill(e(sax) + 1.0, e(say) + 1.0, e(saw) - 2.0, e(sah) - 2.0, e(4), sa_bg, 1.0);
-
-    // Base destination card.
-    let dest_y = e(TAB_BAR_H + 68);
-    let dest_h = e(48);
+    // Base destination card + inline "Open ↗" button.
+    let dest_y = e(TAB_BAR_H + 66);
+    let dest_h = e(50);
     l.box_fill(left_x, dest_y, usable_w, dest_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, dest_y + 1.0, usable_w - 2.0, dest_h - 2.0, e(7), p.card, 1.0);
+    let (odx, ody, odw, odh) = accounts_open_dest_rect(canvas_w);
+    let od_hover = hover == Some(Hit::AccountsOpenDest);
+    l.box_fill(e(odx), e(ody), e(odw), e(odh), e(5), p.btn_border, 1.0);
+    l.box_fill(e(odx) + 1.0, e(ody) + 1.0, e(odw) - 2.0, e(odh) - 2.0, e(4), if od_hover { p.btn_hover } else { p.btn }, 1.0);
+
+    // Sync all accounts mode card with toggle switch + plain-language explanation.
+    let (sax, say, saw, sah) = accounts_sync_all_rect(canvas_w);
+    let sa_hover = hover == Some(Hit::AccountsSyncAll);
+    l.box_fill(e(sax), e(say), e(saw), e(sah), e(8), p.card_border, 1.0);
+    l.box_fill(
+        e(sax) + 1.0,
+        e(say) + 1.0,
+        e(saw) - 2.0,
+        e(sah) - 2.0,
+        e(7),
+        if sa_hover { p.btn_hover } else { p.card },
+        1.0,
+    );
+    paint_toggle_switch(l, p, scale, e(sax + saw - 52), e(say + 14), accounts.sync_all, sa_hover);
 
     // Accounts list card.
     let shown = accounts.accounts.len().min(MAX_ACCOUNT_ROWS);
@@ -1599,13 +1836,28 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
     let list_y = e(ACCOUNTS_LIST_Y);
     l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, list_y + 1.0, usable_w - 2.0, list_h - 2.0, e(7), p.card, 1.0);
-    for i in 0..shown {
+    for (i, acc) in accounts.accounts.iter().take(shown).enumerate() {
         let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
-        if hover == Some(Hit::AccountRow(i)) {
+        let is_active = accounts.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(acc));
+        let is_hover = hover == Some(Hit::AccountRow(i));
+        if is_hover && !is_active {
             l.box_fill(e(rx) + 2.0, e(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
         }
         if i > 0 {
             l.box_fill(left_x + e(12), e(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+        // Avatar circle.
+        let av_col = if is_active { p.accent_btn } else { p.track };
+        l.box_fill(e(rx + 12), e(ry + 10), e(26), e(26), e(13), av_col, 1.0);
+        // Right action/status pill.
+        let (px_b, py_b, pw_b, ph_b) = (rx + rw - 92, ry + 10, 80, 26);
+        if is_active {
+            l.box_fill(e(px_b), e(py_b), e(pw_b), e(ph_b), e(13), p.green, if dark { 0.25 } else { 0.14 });
+            l.box_fill(e(px_b + 10), e(py_b + 10), e(6), e(6), e(3), p.green, 1.0);
+        } else {
+            let b_col = if is_hover { p.accent } else { p.btn_border };
+            l.box_fill(e(px_b), e(py_b), e(pw_b), e(ph_b), e(6), b_col, 1.0);
+            l.box_fill(e(px_b) + 1.0, e(py_b) + 1.0, e(pw_b) - 2.0, e(ph_b) - 2.0, e(5), if is_hover { p.btn_hover } else { p.btn }, 1.0);
         }
     }
 
@@ -1627,20 +1879,24 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
 
     let f_title = Font::new(e(18), true);
     let f_sm = Font::new(e(12), false);
+    let f_sm_b = Font::new(e(12), true);
     let f_norm = Font::new(e(13), false);
     let f_bold = Font::new(e(13), true);
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
 
-    text(dc, &f_title, t(T::CuentasTitulo), p.text, (left_x, e(TAB_BAR_H + 14), usable_w - e(156), e(28)), Align::Left);
-    text(dc, &f_sm, t(T::CuentasSub), p.secondary, (left_x, e(TAB_BAR_H + 42), usable_w, e(18)), Align::Left);
-    let sa_color = if accounts.sync_all { p.accent_text } else { p.text };
-    let sa_font = if accounts.sync_all { &f_bold } else { &f_sm };
-    text(dc, sa_font, t(T::CuentasSyncTodas), sa_color, (e(sax), e(say), e(saw), e(sah)), Align::Center);
+    text(dc, &f_title, t(T::CuentasTitulo), p.text, (left_x, e(TAB_BAR_H + 10), usable_w, e(26)), Align::Left);
+    text(dc, &f_sm, t(T::CuentasSub), p.secondary, (left_x, e(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
 
-    text(dc, &f_sm, t(T::CuentasDestino), p.secondary, (left_x + e(12), dest_y + e(6), usable_w - e(24), e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::CuentasDestino), p.secondary, (left_x + e(12), dest_y + e(6), usable_w - e(114), e(16)), Align::Left);
     let dest_str = accounts.base_dest.as_deref().unwrap_or_else(|| t(T::CuentasSinDestino));
-    text(dc, &f_norm, dest_str, p.text, (left_x + e(12), dest_y + e(24), usable_w - e(24), e(18)), Align::Left);
+    text(dc, &f_norm, dest_str, p.text, (left_x + e(12), dest_y + e(25), usable_w - e(114), e(18)), Align::Left);
+    text(dc, &f_sm_b, t(T::CopiaAbrir), p.accent, (e(odx), e(ody), e(odw), e(odh)), Align::Center);
+
+    text(dc, &f_bold, t(T::CuentasSyncTodas), p.text, (e(sax + 12), e(say + 6), e(saw - 76), e(18)), Align::Left);
+    text(dc, &f_sm, t(T::CuentasSyncTodasDesc), p.secondary, (e(sax + 12), e(say + 25), e(saw - 76), e(16)), Align::Left);
+
+    text(dc, &f_sm_b, t(T::CuentasSecLista), p.accent, (left_x + e(2), e(ACCOUNTS_LIST_Y - 20), usable_w, e(16)), Align::Left);
 
     if shown == 0 {
         text(dc, &f_norm, t(T::CuentasVacio), p.secondary, (left_x + e(12), list_y + e(2), usable_w - e(24), e(ACCOUNT_ROW_H)), Align::Left);
@@ -1648,11 +1904,17 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
         for (i, acc) in accounts.accounts.iter().take(shown).enumerate() {
             let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
             let is_active = accounts.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(acc));
-            let badge = if is_active { t(T::CuentasActiva) } else { t(T::CuentasUsar) };
-            let badge_color = if is_active { p.green } else { p.accent };
+            let initial: String = acc.chars().next().unwrap_or('i').to_uppercase().collect();
+            let av_text_col = if is_active { [255, 255, 255] } else { p.text };
+            text(dc, &f_bold, &initial, av_text_col, (e(rx + 12), e(ry + 10), e(26), e(26)), Align::Center);
             let font = if is_active { &f_bold } else { &f_norm };
-            text(dc, font, acc, p.text, (e(rx + 12), e(ry), e(rw - 96), e(rh)), Align::Left);
-            text(dc, &f_bold, badge, badge_color, (e(rx + rw - 84), e(ry), e(72), e(rh)), Align::Right);
+            text(dc, font, acc, p.text, (e(rx + 48), e(ry), e(rw - 148), e(rh)), Align::Left);
+            let (px_b, py_b, pw_b, ph_b) = (rx + rw - 92, ry + 10, 80, 26);
+            if is_active {
+                text(dc, &f_sm_b, t(T::CuentasActiva), p.green, (e(px_b + 18), e(py_b), e(pw_b - 22), e(ph_b)), Align::Center);
+            } else {
+                text(dc, &f_sm_b, t(T::CuentasUsar), p.accent, (e(px_b), e(py_b), e(pw_b), e(ph_b)), Align::Center);
+            }
         }
     }
 
@@ -1696,7 +1958,7 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let left_x = e(ox + P);
     let usable_w = e(cw - 2 * P);
     let footer_y = canvas_h - FOOTER_HEIGHT;
@@ -1708,6 +1970,26 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
     let fy = |y: i32| e(y - sc);
 
     l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+
+    // Active account pill badge in top-right header.
+    if fr.active_account.is_some() {
+        let pill_w = e(220);
+        let pill_x = left_x + usable_w - pill_w;
+        let pill_y = fy(TAB_BAR_H + 10);
+        l.box_fill(pill_x, pill_y, pill_w, e(24), e(12), p.card_border, 0.9);
+        l.box_fill(pill_x + 1.0, pill_y + 1.0, pill_w - 2.0, e(22), e(11), p.card, 1.0);
+    }
+
+    // 3-step reassuring onboarding strip so users see nothing deletes immediately on click.
+    let strip_y = fy(TAB_BAR_H + 58);
+    let step_gap = e(8);
+    let step_w = (usable_w - 2.0 * step_gap) / 3.0;
+    for i in 0..3 {
+        let sx = left_x + i as f32 * (step_w + step_gap);
+        l.box_fill(sx, strip_y, step_w, e(26), e(13), p.card_border, 0.85);
+        l.box_fill(sx + 1.0, strip_y + 1.0, step_w - 2.0, e(24), e(12), p.card, 1.0);
+        l.box_fill(sx + e(5), strip_y + e(4), e(18), e(18), e(9), p.accent_btn, 0.9);
+    }
 
     // Optional live/recent release progress banner at top of Free up tab.
     let act_color = fr.active_release.as_ref().map(|lv| match lv.tone {
@@ -1721,42 +2003,43 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
         let border = if lv.tone == ReleaseTone::Active { col } else { p.card_border };
         l.box_fill(left_x, ay, usable_w, ah, e(8), border, 1.0);
         l.box_fill(left_x + 1.0, ay + 1.0, usable_w - 2.0, ah - 2.0, e(7), p.card, 1.0);
-        let (bx, by, bw) = (left_x + e(12), ay + e(58), usable_w - e(24));
-        l.box_fill(bx, by, bw, e(5), e(2), p.track, 1.0);
+        l.box_fill(left_x + 1.0, ay + e(8), e(4), ah - e(16), e(2), col, 1.0);
+        let (bx, by, bw) = (left_x + e(14), ay + e(58), usable_w - e(26));
+        l.box_fill(bx, by, bw, e(6), e(3), p.track, 1.0);
         match lv.fraction {
-            Some(f) if f > 0.0 => l.box_fill(bx, by, (bw * f as f32).max(e(5)), e(5), e(2), col, 1.0),
+            Some(f) if f > 0.0 => l.box_fill(bx, by, (bw * f as f32).max(e(6)), e(6), e(3), col, 1.0),
             Some(_) => {}
             None => {
                 let seg = bw * 0.3;
                 let x = bx - seg + (bw + seg) * pulse;
                 let (x0, x1) = (x.max(bx), (x + seg).min(bx + bw));
                 if x1 > x0 {
-                    l.box_fill(x0, by, x1 - x0, e(5), e(2), col, 1.0);
+                    l.box_fill(x0, by, x1 - x0, e(6), e(3), col, 1.0);
                 }
             }
         }
         let (ox_b, oy_b, ow_b, oh_b) = free_active_open_rect(canvas_w);
         let open_h = hover == Some(Hit::FreeActiveOpen);
-        l.box_fill(e(ox_b), fy(oy_b), e(ow_b), e(oh_b), e(4), p.accent_btn, 1.0);
+        l.box_fill(e(ox_b), fy(oy_b), e(ow_b), e(oh_b), e(5), p.accent_btn, 1.0);
         l.box_fill(
             e(ox_b) + 1.0,
             fy(oy_b) + 1.0,
             e(ow_b) - 2.0,
             e(oh_b) - 2.0,
-            e(3),
+            e(4),
             if open_h { p.accent_btn_hover } else { p.accent_btn },
             1.0,
         );
         if fr.release_can_pause {
             let (px_b, py_b, pw_b, ph_b) = free_active_pause_rect(canvas_w);
             let pause_h = hover == Some(Hit::FreeActivePause);
-            l.box_fill(e(px_b), fy(py_b), e(pw_b), e(ph_b), e(4), p.btn_border, 1.0);
+            l.box_fill(e(px_b), fy(py_b), e(pw_b), e(ph_b), e(5), p.btn_border, 1.0);
             l.box_fill(
                 e(px_b) + 1.0,
                 fy(py_b) + 1.0,
                 e(pw_b) - 2.0,
                 e(ph_b) - 2.0,
-                e(3),
+                e(4),
                 if pause_h { p.btn_hover } else { p.btn },
                 1.0,
             );
@@ -1769,52 +2052,68 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
     let sum_h = e(FREE_SUM_H);
     l.box_fill(left_x, sum_y, usable_w, sum_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, sum_y + 1.0, usable_w - 2.0, sum_h - 2.0, e(7), p.card, 1.0);
+    let sum_stripe = if fr.verifying.is_some() {
+        p.accent
+    } else if fr.all_items > 0 {
+        p.green
+    } else {
+        p.gray
+    };
+    l.box_fill(left_x + 1.0, sum_y + e(10), e(4), sum_h - e(20), e(2), sum_stripe, 1.0);
     if let Some((vd, vt)) = fr.verifying {
         let frac = if vt > 0 { (vd as f32 / vt as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let (bx, by, bw) = (left_x + e(12), sum_y + e(58), usable_w - e(24));
-        l.box_fill(bx, by, bw, e(6), e(3), p.track, 1.0);
+        let (bx, by, bw) = (left_x + e(14), sum_y + e(60), usable_w - e(26));
+        l.box_fill(bx, by, bw, e(8), e(4), p.track, 1.0);
         if frac > 0.0 {
-            l.box_fill(bx, by, (bw * frac).max(e(6)), e(6), e(3), p.accent, 1.0);
+            l.box_fill(bx, by, (bw * frac).max(e(8)), e(8), e(4), p.accent, 1.0);
         }
     } else {
+        if fr.all_items > 0 {
+            let vp_w = e(156);
+            let vp_x = left_x + usable_w - vp_w - e(12);
+            l.box_fill(vp_x, sum_y + e(10), vp_w, e(22), e(11), p.green, 0.16);
+        }
         let total_b = (fr.videos_bytes + fr.photos_bytes + fr.protected_bytes).max(1) as f32;
-        let (bx, by, bw, bh) = (left_x + e(12), sum_y + e(54), usable_w - e(24), e(7));
-        l.box_fill(bx, by, bw, bh, e(3), p.track, 1.0);
+        let (bx, by, bw, bh) = (left_x + e(14), sum_y + e(58), usable_w - e(26), e(9));
+        l.box_fill(bx, by, bw, bh, e(4), p.track, 1.0);
         if fr.all_bytes > 0 || fr.protected_bytes > 0 {
-            let vw = if fr.videos_bytes > 0 { (bw * (fr.videos_bytes as f32 / total_b)).max(e(4)) } else { 0.0 };
-            let pw = if fr.photos_bytes > 0 { (bw * (fr.photos_bytes as f32 / total_b)).max(e(4)) } else { 0.0 };
+            let vw = if fr.videos_bytes > 0 { (bw * (fr.videos_bytes as f32 / total_b)).max(e(5)) } else { 0.0 };
+            let pw = if fr.photos_bytes > 0 { (bw * (fr.photos_bytes as f32 / total_b)).max(e(5)) } else { 0.0 };
             let used = (vw + pw).min(bw);
             let scale_f = if vw + pw > bw && vw + pw > 0.0 { bw / (vw + pw) } else { 1.0 };
             let (vw, pw) = (vw * scale_f, pw * scale_f);
-            if vw > 0.0 {
-                l.box_fill(bx, by, vw, bh, e(3), p.accent, 1.0);
-            }
             if pw > 0.0 {
-                l.box_fill(bx + vw, by, pw, bh, if vw == 0.0 { e(3) } else { 0.0 }, p.green, 1.0);
+                l.box_fill(bx, by, pw, bh, e(4), p.green, 1.0);
             }
-            if fr.protected_bytes > 0 && used + e(3) < bw {
-                l.box_fill(bx + used, by, bw - used, bh, e(3), p.gray, 0.45);
+            if vw > 0.0 {
+                l.box_fill(bx + pw, by, vw, bh, if pw == 0.0 { e(4) } else { 0.0 }, p.accent, 1.0);
+            }
+            if fr.protected_bytes > 0 && used + e(4) < bw {
+                l.box_fill(bx + used, by, bw - used, bh, e(4), p.gray, 0.45);
             }
         }
-        // Legend color dots.
-        let ly = sum_y + e(73);
-        l.box_fill(left_x + e(12), ly, e(7), e(7), e(3), p.green, 1.0);
-        l.box_fill(left_x + e(176), ly, e(7), e(7), e(3), p.accent, 1.0);
+        // Evenly spaced legend color dots across 3 columns.
+        let col_w = (usable_w - e(28)) / 3.0;
+        let ly = sum_y + e(81);
+        l.box_fill(left_x + e(14), ly, e(8), e(8), e(4), p.green, 1.0);
+        l.box_fill(left_x + e(14) + col_w, ly, e(8), e(8), e(4), p.accent, 1.0);
         if fr.protected_items > 0 {
-            l.box_fill(left_x + e(340), ly, e(7), e(7), e(3), p.gray, 0.8);
+            l.box_fill(left_x + e(14) + 2.0 * col_w, ly, e(8), e(8), e(4), p.gray, 0.85);
         }
     }
 
-    // Quick space-goal bar card.
+    // Two-line explained Quick space-goal bar card.
     let goal_y_i = free_goal_y(has_act);
     l.box_fill(left_x, fy(goal_y_i), usable_w, e(FREE_GOAL_H), e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, fy(goal_y_i) + 1.0, usable_w - 2.0, e(FREE_GOAL_H) - 2.0, e(7), p.card, 1.0);
     for (i, &gb) in FREE_QUICK_GBS.iter().enumerate() {
         let (gx, gy, gw, gh) = free_quick_goal_rect(has_act, i, canvas_w);
         let is_hover = fr.all_bytes > 0 && hover == Some(Hit::FreeQuickGoal(gb));
+        let border = if is_hover { p.accent } else { p.btn_border };
         let bg = if is_hover { p.btn_hover } else { p.btn };
-        l.box_fill(e(gx), fy(gy), e(gw), e(gh), e(12), p.btn_border, if fr.all_bytes > 0 { 1.0 } else { 0.5 });
-        l.box_fill(e(gx) + 1.0, fy(gy) + 1.0, e(gw) - 2.0, e(gh) - 2.0, e(11), bg, if fr.all_bytes > 0 { 1.0 } else { 0.5 });
+        let alpha = if fr.all_bytes > 0 { 1.0 } else { 0.5 };
+        l.box_fill(e(gx), fy(gy), e(gw), e(gh), e(13), border, alpha);
+        l.box_fill(e(gx) + 1.0, fy(gy) + 1.0, e(gw) - 2.0, e(gh) - 2.0, e(12), bg, alpha);
     }
     {
         let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
@@ -1829,33 +2128,70 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
         );
     }
 
-    // Preset options card.
+    // Preset options card with icon badges and right-aligned action pills.
     let list_y_i = free_list_y(has_act);
     let list_h = e(presets.len() as i32 * FREE_ROW_H + 4);
     let list_y = fy(list_y_i);
     l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, list_y + 1.0, usable_w - 2.0, list_h - 2.0, e(7), p.card, 1.0);
+    let preset_has_items = |preset: FreePreset| -> bool {
+        match preset {
+            FreePreset::AllDownloaded => fr.all_items > 0,
+            FreePreset::VideosOnly => fr.videos_count > 0,
+            FreePreset::DownloadedPeriods => fr.periods_items > 0,
+            FreePreset::Keep6Months => fr.keep_6m_items > 0,
+            FreePreset::Keep1Year => fr.keep_1y_items > 0,
+            FreePreset::CustomPeriods | FreePreset::TargetGb { .. } => true,
+        }
+    };
     for (idx, preset) in presets.iter().enumerate() {
         let (rx, ry, rw, rh) = free_row_rect_with(has_act, idx, canvas_w);
-        if hover == Some(Hit::FreePresetRow(*preset)) {
-            l.box_fill(e(rx) + 2.0, fy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        let is_hover = hover == Some(Hit::FreePresetRow(*preset));
+        let has_items = preset_has_items(*preset);
+        if is_hover {
+            l.box_fill(e(rx) + 2.0, fy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.85);
         }
         if idx > 0 {
-            l.box_fill(left_x + e(12), fy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+            l.box_fill(left_x + e(56), fy(ry), usable_w - e(68), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+        // Left 34x34 rounded icon badge.
+        let badge_col = if !has_items {
+            p.gray
+        } else if *preset == FreePreset::AllDownloaded {
+            p.green
+        } else {
+            p.accent
+        };
+        l.box_fill(e(rx + 12), fy(ry + 10), e(34), e(34), e(9), badge_col, if has_items { 0.16 } else { 0.10 });
+        // Right action pill.
+        let pill_w = 132;
+        let (px_p, py_p, pw_p, ph_p) = (rx + rw - pill_w - 12, ry + 14, pill_w, 26);
+        if has_items {
+            let (p_bg, p_border) = if is_hover {
+                (p.accent_btn, p.accent_btn)
+            } else {
+                (p.btn, p.btn_border)
+            };
+            l.box_fill(e(px_p), fy(py_p), e(pw_p), e(ph_p), e(13), p_border, 1.0);
+            l.box_fill(e(px_p) + 1.0, fy(py_p) + 1.0, e(pw_p) - 2.0, e(ph_p) - 2.0, e(12), p_bg, 1.0);
+        } else {
+            l.box_fill(e(px_p), fy(py_p), e(pw_p), e(ph_p), e(13), p.track, 0.5);
         }
     }
 
     // Recent deletions card (up to 5 restorable sessions).
-    let hist_y_i = list_y_i + presets.len() as i32 * FREE_ROW_H + 14;
+    let hist_card_y_i = free_hist_card_y(has_act, presets.len());
     if hist_count > 0 {
-        let hist_h = e(30 + hist_count as i32 * 30);
-        l.box_fill(left_x, fy(hist_y_i), usable_w, hist_h, e(8), p.card_border, 1.0);
-        l.box_fill(left_x + 1.0, fy(hist_y_i) + 1.0, usable_w - 2.0, hist_h - 2.0, e(7), p.card, 1.0);
+        let hist_h = e(34 + hist_count as i32 * 34);
+        l.box_fill(left_x, fy(hist_card_y_i), usable_w, hist_h, e(8), p.card_border, 1.0);
+        l.box_fill(left_x + 1.0, fy(hist_card_y_i) + 1.0, usable_w - 2.0, hist_h - 2.0, e(7), p.card, 1.0);
         let (ix, iy, iw, ih) = free_icloud_btn_rect(has_act, presets.len(), canvas_w);
         let ic_hover = hover == Some(Hit::FreeOpenIcloud);
-        l.box_fill(e(ix), fy(iy), e(iw), e(ih), e(4), p.btn_border, 1.0);
-        l.box_fill(e(ix) + 1.0, fy(iy) + 1.0, e(iw) - 2.0, e(ih) - 2.0, e(3), if ic_hover { p.btn_hover } else { p.btn }, 1.0);
+        l.box_fill(e(ix), fy(iy), e(iw), e(ih), e(5), p.btn_border, 1.0);
+        l.box_fill(e(ix) + 1.0, fy(iy) + 1.0, e(iw) - 2.0, e(ih) - 2.0, e(4), if ic_hover { p.btn_hover } else { p.btn }, 1.0);
         for idx in 0..hist_count {
+            let row_y = hist_card_y_i + 34 + idx as i32 * 34;
+            l.box_fill(left_x + e(12), fy(row_y), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.75);
             let (bx, by, bw, bh) = free_restore_btn_rect_with(has_act, presets.len(), idx, canvas_w);
             let is_conf = fr.confirm_restore == Some(idx);
             let is_hover = hover == Some(Hit::FreeRestore(idx));
@@ -1864,38 +2200,51 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
             } else {
                 (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
             };
-            l.box_fill(e(bx), fy(by), e(bw), e(bh), e(4), border, 1.0);
-            l.box_fill(e(bx) + 1.0, fy(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+            l.box_fill(e(bx), fy(by), e(bw), e(bh), e(5), border, 1.0);
+            l.box_fill(e(bx) + 1.0, fy(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(4), bg, 1.0);
         }
     }
 
+    let f_hero = Font::new(e(20), true);
     let f_title = Font::new(e(18), true);
     let f_h = Font::new(e(15), true);
     let f_sm = Font::new(e(12), false);
     let f_sm_b = Font::new(e(12), true);
     let f_norm = Font::new(e(13), false);
     let f_bold = Font::new(e(13), true);
+    let f_icon = Font::family(e(15), false, "Segoe MDL2 Assets");
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
 
-    text(dc, &f_title, t(T::LibTabTitulo), p.text, (left_x, fy(TAB_BAR_H + 10), usable_w - e(200), e(26)), Align::Left);
+    text(dc, &f_title, t(T::LibTabTitulo), p.text, (left_x, fy(TAB_BAR_H + 8), usable_w - e(228), e(26)), Align::Left);
     if let Some(acc) = &fr.active_account {
         let acc_txt = crate::i18n::tf(T::LibTabCuenta, &[("c", acc)]);
-        text(dc, &f_sm, &acc_txt, p.accent, (left_x + usable_w - e(220), fy(TAB_BAR_H + 14), e(220), e(20)), Align::Right);
+        let pill_w = e(220);
+        text(dc, &f_sm_b, &acc_txt, p.accent, (left_x + usable_w - pill_w + e(8), fy(TAB_BAR_H + 10), pill_w - e(16), e(24)), Align::Center);
     }
-    text(dc, &f_sm, t(T::LibTabSub), p.secondary, (left_x, fy(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+    text(dc, &f_sm, t(T::LibTabSub), p.secondary, (left_x, fy(TAB_BAR_H + 36), usable_w, e(18)), Align::Left);
+
+    // 3-step onboarding strip text.
+    for (i, key) in [T::LibPaso1, T::LibPaso2, T::LibPaso3].iter().enumerate() {
+        let sx = left_x + i as f32 * (step_w + step_gap);
+        text(dc, &f_sm_b, &(i + 1).to_string(), [255, 255, 255], (sx + e(5), strip_y + e(4), e(18), e(18)), Align::Center);
+        text(dc, &f_sm_b, t(*key), p.text, (sx + e(28), strip_y, step_w - e(34), e(26)), Align::Left);
+    }
+
+    text(dc, &f_sm_b, t(T::LibSecResumen), p.accent, (left_x + e(2), fy(sum_y_i - 18), usable_w, e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::LibSecModos), p.accent, (left_x + e(2), fy(goal_y_i - 18), usable_w, e(16)), Align::Left);
 
     if let (Some(lv), Some(col)) = (&fr.active_release, act_color) {
         let ay = fy(FREE_BASE_Y);
         let right_reserve = if fr.release_can_pause { e(224) } else { e(134) };
-        text(dc, &f_bold, &lv.title, p.text, (left_x + e(12), ay + e(8), usable_w - right_reserve - e(16), e(22)), Align::Left);
+        text(dc, &f_bold, &lv.title, p.text, (left_x + e(14), ay + e(8), usable_w - right_reserve - e(18), e(22)), Align::Left);
         let r_pct = lv.fraction.map(|fr_v| format!("{}%", (fr_v.clamp(0.0, 1.0) * 100.0).round() as u32));
-        let sub_w = if r_pct.is_some() { usable_w - e(76) } else { usable_w - e(24) };
-        text(dc, &f_sm_b, &lv.subtitle, col, (left_x + e(12), ay + e(34), sub_w, e(18)), Align::Left);
+        let sub_w = if r_pct.is_some() { usable_w - e(78) } else { usable_w - e(26) };
+        text(dc, &f_sm_b, &lv.subtitle, col, (left_x + e(14), ay + e(34), sub_w, e(18)), Align::Left);
         if let Some(pct) = &r_pct {
             text(dc, &f_bold, pct, col, (left_x + usable_w - e(64), ay + e(34), e(52), e(18)), Align::Right);
         }
-        text(dc, &f_sm, &lv.line, p.text, (left_x + e(12), ay + e(68), usable_w - e(24), e(18)), Align::Left);
+        text(dc, &f_sm, &lv.line, p.text, (left_x + e(14), ay + e(68), usable_w - e(26), e(18)), Align::Left);
         let (ox_b, oy_b, ow_b, oh_b) = free_active_open_rect(canvas_w);
         text(dc, &f_sm_b, t(T::LibTabVerProgreso), p.accent_text, (e(ox_b), fy(oy_b), e(ow_b), e(oh_b)), Align::Center);
         if fr.release_can_pause {
@@ -1905,31 +2254,35 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
         }
     }
 
-    text(dc, &f_sm, t(T::LibTabListo), p.secondary, (left_x + e(12), sum_y + e(6), usable_w - e(24), e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::LibTabListo), p.secondary, (left_x + e(14), sum_y + e(8), usable_w - e(184), e(18)), Align::Left);
     if let Some((vd, vt)) = fr.verifying {
         let pct = if vt > 0 { (vd as f64 * 100.0 / vt as f64).round() as u64 } else { 0 };
         let vline = crate::i18n::tf(
             T::LibTabVerifInline,
             &[("p", &pct), ("d", &crate::i18n::miles(vd as u64)), ("t", &crate::i18n::miles(vt as u64))],
         );
-        text(dc, &f_h, &vline, p.accent, (left_x + e(12), sum_y + e(26), usable_w - e(24), e(24)), Align::Left);
+        text(dc, &f_h, &vline, p.accent, (left_x + e(14), sum_y + e(28), usable_w - e(26), e(24)), Align::Left);
     } else if fr.all_items > 0 || fr.protected_items > 0 {
-        let (line, l_col) = if fr.all_items > 0 {
-            (
-                crate::i18n::tf(
-                    T::LibTabListoCifras,
-                    &[("n", &crate::i18n::miles(fr.all_items)), ("b", &crate::tray::panel::bytes_dec(fr.all_bytes))],
-                ),
-                p.green,
-            )
+        if fr.all_items > 0 {
+            let vp_w = e(156);
+            let vp_x = left_x + usable_w - vp_w - e(12);
+            let vp_txt = format!("✓ {}", crate::i18n::tf(T::LibVerificadosPill, &[("n", &crate::i18n::miles(fr.all_items))]));
+            text(dc, &f_sm_b, &vp_txt, p.green, (vp_x + e(6), sum_y + e(10), vp_w - e(12), e(22)), Align::Center);
+            let bytes_hero = crate::tray::panel::bytes_dec(fr.all_bytes);
+            text(dc, &f_hero, &bytes_hero, p.green, (left_x + e(14), sum_y + e(25), e(160), e(26)), Align::Left);
+            let hero_sub = crate::i18n::tf(
+                T::LibTabListoCifras,
+                &[("n", &crate::i18n::miles(fr.all_items)), ("b", &bytes_hero)],
+            );
+            text(dc, &f_sm, &hero_sub, p.secondary, (left_x + e(152), sum_y + e(29), usable_w - e(172), e(20)), Align::Left);
         } else {
-            (t(T::LibTabNada).to_string(), p.secondary)
-        };
-        text(dc, &f_h, &line, l_col, (left_x + e(12), sum_y + e(24), usable_w - e(24), e(22)), Align::Left);
-        let ph_lbl = format!("{} ({})", crate::i18n::miles(fr.photos_count), crate::tray::panel::bytes_dec(fr.photos_bytes));
-        let vd_lbl = format!("{} ({})", crate::i18n::miles(fr.videos_count), crate::tray::panel::bytes_dec(fr.videos_bytes));
-        text(dc, &f_sm, &format!("{}: {ph_lbl}", t(T::AsFiltroFotos)), p.secondary, (left_x + e(24), sum_y + e(68), e(148), e(18)), Align::Left);
-        text(dc, &f_sm, &format!("{}: {vd_lbl}", t(T::AsFiltroVideos)), p.secondary, (left_x + e(188), sum_y + e(68), e(148), e(18)), Align::Left);
+            text(dc, &f_norm, t(T::LibTabNada), p.secondary, (left_x + e(14), sum_y + e(27), usable_w - e(26), e(22)), Align::Left);
+        }
+        let col_w = (usable_w - e(28)) / 3.0;
+        let ph_lbl = format!("{}: {} ({})", t(T::AsFiltroFotos), crate::i18n::miles(fr.photos_count), crate::tray::panel::bytes_dec(fr.photos_bytes));
+        let vd_lbl = format!("{}: {} ({})", t(T::AsFiltroVideos), crate::i18n::miles(fr.videos_count), crate::tray::panel::bytes_dec(fr.videos_bytes));
+        text(dc, &f_sm, &ph_lbl, p.secondary, (left_x + e(26), sum_y + e(76), col_w - e(16), e(18)), Align::Left);
+        text(dc, &f_sm, &vd_lbl, p.secondary, (left_x + e(26) + col_w, sum_y + e(76), col_w - e(16), e(18)), Align::Left);
         if fr.protected_items > 0 {
             let pr_lbl = crate::i18n::tf(
                 T::LibTabProtegidos,
@@ -1938,83 +2291,116 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
                     ("b", &crate::tray::panel::bytes_dec(fr.protected_bytes)),
                 ],
             );
-            text(dc, &f_sm, &pr_lbl, p.secondary, (left_x + e(352), sum_y + e(68), (usable_w - e(364)).max(e(60)), e(18)), Align::Left);
+            text(dc, &f_sm, &pr_lbl, p.secondary, (left_x + e(26) + 2.0 * col_w, sum_y + e(76), col_w - e(12), e(18)), Align::Left);
         }
     } else {
-        text(dc, &f_norm, t(T::LibTabNada), p.secondary, (left_x + e(12), sum_y + e(26), usable_w - e(24), e(22)), Align::Left);
+        text(dc, &f_norm, t(T::LibTabNada), p.secondary, (left_x + e(14), sum_y + e(28), usable_w - e(26), e(22)), Align::Left);
     }
 
-    // Quick space-goal text.
-    text(dc, &f_sm_b, t(T::LibTabMetaRapida), p.secondary, (left_x + e(12), fy(goal_y_i), e(86), e(FREE_GOAL_H)), Align::Left);
+    // Quick space-goal two-line explained header + controls.
+    let goal_text_w = (usable_w - e(326)).max(e(80));
+    text(dc, &f_bold, t(T::LibMetaTit), p.text, (left_x + e(14), fy(goal_y_i + 8), goal_text_w, e(18)), Align::Left);
+    text(dc, &f_sm, t(T::LibMetaSub), p.secondary, (left_x + e(14), fy(goal_y_i + 28), goal_text_w, e(16)), Align::Left);
     for (i, &gb) in FREE_QUICK_GBS.iter().enumerate() {
         let (gx, gy, gw, gh) = free_quick_goal_rect(has_act, i, canvas_w);
-        let col = if fr.all_bytes > 0 { p.text } else { p.secondary };
-        text(dc, &f_sm_b, &format!("{gb} GB"), col, (e(gx), fy(gy), e(gw), e(gh)), Align::Center);
+        let is_hover = fr.all_bytes > 0 && hover == Some(Hit::FreeQuickGoal(gb));
+        let col = if fr.all_bytes == 0 {
+            p.secondary
+        } else if is_hover {
+            p.accent
+        } else {
+            p.text
+        };
+        text(dc, &f_sm_b, &format!("+{gb} GB"), col, (e(gx), fy(gy), e(gw), e(gh)), Align::Center);
     }
     {
         let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
         let ord_lbl = if fr.quick_largest_first { t(T::LibTabMetaMayor) } else { t(T::LibTabMetaAntiguo) };
-        text(dc, &f_sm_b, ord_lbl, p.text, (e(ox_q + 8), fy(oy_q), e(ow_q - 26), e(oh_q)), Align::Left);
+        text(dc, &f_sm_b, ord_lbl, p.text, (e(ox_q + 10), fy(oy_q), e(ow_q - 28), e(oh_q)), Align::Left);
     }
 
     for (idx, preset) in presets.iter().enumerate() {
-        let (rx, ry, rw, rh) = free_row_rect_with(has_act, idx, canvas_w);
+        let (rx, ry, rw, _rh) = free_row_rect_with(has_act, idx, canvas_w);
+        let is_hover = hover == Some(Hit::FreePresetRow(*preset));
         let fmt_badge = |items: u64, bytes: u64| -> (String, bool) {
             if items > 0 {
-                (format!("{} · {} ›", crate::i18n::miles(items), crate::tray::panel::bytes_dec(bytes)), true)
+                (format!("{} · {} ›", crate::tray::panel::bytes_dec(bytes), crate::i18n::miles(items)), true)
             } else {
                 (t(T::LibTabSinElegibles).into(), false)
             }
         };
-        let (title, sub, (badge, has_items)) = match preset {
+        let (glyph, title, sub, (badge, has_items)) = match preset {
             FreePreset::AllDownloaded => (
+                "\u{E73E}",
                 t(T::LibTabOptDescargado).to_string(),
                 t(T::LibTabOptDescargadoSub).to_string(),
                 fmt_badge(fr.all_items, fr.all_bytes),
             ),
             FreePreset::VideosOnly => (
+                "\u{E714}",
                 t(T::LibTabOptVideos).to_string(),
                 t(T::LibTabOptVideosSub).to_string(),
                 fmt_badge(fr.videos_count, fr.videos_bytes),
             ),
             FreePreset::DownloadedPeriods => (
+                "\u{E787}",
                 t(T::LibTabOptPeriodos).to_string(),
                 crate::i18n::tf(T::LibTabOptPeriodosSub, &[("p", &fr.periods_spec.as_deref().unwrap_or(""))]),
                 fmt_badge(fr.periods_items, fr.periods_bytes),
             ),
             FreePreset::Keep6Months => (
+                "\u{E823}",
                 t(T::LibTabOpt6Meses).to_string(),
                 t(T::LibTabOpt6MesesSub).to_string(),
                 fmt_badge(fr.keep_6m_items, fr.keep_6m_bytes),
             ),
             FreePreset::Keep1Year => (
+                "\u{E787}",
                 t(T::LibTabOpt1Anio).to_string(),
                 t(T::LibTabOpt1AnioSub).to_string(),
                 fmt_badge(fr.keep_1y_items, fr.keep_1y_bytes),
             ),
             FreePreset::CustomPeriods | FreePreset::TargetGb { .. } => (
+                "\u{E713}",
                 t(T::LibTabOptPersonal).to_string(),
                 t(T::LibTabOptPersonalSub).to_string(),
-                ("›".into(), true),
+                (t(T::LibElegirPill).to_string(), true),
             ),
         };
-        let badge_w = 136;
-        text(dc, &f_bold, &title, if has_items { p.text } else { p.secondary }, (e(rx + 12), fy(ry + 5), e(rw - badge_w - 20), e(18)), Align::Left);
-        text(dc, &f_sm, &sub, p.secondary, (e(rx + 12), fy(ry + 24), e(rw - badge_w - 20), e(16)), Align::Left);
+        let icon_col = if !has_items {
+            p.secondary
+        } else if *preset == FreePreset::AllDownloaded {
+            p.green
+        } else {
+            p.accent
+        };
+        text(dc, &f_icon, glyph, icon_col, (e(rx + 12), fy(ry + 10), e(34), e(34)), Align::Center);
+        let pill_w = 132;
+        let mid_w = e(rw - 56 - pill_w - 22);
+        text(dc, &f_bold, &title, if has_items { p.text } else { p.secondary }, (e(rx + 56), fy(ry + 8), mid_w, e(19)), Align::Left);
+        text(dc, &f_sm, &sub, p.secondary, (e(rx + 56), fy(ry + 28), mid_w, e(17)), Align::Left);
+        let pill_col = if !has_items {
+            p.secondary
+        } else if is_hover {
+            p.accent_text
+        } else {
+            p.accent
+        };
         text(
             dc,
-            if has_items { &f_bold } else { &f_sm },
+            if has_items { &f_sm_b } else { &f_sm },
             &badge,
-            if has_items { p.accent } else { p.secondary },
-            (e(rx + rw - badge_w - 8), fy(ry), e(badge_w), e(rh)),
-            Align::Right,
+            pill_col,
+            (e(rx + rw - pill_w - 12), fy(ry + 14), e(pill_w), e(26)),
+            Align::Center,
         );
     }
 
     let sec_y_i = if hist_count > 0 {
-        text(dc, &f_sm_b, t(T::LibTabHistorial), p.secondary, (left_x + e(12), fy(hist_y_i + 6), usable_w - e(144), e(18)), Align::Left);
+        text(dc, &f_sm_b, t(T::LibSecHistorial), p.accent, (left_x + e(2), fy(hist_card_y_i - 18), usable_w, e(16)), Align::Left);
+        text(dc, &f_sm_b, t(T::LibTabHistorial), p.secondary, (left_x + e(14), fy(hist_card_y_i + 8), usable_w - e(150), e(18)), Align::Left);
         let (ix, iy, iw, ih) = free_icloud_btn_rect(has_act, presets.len(), canvas_w);
-        text(dc, &f_sm, t(T::LibTabAbrirIcloud), p.accent, (e(ix), fy(iy), e(iw), e(ih)), Align::Center);
+        text(dc, &f_sm_b, t(T::LibTabAbrirIcloud), p.accent, (e(ix), fy(iy), e(iw), e(ih)), Align::Center);
         let today = chrono::Utc::now().date_naive();
         for (idx, sess) in fr.recent_deletions.iter().take(hist_count).enumerate() {
             let (bx, by, bw, bh) = free_restore_btn_rect_with(has_act, presets.len(), idx, canvas_w);
@@ -2027,21 +2413,28 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
                 .map(|d| format!(" · {}", crate::i18n::tf(T::LibTabDiasRestantes, &[("d", &d)])))
                 .unwrap_or_default();
             let line = format!(
-                "{date_short} · {} · {}{suffix}",
+                "{date_short}   ·   {}   ·   {}{suffix}",
+                crate::tray::panel::bytes_dec(sess.bytes),
                 crate::i18n::miles(sess.items),
-                crate::tray::panel::bytes_dec(sess.bytes)
             );
-            text(dc, &f_sm, &line, if urgent { p.orange } else { p.text }, (left_x + e(12), fy(by), usable_w - e(120), e(bh)), Align::Left);
+            text(dc, &f_sm, &line, if urgent { p.orange } else { p.text }, (left_x + e(14), fy(by), usable_w - e(126), e(bh)), Align::Left);
             let is_conf = fr.confirm_restore == Some(idx);
             let label = if is_conf { t(T::LibTabRestaurarConf) } else { t(T::LibTabRestaurar) };
             let color = if is_conf { [255, 255, 255] } else { p.text };
-            text(dc, &f_sm, label, color, (e(bx), fy(by), e(bw), e(bh)), Align::Center);
+            text(dc, &f_sm_b, label, color, (e(bx), fy(by), e(bw), e(bh)), Align::Center);
         }
-        hist_y_i + 30 + hist_count as i32 * 30 + 8
+        hist_card_y_i + 34 + hist_count as i32 * 34 + 12
     } else {
-        hist_y_i
+        list_y_i + presets.len() as i32 * FREE_ROW_H + 16
     };
-    wrapped_text(dc, &f_sm, t(T::LibTabSeguridad), p.secondary, (left_x, fy(sec_y_i), usable_w, e(34)));
+    // Reassuring green-striped safety callout card.
+    l.box_fill(left_x, fy(sec_y_i), usable_w, e(44), e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, fy(sec_y_i) + 1.0, usable_w - 2.0, e(42), e(7), p.card, 1.0);
+    l.box_fill(left_x + 1.0, fy(sec_y_i) + e(6), e(4), e(32), e(2), p.green, 1.0);
+    paint_checkmark_small(l, left_x + e(12), fy(sec_y_i) + e(15), e(14), p.green);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    wrapped_text(dc, &f_sm, t(T::LibTabSeguridad), p.secondary, (left_x + e(32), fy(sec_y_i + 6), usable_w - e(44), e(34)));
 
     if max_sc > 0 {
         let track = (ox + cw - P + 2, TAB_BAR_H + 8, 12, (footer_y - TAB_BAR_H - 16).max(24));
@@ -2226,7 +2619,7 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let left_x = e(ox + P);
     let usable_w = e(cw - 2 * P);
     let footer_y = canvas_h - FOOTER_HEIGHT;
@@ -2260,22 +2653,32 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
         paint_select_box(l, p, scale, (e(bx), sy(by), e(bw), e(bh)), is_open, is_hover);
     }
 
-    // Card 2: Local backup scope (All vs Specific periods).
+    // Card 2: Local backup scope (2 side-by-side selectable Mode Cards: Save all vs Specific periods).
     let c2_y = sy(SET_SCOPE_Y);
-    let c2_h = e(if s.use_periods { 184 } else { 48 });
+    let c2_h = e(settings_scope_card_h(s.use_periods));
     l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c2_y + 1.0, usable_w - 2.0, c2_h - 2.0, e(7), p.card, 1.0);
     for (is_periods, hit) in [(false, Hit::SetScopeAll), (true, Hit::SetScopePeriods)] {
         let (px, py, pw, ph) = settings_scope_pill_rect(is_periods, canvas_w);
         let active = s.use_periods == is_periods;
         let is_hover = hover == Some(hit);
-        let (bg, border) = if active {
-            (p.accent_btn, p.accent_btn)
+        let border = if active || is_hover { p.accent } else { p.btn_border };
+        let inset = if active { 1.5 * scale.max(1.0) } else { 1.0 };
+        l.box_fill(e(px), sy(py), e(pw), e(ph), e(7), border, 1.0);
+        if active {
+            l.box_fill(e(px) + inset, sy(py) + inset, e(pw) - 2.0 * inset, e(ph) - 2.0 * inset, e(6), p.card, 1.0);
+            l.box_fill(e(px) + inset, sy(py) + inset, e(pw) - 2.0 * inset, e(ph) - 2.0 * inset, e(6), p.accent_btn, if dark { 0.20 } else { 0.08 });
         } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(px), sy(py), e(pw), e(ph), e(5), border, 1.0);
-        l.box_fill(e(px) + 1.0, sy(py) + 1.0, e(pw) - 2.0, e(ph) - 2.0, e(4), bg, 1.0);
+            let bg = if is_hover { p.btn_hover } else { p.btn };
+            l.box_fill(e(px) + inset, sy(py) + inset, e(pw) - 2.0 * inset, e(ph) - 2.0 * inset, e(6), bg, 1.0);
+        }
+        // Radio indicator dot on the left of each mode card.
+        let (rcx, rcy, rd) = (e(px + 10), sy(py + 10), e(16));
+        l.box_fill(rcx, rcy, rd, rd, rd / 2.0, if active { p.accent_btn } else { p.secondary }, 1.0);
+        l.box_fill(rcx + e(2), rcy + e(2), rd - e(4), rd - e(4), rd / 2.0 - e(2), p.card, 1.0);
+        if active {
+            l.box_fill(rcx + e(4), rcy + e(4), rd - e(8), rd - e(8), rd / 2.0 - e(4), p.accent_btn, 1.0);
+        }
     }
     let parsed_sel = crate::criteria::parse_periods(&s.periods_input).unwrap_or_default();
     let has_avail = !s.available_periods.is_empty();
@@ -2400,41 +2803,58 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
             l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.55);
         }
         l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
-        paint_toggle_switch(l, p, scale, e(rx + rw - 48), sy(ry + 7), on, is_hover);
+        paint_toggle_switch(l, p, scale, e(rx + rw - 50), sy(ry + (rh - 20) / 2), on, is_hover);
     }
 
     let f_title = Font::new(e(18), true);
+    let f_xs = Font::new(e(11), false);
     let f_sm = Font::new(e(12), false);
+    let f_sm_b = Font::new(e(12), true);
     let f_norm = Font::new(e(13), false);
     let f_bold = Font::new(e(13), true);
     let f_mono = Font::family(e(12), false, "Consolas");
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
 
-    text(dc, &f_title, t(T::AjustesTitulo), p.text, (left_x, sy(TAB_BAR_H + 10), usable_w, e(26)), Align::Left);
-    text(dc, &f_sm, t(T::AjustesSub), p.secondary, (left_x, sy(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+    text(dc, &f_title, t(T::AjustesTitulo), p.text, (left_x, sy(TAB_BAR_H + 8), usable_w - e(180), e(26)), Align::Left);
+    if s.dirty && !s.saved_flash {
+        text(dc, &f_sm_b, &format!("● {}", t(T::AjustesSinGuardar)), p.orange, (left_x + usable_w - e(190), sy(TAB_BAR_H + 12), e(190), e(20)), Align::Right);
+    }
+    text(dc, &f_sm, t(T::AjustesSub), p.secondary, (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)), Align::Left);
+
+    // Section headers above each of the 4 cards.
+    text(dc, &f_sm_b, t(T::AjustesSecSync), p.accent, (left_x + e(2), sy(SET_SYNC_Y - 18), usable_w, e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::AjustesSecAlcance), p.accent, (left_x + e(2), sy(SET_SCOPE_Y - 18), usable_w, e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::AjustesSecAlmacen), p.accent, (left_x + e(2), sy(settings_storage_card_y(s.use_periods) - 18), usable_w, e(16)), Align::Left);
+    text(dc, &f_sm_b, t(T::AjustesSecApp), p.accent, (left_x + e(2), sy(settings_app_card_y(s.use_periods) - 18), usable_w, e(16)), Align::Left);
 
     let interval_str = format!("{} h", s.interval_hours);
     let conc_str = format!("{}", s.concurrency);
+    let interval_desc = if s.auto_check { t(T::AjustesDescIntervalo) } else { t(T::AjustesDescIntervaloOff) };
     let sync_rows = [
-        (0, SettingSelect::AutoCheck, t(T::AjustesAutoCheck), if s.auto_check { t(T::AjustesAuto) } else { t(T::AjustesManual) }, if s.auto_check { p.green } else { p.orange }),
-        (1, SettingSelect::Interval, t(T::AjustesIntervalo), interval_str.as_str(), if s.auto_check { p.text } else { p.secondary }),
-        (2, SettingSelect::AutoSave, t(T::AjustesAutoSave), if s.auto_save { t(T::AjustesAutoSaveOn) } else { t(T::AjustesAutoSaveOff) }, if s.auto_save { p.green } else { p.orange }),
-        (3, SettingSelect::Concurrency, t(T::AjustesConcurrencia), conc_str.as_str(), p.text),
+        (0, SettingSelect::AutoCheck, t(T::AjustesAutoCheck), t(T::AjustesDescAutoCheck), if s.auto_check { t(T::AjustesAuto) } else { t(T::AjustesManual) }, if s.auto_check { p.green } else { p.orange }, false),
+        (1, SettingSelect::Interval, t(T::AjustesIntervalo), interval_desc, interval_str.as_str(), if s.auto_check { p.text } else { p.secondary }, !s.auto_check),
+        (2, SettingSelect::AutoSave, t(T::AjustesAutoSave), t(T::AjustesDescAutoSave), if s.auto_save { t(T::AjustesAutoSaveOn) } else { t(T::AjustesAutoSaveOff) }, if s.auto_save { p.green } else { p.orange }, false),
+        (3, SettingSelect::Concurrency, t(T::AjustesConcurrencia), t(T::AjustesDescConcurrencia), conc_str.as_str(), p.text, false),
     ];
-    for (row, sel, label, val, val_color) in sync_rows {
-        let (rx, ry, rw, rh) = settings_sync_row_rect(row, canvas_w);
+    for (row, sel, label, desc, val, val_color, dimmed) in sync_rows {
+        let (rx, ry, rw, _) = settings_sync_row_rect(row, canvas_w);
         let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        let lbl_col = if dimmed { p.secondary } else { p.text };
+        text(dc, &f_bold, label, lbl_col, (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)), Align::Left);
+        text(dc, &f_xs, desc, p.secondary, (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)), Align::Left);
         text(dc, &f_bold, val, val_color, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
     }
 
-    text(dc, &f_norm, t(T::AjustesAlcance), p.text, (left_x + e(12), c2_y + e(12), usable_w - e(240), e(22)), Align::Left);
-    for (is_periods, label) in [(false, t(T::AjustesTodo)), (true, t(T::AjustesPeriodos))] {
-        let (px, py, pw, ph) = settings_scope_pill_rect(is_periods, canvas_w);
+    for (is_periods, label, sub) in [
+        (false, t(T::AjustesTodo), t(T::AjustesTodoSub)),
+        (true, t(T::AjustesPeriodos), t(T::AjustesPeriodosSub)),
+    ] {
+        let (px, py, pw, _) = settings_scope_pill_rect(is_periods, canvas_w);
         let active = s.use_periods == is_periods;
-        let (font, color) = if active { (&f_bold, p.accent_text) } else { (&f_norm, p.text) };
-        text(dc, font, label, color, (e(px), sy(py), e(pw), e(ph)), Align::Center);
+        let title_col = if active { p.accent } else { p.text };
+        text(dc, &f_bold, label, title_col, (e(px + 32), sy(py + 7), e(pw - 40), e(18)), Align::Left);
+        text(dc, &f_xs, sub, p.secondary, (e(px + 32), sy(py + 26), e(pw - 40), e(16)), Align::Left);
     }
     if s.use_periods {
         let (ix, iy, iw, ih) = settings_periods_input_rect(canvas_w);
@@ -2452,10 +2872,10 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
                 Err(err) => (err, p.red),
             }
         };
-        text(dc, &f_sm, &val_msg, val_col, (e(ix), sy(iy + 31), e(iw), e(16)), Align::Left);
+        text(dc, &f_sm, &val_msg, val_col, (e(ix), sy(iy + 30), e(iw), e(16)), Align::Left);
         if !has_avail {
             let (cx, cy, cw, ch) = settings_check_now_rect(false, canvas_w);
-            wrapped_text(dc, &f_sm, t(T::AjustesPeriodosSinCheck), p.secondary, (e(ix), sy(SET_SCOPE_Y + 98), e(iw - cw - 12), e(34)));
+            wrapped_text(dc, &f_sm, t(T::AjustesPeriodosSinCheck), p.secondary, (e(ix), sy(SET_SCOPE_Y + 118), e(iw - cw - 12), e(34)));
             text(dc, &f_bold, t(T::AjustesBotComprobar), p.accent_text, (e(cx), sy(cy), e(cw), e(ch)), Align::Center);
             let quick = [T::AjustesRapidoEsteAnio, T::AjustesRapidoAnioAnt, T::AjustesRapido3Meses, T::AjustesRapidoLimpiar];
             for (i, key) in quick.iter().enumerate() {
@@ -2486,7 +2906,7 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
                     text(dc, &f_sm, &label, color, (e(mx + 2), sy(my), e(mw - 4), e(mh)), Align::Center);
                 }
             } else {
-                text(dc, &f_sm, t(T::AjustesPeriodosDisponibles), p.secondary, (e(ix), sy(SET_SCOPE_Y + 93), e(iw - cw - 8), e(20)), Align::Left);
+                text(dc, &f_sm, t(T::AjustesPeriodosDisponibles), p.secondary, (e(ix), sy(SET_SCOPE_Y + 116), e(iw - cw - 8), e(20)), Align::Left);
                 for (idx, &(yr, total, _)) in avail_years.iter().enumerate() {
                     let (yx, yy, yw, yh) = settings_year_chip_rect(idx, canvas_w);
                     let avail_m = s.available_months_in(yr);
@@ -2516,16 +2936,17 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     let verify_str = if s.verify_interval_days == 0 { t(T::AjustesNo).to_string() } else { format!("{} d", s.verify_interval_days) };
     let alert_str = if s.free_alert_gb == 0 { t(T::AjustesNo).to_string() } else { format!("> {} GB", s.free_alert_gb) };
     let storage_rows = [
-        (0, SettingSelect::MediaFilter, t(T::AjustesFiltroMedia), media_label, p.text),
-        (1, SettingSelect::MinFreeGb, t(T::AjustesReservaDisco), reserve_str.as_str(), if s.min_free_gb > 0 { p.green } else { p.secondary }),
-        (2, SettingSelect::QuietHours, t(T::AjustesHorasSilencio), quiet_str, if s.quiet_hours.is_some() { p.orange } else { p.secondary }),
-        (3, SettingSelect::VerifyDays, t(T::AjustesVerifPeriodica), verify_str.as_str(), if s.verify_interval_days > 0 { p.green } else { p.secondary }),
-        (4, SettingSelect::FreeAlertGb, t(T::AjustesAlertaLiberar), alert_str.as_str(), if s.free_alert_gb > 0 { p.text } else { p.secondary }),
+        (0, SettingSelect::MediaFilter, t(T::AjustesFiltroMedia), t(T::AjustesDescFiltroMedia), media_label, p.text),
+        (1, SettingSelect::MinFreeGb, t(T::AjustesReservaDisco), t(T::AjustesDescReservaDisco), reserve_str.as_str(), if s.min_free_gb > 0 { p.green } else { p.secondary }),
+        (2, SettingSelect::QuietHours, t(T::AjustesHorasSilencio), t(T::AjustesDescHorasSilencio), quiet_str, if s.quiet_hours.is_some() { p.orange } else { p.secondary }),
+        (3, SettingSelect::VerifyDays, t(T::AjustesVerifPeriodica), t(T::AjustesDescVerifPeriodica), verify_str.as_str(), if s.verify_interval_days > 0 { p.green } else { p.secondary }),
+        (4, SettingSelect::FreeAlertGb, t(T::AjustesAlertaLiberar), t(T::AjustesDescAlertaLiberar), alert_str.as_str(), if s.free_alert_gb > 0 { p.text } else { p.secondary }),
     ];
-    for (row, sel, label, val, val_color) in storage_rows {
-        let (rx, ry, rw, rh) = settings_storage_row_rect(row, s.use_periods, canvas_w);
+    for (row, sel, label, desc, val, val_color) in storage_rows {
+        let (rx, ry, rw, _) = settings_storage_row_rect(row, s.use_periods, canvas_w);
         let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        text(dc, &f_bold, label, p.text, (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)), Align::Left);
+        text(dc, &f_xs, desc, p.secondary, (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)), Align::Left);
         text(dc, &f_bold, val, val_color, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
     }
 
@@ -2544,25 +2965,27 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
         Some("pt") => "Português",
         _ => t(T::AjustesIdiomaAuto),
     };
-    for (row, sel, label, val) in [
-        (0, SettingSelect::NotifyMode, t(T::AjustesNotificaciones), notif_label),
-        (1, SettingSelect::Domain, t(T::AjustesServidor), domain_label),
-        (2, SettingSelect::Language, t(T::AjustesIdioma), lang_label),
+    for (row, sel, label, desc, val) in [
+        (0, SettingSelect::NotifyMode, t(T::AjustesNotificaciones), t(T::AjustesDescNotif), notif_label),
+        (1, SettingSelect::Domain, t(T::AjustesServidor), t(T::AjustesDescServidor), domain_label),
+        (2, SettingSelect::Language, t(T::AjustesIdioma), t(T::AjustesDescIdioma), lang_label),
     ] {
-        let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
+        let (rx, ry, rw, _) = settings_app_row_rect(row, s.use_periods, canvas_w);
         let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        text(dc, &f_bold, label, p.text, (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)), Align::Left);
+        text(dc, &f_xs, desc, p.secondary, (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)), Align::Left);
         text(dc, &f_bold, val, p.text, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
     }
-    for (row, label, on) in [
-        (3, t(T::AjustesInicioWin), s.autostart),
-        (4, t(T::AjustesActAuto), s.auto_update),
+    for (row, label, desc, on) in [
+        (3, t(T::AjustesInicioWin), t(T::AjustesDescInicioWin), s.autostart),
+        (4, t(T::AjustesActAuto), t(T::AjustesDescActAuto), s.auto_update),
     ] {
         let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 156), e(rh)), Align::Left);
+        text(dc, &f_bold, label, p.text, (e(rx + 12), sy(ry + 6), e(rw - 156), e(18)), Align::Left);
+        text(dc, &f_xs, desc, p.secondary, (e(rx + 12), sy(ry + 25), e(rw - 156), e(15)), Align::Left);
         let st_lbl = if on { t(T::AjustesSi) } else { t(T::AjustesNo) };
         let st_col = if on { p.green } else { p.secondary };
-        text(dc, &f_sm, st_lbl, st_col, (e(rx + rw - 144), sy(ry), e(88), e(rh)), Align::Right);
+        text(dc, &f_sm, st_lbl, st_col, (e(rx + rw - 146), sy(ry), e(88), e(rh)), Align::Right);
     }
 
     // Scrollbar indicator when Settings overflows vertically.
@@ -2589,9 +3012,15 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     }
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
-    let save_label = if s.saved_flash { t(T::BotAjustesGuardados) } else { t(T::BotGuardarAjustes) };
+    let save_label = if s.saved_flash {
+        t(T::BotAjustesGuardados).to_string()
+    } else if s.dirty {
+        format!("● {}", t(T::BotGuardarAjustes))
+    } else {
+        t(T::BotGuardarAjustes).to_string()
+    };
     let (bx0, by0, bw0, bh0) = settings_footer_rect(0, canvas_w, canvas_h);
-    text(dc, &f_bold, save_label, p.accent_text, (e(bx0), e(by0), e(bw0), e(bh0)), Align::Center);
+    text(dc, &f_bold, &save_label, p.accent_text, (e(bx0), e(by0), e(bw0), e(bh0)), Align::Center);
     let (bx1, by1, bw1, bh1) = settings_footer_rect(1, canvas_w, canvas_h);
     text(dc, &f_norm, t(T::BotRestablecer), p.text, (e(bx1), e(by1), e(bw1), e(bh1)), Align::Center);
 
@@ -2621,7 +3050,7 @@ fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let left_x = e(ox + P);
     let usable_w = e(cw - 2 * P);
     let footer_y = canvas_h - FOOTER_HEIGHT;
@@ -2631,16 +3060,25 @@ fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
     l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
 
     // About card.
-    let c1_y = e(TAB_BAR_H + 16);
+    let c1_y = e(TAB_BAR_H + 14);
     let c1_h = e(96);
     l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c1_y + 1.0, usable_w - 2.0, c1_h - 2.0, e(7), p.card, 1.0);
 
-    // How to use card.
-    let c2_y = e(TAB_BAR_H + 124);
-    let c2_h = e(236);
+    // Interactive "Find the right tab" guide card.
+    let c2_y = e(TAB_BAR_H + 122);
+    let c2_h = e(282);
     l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c2_y + 1.0, usable_w - 2.0, c2_h - 2.0, e(7), p.card, 1.0);
+    for (idx, &(target_tab, _)) in HELP_TABS.iter().enumerate() {
+        let (rx, ry, rw, rh) = help_step_row_rect(idx, canvas_w);
+        let is_hov = hover == Some(Hit::HelpJumpTab(target_tab));
+        let row_bg = if is_hov { p.btn_hover } else { p.bg };
+        let row_border = if is_hov { p.accent } else { p.line };
+        l.box_fill(e(rx), e(ry), e(rw), e(rh), e(6), row_border, 0.9);
+        l.box_fill(e(rx) + 1.0, e(ry) + 1.0, e(rw) - 2.0, e(rh) - 2.0, e(5), row_bg, 1.0);
+        l.box_fill(e(rx + 8), e(ry + 9), e(82), e(26), e(5), p.accent_btn, if is_hov { 1.0 } else { 0.88 });
+    }
 
     // Footer button: Open photos folder.
     let (bx, by, bw, bh) = help_footer_rect(canvas_w, canvas_h);
@@ -2650,6 +3088,7 @@ fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
     l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
 
     let f_name = Font::new(e(15), true);
+    let f_bold = Font::new(e(12), true);
     let f_norm = Font::new(e(13), false);
     let f_sm = Font::new(e(12), false);
     let dc = l.dc;
@@ -2662,17 +3101,13 @@ fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
     wrapped_text(dc, &f_norm, t(T::AyudaDesc), p.secondary, (left_x + pad, c1_y + e(38), inner_w, e(52)));
 
     text(dc, &f_name, t(T::AyudaComoTitulo), p.text, (left_x + pad, c2_y + e(10), inner_w, e(22)), Align::Left);
-    for (index, (tab, action)) in [
-        (T::TabCuentas, T::AyudaPaso1),
-        (T::TabCopia, T::AyudaPaso2),
-        (T::TabAjustes, T::AyudaPaso3),
-        (T::TabLiberar, T::AyudaPaso4),
-    ].into_iter().enumerate() {
-        let y = c2_y + e(38 + 38 * index as i32);
-        text(dc, &f_name, t(tab), p.text, (left_x + pad, y, e(84), e(22)), Align::Left);
-        wrapped_text(dc, &f_sm, t(action), p.secondary, (left_x + pad + e(88), y, inner_w - e(88), e(36)));
+    for (index, &(target_tab, action)) in HELP_TABS.iter().enumerate() {
+        let (rx, ry, rw, rh) = help_step_row_rect(index, canvas_w);
+        text(dc, &f_bold, target_tab.label(), p.accent_text, (e(rx + 8), e(ry + 9), e(82), e(26)), Align::Center);
+        wrapped_text(dc, &f_sm, t(action), p.text, (e(rx + 100), e(ry + 5), e(rw - 166), e(36)));
+        text(dc, &f_bold, t(T::AyudaIr), p.accent, (e(rx + rw - 62), e(ry), e(54), e(rh)), Align::Right);
     }
-    wrapped_text(dc, &f_sm, t(T::AyudaAdp), p.secondary, (left_x + pad, c2_y + e(192), inner_w, e(36)));
+    wrapped_text(dc, &f_sm, t(T::AyudaAdp), p.secondary, (left_x + pad, c2_y + e(236), inner_w, e(36)));
 
     text(dc, &f_norm, t(T::BotCarpeta), p.text, (e(bx), e(by), e(bw), e(bh)), Align::Center);
 }
@@ -2702,7 +3137,7 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = content_bounds(canvas_w);
+    let (ox, cw) = desktop_bounds(canvas_w);
     let left_x = e(ox + P);
     let usable_w = e(cw - 2 * P);
     let footer_y = canvas_h - FOOTER_HEIGHT;
@@ -2771,9 +3206,16 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
 
-    text(dc, &f_title, t(T::LogsTitulo), p.text, (left_x, e(TAB_BAR_H + 12), (usable_w - e(156)).max(e(100)), e(28)), Align::Left);
+    text(dc, &f_title, t(T::LogsTitulo), p.text, (left_x, e(TAB_BAR_H + 8), (usable_w - e(164)).max(e(100)), e(26)), Align::Left);
+    let src_sub = match logs.source {
+        LogSource::App => t(T::LogsSubApp),
+        LogSource::Bridge => t(T::LogsSubPuente),
+    };
+    text(dc, &f_sm, src_sub, p.secondary, (left_x, e(TAB_BAR_H + 34), usable_w, e(16)), Align::Left);
     let path_str = logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo));
-    text(dc, &f_sm, path_str, p.secondary, (left_x, e(TAB_BAR_H + 42), usable_w, e(18)), Align::Left);
+    let count_str = crate::i18n::tf(T::LogsLineas, &[("n", &total)]);
+    text(dc, &f_sm, path_str, p.secondary, (left_x, e(TAB_BAR_H + 54), usable_w - e(100), e(16)), Align::Left);
+    text(dc, &f_bold, &count_str, p.accent, (left_x + usable_w - e(96), e(TAB_BAR_H + 54), e(96), e(16)), Align::Right);
 
     for src in [LogSource::App, LogSource::Bridge] {
         let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
@@ -2825,90 +3267,318 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_backup_body(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Option<Button>, release_card_hover: bool, pulse: f32, top_offset: i32, active_account: Option<&str>) {
+fn paint_backup_body(
+    l: &mut Canvas,
+    v: &View,
+    dark: bool,
+    scale: f32,
+    hover: Option<Hit>,
+    pulse: f32,
+    top_offset: i32,
+    accounts: Option<&AccountsView>,
+    _settings: Option<&SettingsView>,
+    free: Option<&FreeSpaceView>,
+) {
     let p = if dark { &DARK } else { &LIGHT };
     let e = |x: i32| x as f32 * scale;
     let (w, h) = (l.width as f32, l.height as f32);
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
-    let min_h = height(v) + top_offset;
+    let disp = footer(v);
+    let min_h = disp.height + top_offset;
     let eff_h = canvas_h.max(min_h);
     let footer_y = eff_h - FOOTER_HEIGHT;
-    let (ox, cw) = content_bounds(canvas_w);
-    // Gently vertically center the body when the window is tall/maximized.
-    let extra_v = (eff_h - min_h).max(0);
-    let oy = top_offset + (extra_v / 3).min(72);
+    let is_desktop = top_offset > 0;
+    let (ox, cw) = if is_desktop { desktop_bounds(canvas_w) } else { content_bounds(canvas_w) };
+    let btn_hover = match hover {
+        Some(Hit::BackupButton(b)) => Some(b),
+        _ => None,
+    };
+    let release_card_hover = hover == Some(Hit::BackupReleaseCard);
 
     // Background, footer, and its separator line.
     l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
     l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
     l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
 
-    // Header: icon, name, and indicator.
     let left_x = e(ox + P);
     let right_x = e(ox + cw - P);
     let usable_w = e(cw - 2 * P);
-    let side = e(20).round() as i32;
-    let glyph = icon::paint(side as u32, APP);
-    l.image(&glyph, side, left_x.round() as i32, e(oy + 18).round() as i32);
     let ind_color = match v.indicator {
         Indicator::Live => p.green,
         Indicator::UpToDate | Indicator::Waiting => p.gray,
         Indicator::Paused | Indicator::SignIn | Indicator::Attention => p.orange,
         Indicator::Error => p.red,
     };
-    let f_sm = Font::new(e(12), false);
-    let f_norm = Font::new(e(13), false);
+    let f_hero = Font::new(e(24), true);
+    let f_kpi = Font::new(e(19), true);
+    let f_title = Font::new(e(19), true);
     let f_name = Font::new(e(14), true);
-    let f_title = Font::new(e(18), true);
     let f_btn = Font::new(e(13), true);
+    let f_norm = Font::new(e(13), false);
+    let f_sm = Font::new(e(12), false);
+    let f_sm_b = Font::new(e(12), true);
+    let f_icon = Font::family(e(14), false, "Segoe MDL2 Assets");
+
+    let release_color = v.release.as_ref().map(|lv| match lv.tone {
+        ReleaseTone::Active => p.amber,
+        ReleaseTone::Done => p.green,
+        ReleaseTone::Problem => p.orange,
+    });
+    let pad = e(14);
+    let pct_str = v.fraction.map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
+
+    if is_desktop {
+        // ---- Desktop Bento Dashboard (Donezo / Analytics inspired) ----
+        // Row 1: 3 Bento KPI Cards.
+        let (k0x, k0y, k0w, k0h) = backup_kpi_rect(0, canvas_w);
+        l.box_fill(e(k0x), e(k0y), e(k0w), e(k0h), e(12), p.accent_btn, 1.0);
+        // Subtle inner highlight ring on top-right badge & bottom pill.
+        l.box_fill(e(k0x + k0w - 40), e(k0y + 12), e(28), e(28), e(14), [255, 255, 255], 0.18);
+        l.box_fill(e(k0x + 12), e(k0y + k0h - 30), e(k0w - 24), e(20), e(10), [255, 255, 255], 0.16);
+
+        let (k1x, k1y, k1w, k1h) = backup_kpi_rect(1, canvas_w);
+        l.box_fill(e(k1x), e(k1y), e(k1w), e(k1h), e(12), p.card_border, 1.0);
+        l.box_fill(e(k1x) + 1.0, e(k1y) + 1.0, e(k1w) - 2.0, e(k1h) - 2.0, e(11), p.card, 1.0);
+        l.box_fill(e(k1x + k1w - 40), e(k1y + 12), e(28), e(28), e(14), p.accent_btn, if dark { 0.22 } else { 0.12 });
+
+        let (k2x, k2y, k2w, k2h) = backup_kpi_rect(2, canvas_w);
+        let free_hov = hover == Some(Hit::BackupFreeKpi);
+        l.box_fill(e(k2x), e(k2y), e(k2w), e(k2h), e(12), if free_hov { p.accent } else { p.card_border }, 1.0);
+        l.box_fill(e(k2x) + 1.0, e(k2y) + 1.0, e(k2w) - 2.0, e(k2h) - 2.0, e(11), if free_hov { p.btn_hover } else { p.card }, 1.0);
+        l.box_fill(
+            e(k2x + k2w - 40),
+            e(k2y + 12),
+            e(28),
+            e(28),
+            e(14),
+            if free_hov { p.accent_btn } else { p.track },
+            if free_hov { 1.0 } else { 0.65 },
+        );
+
+        // Row 2: Main Sync Progress & 2x2 Telemetry Bento Card.
+        let main_y = e(TAB_BAR_H + 182);
+        let main_h = e(196);
+        l.box_fill(left_x, main_y, usable_w, main_h, e(12), p.card_border, 1.0);
+        l.box_fill(left_x + 1.0, main_y + 1.0, usable_w - 2.0, main_h - 2.0, e(11), p.card, 1.0);
+        if pct_str.is_some() {
+            l.box_fill(left_x + usable_w - e(72), main_y + e(14), e(56), e(24), e(12), p.accent_btn, if dark { 0.24 } else { 0.12 });
+        }
+        let (bar_x, bar_y, bar_w, bar_h) = (left_x + e(16), main_y + e(46), usable_w - e(32), e(9));
+        l.box_fill(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0, p.track, 1.0);
+        match v.fraction {
+            Some(f) if f > 0.0 => l.box_fill(bar_x, bar_y, (bar_w * f as f32).max(bar_h), bar_h, bar_h / 2.0, p.accent_btn, 1.0),
+            Some(_) => {}
+            None => {
+                let seg = bar_w * 0.3;
+                let x = bar_x - seg + (bar_w + seg) * pulse;
+                let (x0, x1) = (x.max(bar_x), (x + seg).min(bar_x + bar_w));
+                if x1 > x0 {
+                    l.box_fill(x0, bar_y, x1 - x0, bar_h, bar_h / 2.0, p.accent_btn, 1.0);
+                }
+            }
+        }
+        // Horizontal + vertical dividers inside 2x2 telemetry grid.
+        l.box_fill(left_x + e(16), main_y + e(108), usable_w - e(32), scale.round().max(1.0), 0.0, p.line, 0.85);
+        l.box_fill(left_x + e(16), main_y + e(150), usable_w - e(32), scale.round().max(1.0), 0.0, p.line, 0.55);
+        l.box_fill(left_x + usable_w / 2.0, main_y + e(118), scale.round().max(1.0), e(66), 0.0, p.line, 0.7);
+
+        // Row 3: Active Release Banner OR Destination Folder Card.
+        if let (Some(lv), Some(color)) = (&v.release, release_color) {
+            if let Some((rx, ry, rw, rh)) = backup_release_card_rect(disp, canvas_w, canvas_h) {
+                let border = if release_card_hover { p.accent } else { p.card_border };
+                let bg = if release_card_hover { p.btn_hover } else { p.card };
+                l.box_fill(e(rx), e(ry), e(rw), e(rh), e(12), border, 1.0);
+                l.box_fill(e(rx) + 1.0, e(ry) + 1.0, e(rw) - 2.0, e(rh) - 2.0, e(11), bg, 1.0);
+                l.box_fill(e(rx) + 1.0, e(ry + 10), e(4), e(rh - 20), e(2), color, 1.0);
+                let (bx, by, bw) = (e(rx) + pad, e(ry + 58), e(rw) - 2.0 * pad);
+                l.box_fill(bx, by, bw, e(6), e(3), p.track, 1.0);
+                match lv.fraction {
+                    Some(f) if f > 0.0 => l.box_fill(bx, by, (bw * f as f32).max(e(6)), e(6), e(3), color, 1.0),
+                    Some(_) => {}
+                    None => {
+                        let seg = bw * 0.3;
+                        let x = bx - seg + (bw + seg) * pulse;
+                        let (x0, x1) = (x.max(bx), (x + seg).min(bx + bw));
+                        if x1 > x0 {
+                            l.box_fill(x0, by, x1 - x0, e(6), e(3), color, 1.0);
+                        }
+                    }
+                }
+            }
+        } else if let Some((dx, dy, dw, dh)) = backup_dest_card_rect(disp, canvas_w, canvas_h) {
+            let dst_hov = hover == Some(Hit::BackupDestChip);
+            l.box_fill(e(dx), e(dy), e(dw), e(dh), e(12), if dst_hov { p.accent } else { p.card_border }, 1.0);
+            l.box_fill(e(dx) + 1.0, e(dy) + 1.0, e(dw) - 2.0, e(dh) - 2.0, e(11), if dst_hov { p.btn_hover } else { p.card }, 1.0);
+            l.box_fill(e(dx + 12), e(dy + 11), e(36), e(36), e(10), p.accent_btn, if dark { 0.22 } else { 0.12 });
+            l.box_fill(e(dx + dw - 94), e(dy + 15), e(82), e(28), e(14), if dst_hov { p.accent_btn } else { p.btn }, 1.0);
+            if !dst_hov {
+                l.box_fill(e(dx + dw - 94), e(dy + 15), e(82), e(28), e(14), p.btn_border, 1.0);
+                l.box_fill(e(dx + dw - 93), e(dy + 16), e(80), e(26), e(13), p.btn, 1.0);
+            }
+        }
+
+        // Footer buttons (desktop pane aligned).
+        for b in disp.buttons() {
+            let (bx, by, bw, bh) = desktop_button_rect_in(b, disp, canvas_w, eff_h);
+            let (bg, border) = match b {
+                Button::Pause => (if btn_hover == Some(b) { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn),
+                Button::Release | Button::Folder => (if btn_hover == Some(b) { p.btn_hover } else { p.btn }, p.btn_border),
+            };
+            l.box_fill(e(bx), e(by), e(bw), e(bh), e(8), border, 1.0);
+            l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(7), bg, 1.0);
+        }
+
+        // ---- Desktop Text ----
+        let dc = l.dc;
+        unsafe { gdi::GdiFlush() };
+        text(dc, &f_title, t(T::DashTitulo), p.text, (left_x, e(TAB_BAR_H + 12), usable_w, e(26)), Align::Left);
+        text(dc, &f_sm, &v.total_line, p.secondary, (left_x, e(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+
+        // KPI 0: Hero Emerald Card text.
+        text(dc, &f_sm_b, t(T::DashKpiProgreso), [225, 245, 236], (e(k0x + 14), e(k0y + 14), e(k0w - 58), e(18)), Align::Left);
+        text(dc, &f_icon, "\u{E73E}", [255, 255, 255], (e(k0x + k0w - 40), e(k0y + 12), e(28), e(28)), Align::Center);
+        let hero_val = pct_str.as_deref().unwrap_or_else(|| v.indicator.text());
+        text(dc, &f_hero, hero_val, [255, 255, 255], (e(k0x + 14), e(k0y + 38), e(k0w - 28), e(32)), Align::Left);
+        text(dc, &f_sm, &v.title, [240, 252, 246], (e(k0x + 20), e(k0y + k0h - 30), e(k0w - 40), e(20)), Align::Left);
+
+        // KPI 1: Speed / Activity Card text.
+        text(dc, &f_sm_b, v.speed_label, p.secondary, (e(k1x + 14), e(k1y + 14), e(k1w - 58), e(18)), Align::Left);
+        text(dc, &f_icon, "\u{EC4A}", p.accent, (e(k1x + k1w - 40), e(k1y + 12), e(28), e(28)), Align::Center);
+        text(dc, &f_kpi, &v.speed, p.text, (e(k1x + 14), e(k1y + 40), e(k1w - 28), e(28)), Align::Left);
+        let now_sub = format!("{}: {}", t(T::FilaAhora), v.now);
+        text(dc, &f_sm, &now_sub, p.secondary, (e(k1x + 14), e(k1y + k1h - 28), e(k1w - 28), e(18)), Align::Left);
+
+        // KPI 2: Freeable iCloud Space Card text.
+        let (free_bytes, free_items) = free.map(|fr| (fr.all_bytes, fr.all_items)).unwrap_or((0, 0));
+        text(dc, &f_sm_b, t(T::DashKpiLiberar), p.secondary, (e(k2x + 14), e(k2y + 14), e(k2w - 58), e(18)), Align::Left);
+        text(dc, &f_sm_b, "↗", if free_hov { [255, 255, 255] } else { p.text }, (e(k2x + k2w - 40), e(k2y + 12), e(28), e(28)), Align::Center);
+        let free_val = crate::tray::panel::bytes_dec(free_bytes);
+        let free_col = if free_bytes > 0 { p.green } else { p.secondary };
+        text(dc, &f_kpi, &free_val, free_col, (e(k2x + 14), e(k2y + 40), e(k2w - 28), e(28)), Align::Left);
+        let free_sub = if free_items > 0 {
+            format!("{} · {}", crate::i18n::miles(free_items), t(T::DashKpiAbrir))
+        } else {
+            t(T::DashKpiAbrir).to_string()
+        };
+        text(dc, &f_sm, &free_sub, if free_hov { p.accent } else { p.secondary }, (e(k2x + 14), e(k2y + k2h - 28), e(k2w - 28), e(18)), Align::Left);
+
+        // Row 2: Main Sync Progress & 2x2 Telemetry text.
+        text(dc, &f_name, &v.title, p.text, (left_x + e(16), main_y + e(14), usable_w - e(96), e(24)), Align::Left);
+        if let Some(pct) = &pct_str {
+            text(dc, &f_sm_b, pct, p.accent, (left_x + usable_w - e(72), main_y + e(14), e(56), e(24)), Align::Center);
+        }
+        text(dc, &f_norm, &v.line, p.text, (left_x + e(16), main_y + e(62), usable_w - e(32), e(18)), Align::Left);
+        text(dc, &f_sm, &v.total_line, p.secondary, (left_x + e(16), main_y + e(82), usable_w - e(32), e(18)), Align::Left);
+
+        let grid_rows = [
+            (t(T::FilaAhora), &v.now),
+            (v.speed_label, &v.speed),
+            (t(T::FilaListado), &v.listing),
+            (t(T::FilaErrores), &v.errors),
+        ];
+        let half_w = usable_w / 2.0 - e(28);
+        for (i, (name, val)) in grid_rows.iter().enumerate() {
+            let (col_i, row_i) = (i % 2, i / 2);
+            let gx = if col_i == 0 { left_x + e(16) } else { left_x + usable_w / 2.0 + e(14) };
+            let gy = main_y + e(112 + row_i as i32 * 40);
+            text(dc, &f_sm, name, p.secondary, (gx, gy, half_w, e(36)), Align::Left);
+            let name_w = text_width(dc, &f_sm, name) + e(10);
+            text(dc, &f_sm_b, val, p.text, (gx + name_w, gy, (half_w - name_w).max(e(40)), e(36)), Align::Right);
+        }
+
+        // Row 3: Release or Destination text.
+        if let (Some(lv), Some(color)) = (&v.release, release_color) {
+            if let Some((rx, ry, rw, _)) = backup_release_card_rect(disp, canvas_w, canvas_h) {
+                let (x, width) = (e(rx) + pad, e(rw) - 2.0 * pad);
+                text(dc, &f_name, &lv.title, p.text, (x, e(ry + 10), width, e(20)), Align::Left);
+                let r_pct = lv.fraction.map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
+                let sub_w = if r_pct.is_some() { width - e(52) } else { width };
+                text(dc, &f_sm_b, &lv.subtitle, color, (x, e(ry + 32), sub_w, e(18)), Align::Left);
+                if let Some(pct) = &r_pct {
+                    text(dc, &f_btn, pct, color, (x + width - e(48), e(ry + 31), e(48), e(18)), Align::Right);
+                }
+                text(dc, &f_sm, &lv.line, p.text, (x, e(ry + 68), width, e(18)), Align::Left);
+                text(dc, &f_sm, &lv.line2, p.secondary, (x, e(ry + 86), width, e(18)), Align::Left);
+            }
+        } else if let Some((dx, dy, dw, dh)) = backup_dest_card_rect(disp, canvas_w, canvas_h) {
+            let dst_hov = hover == Some(Hit::BackupDestChip);
+            let dest_str = accounts
+                .and_then(|a| a.base_dest.as_deref())
+                .unwrap_or_else(|| t(T::CuentasSinDestino));
+            text(dc, &f_icon, "\u{E8B7}", p.accent, (e(dx + 12), e(dy + 11), e(36), e(36)), Align::Center);
+            text(dc, &f_sm_b, t(T::CopiaCarpeta), p.secondary, (e(dx + 58), e(dy + 10), e(dw - 160), e(16)), Align::Left);
+            text(dc, &f_norm, dest_str, p.text, (e(dx + 58), e(dy + 29), e(dw - 160), e(18)), Align::Left);
+            text(
+                dc,
+                &f_sm_b,
+                t(T::CopiaAbrir),
+                if dst_hov { p.accent_text } else { p.accent },
+                (e(dx + dw - 94), e(dy + 15), e(82), e(28)),
+                Align::Center,
+            );
+            let _ = dh;
+        }
+
+        for b in disp.buttons() {
+            let (bx, by, bw, bh) = desktop_button_rect_in(b, disp, canvas_w, eff_h);
+            let (label, color) = match b {
+                Button::Pause => (v.primary.text(), p.accent_text),
+                Button::Release => (t(T::BotLiberar), p.text),
+                Button::Folder => (t(T::BotCarpeta), p.text),
+            };
+            let font = if b == Button::Pause { &f_btn } else { &f_norm };
+            text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+        }
+        return;
+    }
+
+    // ---- Classic compact single-view layout (used by panel_demo & unit tests) ----
+    let extra_v = (eff_h - min_h).max(0);
+    let oy = (extra_v / 3).min(72);
+    let side = e(20).round() as i32;
+    let glyph = icon::paint(side as u32, APP);
+    l.image(&glyph, side, left_x.round() as i32, e(oy + 18).round() as i32);
+
     let label = v.indicator.text();
-    let label_w = text_width(l.dc, &f_sm, label);
+    let label_w = text_width(l.dc, &f_sm_b, label);
     let dot_x = right_x - label_w - e(14);
-    let dot_y = e(oy + 28);
+    let dot_y = e(oy + 26);
     if v.indicator.pulses() {
         let radius = e(4) + e(6) * pulse;
         l.box_fill(dot_x + e(4) - radius, dot_y - radius, radius * 2.0, radius * 2.0, radius, ind_color, 0.35 * (1.0 - pulse));
     }
     l.box_fill(dot_x, dot_y - e(4), e(8), e(8), e(4), ind_color, 1.0);
 
-    // Progress blocks (shapes first, then all text with GDI).
-    let bar_y = e(oy + 92);
-    l.box_fill(left_x, bar_y, usable_w, e(4), e(2), p.track, 1.0);
+    let (bar_x, bar_y, bar_w, bar_h) = (left_x, e(oy + 92), usable_w, e(4));
+    l.box_fill(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0, p.track, 1.0);
     match v.fraction {
-        Some(f) if f > 0.0 => l.box_fill(left_x, bar_y, (usable_w * f as f32).max(e(4)), e(4), e(2), p.accent, 1.0),
+        Some(f) if f > 0.0 => l.box_fill(bar_x, bar_y, (bar_w * f as f32).max(bar_h), bar_h, bar_h / 2.0, p.accent, 1.0),
         Some(_) => {}
         None => {
-            // Indeterminate: a segment sliding across the bar.
-            let seg = usable_w * 0.3;
-            let x = left_x - seg + (usable_w + seg) * pulse;
-            let (x0, x1) = (x.max(left_x), (x + seg).min(left_x + usable_w));
+            let seg = bar_w * 0.3;
+            let x = bar_x - seg + (bar_w + seg) * pulse;
+            let (x0, x1) = (x.max(bar_x), (x + seg).min(bar_x + bar_w));
             if x1 > x0 {
-                l.box_fill(x0, bar_y, x1 - x0, e(4), e(2), p.accent, 1.0);
+                l.box_fill(x0, bar_y, x1 - x0, bar_h, bar_h / 2.0, p.accent, 1.0);
             }
         }
     }
-    let card_y = e(oy + 152);
+
+    let card_y = e(oy + 154);
     let row_h = e(34);
     l.box_fill(left_x, card_y, usable_w, row_h * 4.0 + e(4), e(8), p.card_border, 1.0);
-    l.box_fill(left_x + 1.0, card_y + 1.0, usable_w - 2.0, row_h * 4.0 + e(4) - 2.0, e(8) - 1.0, p.card, 1.0);
+    l.box_fill(left_x + 1.0, card_y + 1.0, usable_w - 2.0, row_h * 4.0 + e(4) - 2.0, e(7), p.card, 1.0);
     for i in 1..4 {
         l.box_fill(left_x + e(12), card_y + e(2) + row_h * i as f32, usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
     }
 
-    // Free-up-space card: same card style, bar in its own color.
-    let release_color = v.release.as_ref().map(|lv| match lv.tone {
-        ReleaseTone::Active => p.amber,
-        ReleaseTone::Done => p.green,
-        ReleaseTone::Problem => p.orange,
-    });
     let release_y = e(oy + RELEASE_Y);
-    let pad = e(14);
     if let (Some(lv), Some(color)) = (&v.release, release_color) {
         let border = if release_card_hover { p.accent } else { p.card_border };
         let bg = if release_card_hover { p.btn_hover } else { p.card };
         l.box_fill(left_x, release_y, usable_w, e(RELEASE_HEIGHT), e(8), border, 1.0);
-        l.box_fill(left_x + 1.0, release_y + 1.0, usable_w - 2.0, e(RELEASE_HEIGHT) - 2.0, e(8) - 1.0, bg, 1.0);
+        l.box_fill(left_x + 1.0, release_y + 1.0, usable_w - 2.0, e(RELEASE_HEIGHT) - 2.0, e(7), bg, 1.0);
         let (bx, by, bw) = (left_x + pad, release_y + e(56), usable_w - 2.0 * pad);
         l.box_fill(bx, by, bw, e(4), e(2), p.track, 1.0);
         match lv.fraction {
@@ -2925,33 +3595,30 @@ fn paint_backup_body(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Op
         }
     }
 
-    // Buttons.
-    let disp = footer(v);
     for b in disp.buttons() {
         let (bx, by, bw, bh) = button_rect_in(b, disp, canvas_w, eff_h);
         let (bg, border) = match b {
-            Button::Pause => (if hover == Some(b) { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn),
-            Button::Release | Button::Folder => (if hover == Some(b) { p.btn_hover } else { p.btn }, p.btn_border),
+            Button::Pause => (if btn_hover == Some(b) { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn),
+            Button::Release | Button::Folder => (if btn_hover == Some(b) { p.btn_hover } else { p.btn }, p.btn_border),
         };
-
-        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
-        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(4) - 1.0, bg, 1.0);
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(5), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(4), bg, 1.0);
     }
 
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
-    let header_title = active_account.unwrap_or("iCopy");
-    text(dc, &f_name, header_title, p.text, (left_x + e(28), e(oy + 16), (usable_w - label_w - e(48)).max(e(80)), e(24)), Align::Left);
-    text(dc, &f_sm, label, p.secondary, (right_x - label_w - e(2), e(oy + 16), label_w + e(2), e(24)), Align::Right);
-    let pct_str = v.fraction.map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
+    text(dc, &f_name, "iCopy", p.text, (left_x + e(28), e(oy + 16), (usable_w - label_w - e(48)).max(e(80)), e(24)), Align::Left);
+    text(dc, &f_sm_b, label, p.secondary, (right_x - label_w - e(2), e(oy + 14), label_w + e(2), e(24)), Align::Right);
+
     let title_w = if pct_str.is_some() { usable_w - e(64) } else { usable_w };
-    text(dc, &f_title, &v.title, p.text, (left_x, e(oy + 50), title_w, e(32)), Align::Left);
+    text(dc, &f_title, &v.title, p.text, (left_x, e(oy + 54), title_w, e(30)), Align::Left);
     if let Some(pct) = &pct_str {
         let pct_color = if v.indicator.pulses() { p.accent } else { p.secondary };
-        text(dc, &f_name, pct, pct_color, (left_x + usable_w - e(60), e(oy + 54), e(60), e(26)), Align::Right);
+        text(dc, &f_name, pct, pct_color, (left_x + usable_w - e(60), e(oy + 56), e(60), e(26)), Align::Right);
     }
-    text(dc, &f_sm, &v.line, p.text, (left_x, e(oy + 104), usable_w, e(18)), Align::Left);
-    text(dc, &f_sm, &v.total_line, p.secondary, (left_x, e(oy + 124), usable_w, e(18)), Align::Left);
+    text(dc, &f_sm, &v.line, p.text, (left_x, e(oy + 102), usable_w, e(18)), Align::Left);
+    text(dc, &f_sm, &v.total_line, p.secondary, (left_x, e(oy + 121), usable_w, e(18)), Align::Left);
+
     let rows = [(t(T::FilaAhora), &v.now), (v.speed_label, &v.speed), (t(T::FilaListado), &v.listing), (t(T::FilaErrores), &v.errors)];
     for (i, (name, val)) in rows.iter().enumerate() {
         let y = card_y + e(2) + row_h * i as f32;
@@ -3146,7 +3813,7 @@ mod tests {
         );
         // Clicking outside an open dropdown dismisses it instead of activating underlying rows.
         assert_eq!(
-            hit_at(24.0, 200.0, Tab::Settings, f, 1, true, &fr, &s, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            hit_at(24.0, 400.0, Tab::Settings, f, 1, true, &fr, &s, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT),
             Some(Hit::DismissDropdown)
         );
         SettingSelect::Interval.apply(4, &mut s);
