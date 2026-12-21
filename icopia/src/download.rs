@@ -5,7 +5,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadError {
@@ -33,6 +34,9 @@ pub static BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 fn disk(e: std::io::Error) -> DownloadError {
     DownloadError::Disk(e.to_string())
 }
+
+/// Maximum time a socket may stay open without delivering any bytes before timing out.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn client() -> Client {
     Client::builder()
@@ -93,6 +97,20 @@ fn content_range_start(v: &str) -> Option<u64> {
 /// Leaves `size` bytes downloaded from `url` in `part`, resuming if matching content
 /// (`identity`, recorded in `<part>.meta`) already exists; otherwise starts from scratch.
 pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &str, cancel: &AtomicBool) -> Result<(), DownloadError> {
+    download_with_read_timeout(client, url, part, size, identity, cancel, READ_TIMEOUT)
+}
+
+/// Like [`download`], with an explicit per-read idle timeout (`read_timeout`) so stalled
+/// connections cannot block workers indefinitely and cancellation responds within ~100 ms.
+pub fn download_with_read_timeout(
+    client: &Client,
+    url: &str,
+    part: &Path,
+    size: u64,
+    identity: &str,
+    cancel: &AtomicBool,
+    read_timeout: Duration,
+) -> Result<(), DownloadError> {
     let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     match read_meta(part) {
         Some((id, synced)) if id == identity && have <= size => {
@@ -125,7 +143,13 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let mut resp = req.send().map_err(|e| DownloadError::Transient(format!("connection: {e}")))?;
+    let mut resp = req.send().map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            DownloadError::Cancelled
+        } else {
+            DownloadError::Transient(format!("connection: {e}"))
+        }
+    })?;
     let append = match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
             let start = resp
@@ -160,33 +184,72 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
     .map_err(disk)?;
     let mut written = if append { have } else { 0 };
     let mut unsynced = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let poll_step = read_timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10));
+    let mut last_data = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = sync_file(&file, part, identity, written);
             return Err(DownloadError::Cancelled);
         }
-        let n = match resp.read(&mut buf) {
-            Ok(n) => n,
-            Err(e) => {
+        match rx.recv_timeout(poll_step) {
+            Ok(Ok(chunk)) if chunk.is_empty() => break,
+            Ok(Ok(chunk)) => {
+                last_data = Instant::now();
+                file.write_all(&chunk).map_err(disk)?;
+                let n = chunk.len() as u64;
+                written += n;
+                BYTES_RECEIVED.fetch_add(n, Ordering::Relaxed);
+                unsynced += n;
+                if unsynced >= SYNC_EVERY {
+                    sync_file(&file, part, identity, written)?;
+                    unsynced = 0;
+                }
+            }
+            Ok(Err(e)) => {
                 let _ = sync_file(&file, part, identity, written);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(DownloadError::Cancelled);
+                }
                 return Err(DownloadError::Transient(format!("read: {e}")));
             }
-        };
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n]).map_err(disk)?;
-        written += n as u64;
-        BYTES_RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
-        unsynced += n as u64;
-        if cancel.load(Ordering::Relaxed) {
-            let _ = sync_file(&file, part, identity, written);
-            return Err(DownloadError::Cancelled);
-        }
-        if unsynced >= SYNC_EVERY {
-            sync_file(&file, part, identity, written)?;
-            unsynced = 0;
+            Err(RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = sync_file(&file, part, identity, written);
+                    return Err(DownloadError::Cancelled);
+                }
+                if last_data.elapsed() >= read_timeout {
+                    let _ = sync_file(&file, part, identity, written);
+                    return Err(DownloadError::Transient(format!(
+                        "read timed out after {}s without data",
+                        read_timeout.as_secs()
+                    )));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = sync_file(&file, part, identity, written);
+                return Err(DownloadError::Transient("download reader disconnected".into()));
+            }
         }
     }
     sync_file(&file, part, identity, written)?;
@@ -195,4 +258,73 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
         return Err(DownloadError::Transient(format!("incomplete download: {final_len} of {size} bytes")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    /// Spawns a local server that sends HTTP 200 headers + `prefix` bytes, then keeps the
+    /// TCP connection open without sending more data until `release` is set.
+    fn stalled_server(total_len: usize, prefix: &'static [u8], release: Arc<AtomicBool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(prefix);
+                let _ = stream.flush();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        format!("http://{addr}/stalled")
+    }
+
+    #[test]
+    fn stalled_connection_hits_read_timeout_and_preserves_partial_bytes() {
+        let release = Arc::new(AtomicBool::new(false));
+        let url = stalled_server(10_000, b"hello", release.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("video.mov.part");
+        let http = client();
+        let cancel = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let err = download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_millis(200)).unwrap_err();
+        release.store(true, Ordering::Relaxed);
+
+        assert!(started.elapsed() < Duration::from_secs(2), "stalled read must time out promptly: {:?}", started.elapsed());
+        assert!(matches!(err, DownloadError::Transient(_)), "expected transient timeout, got {err:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"hello", "synced bytes before stall are preserved for resume");
+    }
+
+    #[test]
+    fn stalled_connection_returns_cancelled_promptly_when_paused() {
+        let release = Arc::new(AtomicBool::new(false));
+        let url = stalled_server(10_000, b"abc", release.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("video.mov.part");
+        let http = client();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let err = download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_secs(30)).unwrap_err();
+        release.store(true, Ordering::Relaxed);
+
+        assert!(started.elapsed() < Duration::from_secs(1), "pause during stall must return promptly even with 30s read_timeout: {:?}", started.elapsed());
+        assert_eq!(err, DownloadError::Cancelled);
+    }
 }

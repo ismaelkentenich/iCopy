@@ -32,6 +32,12 @@ enum Ev {
     Tray(TrayIconEvent),
     /// Fresh registry read: totals (only when panel is open) and "free up space" progress.
     Read { progress: Option<icopia::registry::Progress>, release: Option<ReleaseProgress> },
+    /// Background-loaded inventory for opening the "Free up space" wizard without blocking the UI thread.
+    WizardInventory {
+        inventory: Vec<icopia::criteria::InventoryRow>,
+        now: i64,
+        preset: Option<FreePreset>,
+    },
     Update(UpdateEvent),
     /// Installer finished (exit code). If successful, it will normally have closed us already.
     InstallerFinished(Option<i32>),
@@ -68,6 +74,7 @@ fn center_of(r: &tray_icon::Rect) -> (i32, i32) {
 fn poll_registry(open: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<Ev>) {
     std::thread::spawn(move || {
         let mut opened: Option<(std::path::PathBuf, Registry)> = None;
+        let mut last_sent: Option<(Option<icopia::registry::Progress>, Option<ReleaseProgress>)> = None;
         let mut tick = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -80,10 +87,15 @@ fn poll_registry(open: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<E
             let Some(path) = Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia").join("registro.db")) else { continue };
             if opened.as_ref().is_none_or(|(r, _)| *r != path) {
                 opened = path.exists().then(|| Registry::open_readonly(&path).ok().map(|reg| (path, reg))).flatten();
+                last_sent = None;
             }
             let Some((_, reg)) = opened.as_ref() else { continue };
             let progress = if panel { reg.progress().ok() } else { None };
             let release = release_progress::read(reg);
+            if last_sent.as_ref().is_some_and(|(lp, lr)| *lp == progress && *lr == release) {
+                continue;
+            }
+            last_sent = Some((progress.clone(), release.clone()));
             if proxy.send_event(Ev::Read { progress, release }).is_err() {
                 return;
             }
@@ -253,33 +265,38 @@ pub fn main() {
     let mut installing: Option<bool> = None;
     let mut quit_after_install = false;
     let proxy_installer = event_loop.create_proxy();
+    let proxy_wizard = event_loop.create_proxy();
+    let wizard_loading = Arc::new(AtomicBool::new(false));
     let mut last_upd_check = Instant::now();
-    // Opens (or brings to front) the free-up-space wizard with the current registry inventory.
-    let open_wizard = |wizard: &mut Option<WizardWindow>, ev_target: &tao::event_loop::EventLoopWindowTarget<Ev>, release: &Option<ReleaseProgress>| {
-        let inventory = || {
-            Config::load()
+    // Requests opening the free-up-space wizard: brings an already active/visible wizard to front
+    // immediately, or loads the SQLite inventory on a background thread so the UI never freezes.
+    let request_open_wizard = move |wizard: &mut Option<WizardWindow>, release: &Option<ReleaseProgress>, preset: Option<FreePreset>| {
+        if let Some(a) = wizard.as_mut() {
+            let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
+            if a.is_visible() || active {
+                a.model.progress = release.clone();
+                a.show();
+                return;
+            }
+        }
+        if wizard_loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let proxy_w = proxy_wizard.clone();
+        let loading_flag = wizard_loading.clone();
+        std::thread::spawn(move || {
+            let inventory = Config::load()
                 .ok()
                 .and_then(|c| c.account_dest())
                 .map(|d| d.join(".icopia").join("registro.db"))
                 .filter(|r| r.exists())
                 .and_then(|r| Registry::open_readonly(&r).ok())
                 .and_then(|r| r.release_inventory().ok())
-                .unwrap_or_default()
-        };
-        let now = chrono::Utc::now().timestamp();
-        match wizard {
-            Some(a) => {
-                // An active deletion (or review) stays visible; otherwise, start fresh.
-                let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
-                if !a.is_visible() && !active {
-                    a.model.reset(inventory(), now);
-                }
-            }
-            None => *wizard = Some(WizardWindow::new(ev_target, Wizard::new(inventory(), now))),
-        }
-        let a = wizard.as_mut().expect("wizard");
-        a.model.progress = release.clone();
-        a.show();
+                .unwrap_or_default();
+            let now = chrono::Utc::now().timestamp();
+            loading_flag.store(false, Ordering::SeqCst);
+            let _ = proxy_w.send_event(Ev::WizardInventory { inventory, now, preset });
+        });
     };
     let (tx_wiz, cancel_wiz, control_wiz) = (tx.clone(), cancel.clone(), control.clone());
     let open_folder_wiz = open_folder_fn;
@@ -413,16 +430,57 @@ pub fn main() {
                 tooltip = tooltip_text(&state, release.as_ref());
             }
             Event::UserEvent(Ev::Read { progress, release: l }) => {
+                let mut changed = false;
                 if let Some(p) = progress {
+                    let prev = state.clone();
                     state.update_progress(&p);
+                    if state != prev {
+                        changed = true;
+                    }
                 }
-                release = l;
-                tooltip = tooltip_text(&state, release.as_ref());
+                if release != l {
+                    release = l;
+                    changed = true;
+                    if let Some(a) = wizard.as_mut() {
+                        a.model.progress = release.clone();
+                    }
+                    if let Some(p) = panel.as_mut() {
+                        p.set_release(release.clone());
+                    }
+                }
+                if changed {
+                    tooltip = tooltip_text(&state, release.as_ref());
+                }
+            }
+            Event::UserEvent(Ev::WizardInventory { inventory, now, preset }) => {
+                match wizard.as_mut() {
+                    Some(a) => {
+                        let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
+                        if !a.is_visible() && !active {
+                            a.model.reset(inventory, now);
+                        }
+                    }
+                    None => wizard = Some(WizardWindow::new(ev_target, Wizard::new(inventory, now))),
+                }
                 if let Some(a) = wizard.as_mut() {
                     a.model.progress = release.clone();
-                }
-                if let Some(p) = panel.as_mut() {
-                    p.set_release(release.clone());
+                    if let Some(pr) = preset {
+                        use icopia::criteria::ReleaseMedia;
+                        match pr {
+                            FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::All),
+                            FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::Videos),
+                            FreePreset::DownloadedPeriods => {
+                                let periods = Config::load().ok().and_then(|c| c.parsed_backup_periods().ok()).flatten();
+                                a.model.apply_preset(WizardMode::Years, 0, periods, ReleaseMedia::All);
+                            }
+                            FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, ReleaseMedia::All),
+                            FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, ReleaseMedia::All),
+                            FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, ReleaseMedia::All),
+                            FreePreset::TargetGb { gb, largest_first } => a.model.apply_target_gb(gb, largest_first),
+                        }
+                    }
+                    a.show();
+                    a.refresh();
                 }
             }
             Event::UserEvent(Ev::Update(ev)) => match ev {
@@ -520,43 +578,55 @@ pub fn main() {
                         launch_login(&tx, &cancel, paused, true);
                     }
                     Some(Action::SwitchAccount(email)) => {
-                        let mut c = Config::load().unwrap_or_default();
-                        c.add_account(&email);
-                        let _ = c.save();
-                        login_open = false;
-                        paused = false;
-                        i_pause.set_text(t(T::MenuPausar));
-                        cancel.store(true, Ordering::SeqCst);
-                        let _ = tx.send(Command::CopyNow);
+                        match Config::load().and_then(|mut c| {
+                            c.add_account(&email);
+                            c.save()
+                        }) {
+                            Ok(()) => {
+                                login_open = false;
+                                paused = false;
+                                i_pause.set_text(t(T::MenuPausar));
+                                cancel.store(true, Ordering::SeqCst);
+                                let _ = tx.send(Command::CopyNow);
+                            }
+                            Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                        }
                         p.reload_accounts();
                         p.refresh(&state);
                     }
                     Some(Action::Logout) => {
-                        let mut c = Config::load().unwrap_or_default();
-                        if let Some(id) = c.apple_id.clone() {
-                            config::clear_session_for(&id);
-                            c.remove_account(&id);
-                            let _ = c.save();
-                        }
-                        cancel.store(true, Ordering::SeqCst);
-                        if c.apple_id.is_some() {
-                            login_open = false;
-                            let _ = tx.send(Command::CopyNow);
-                        } else {
-                            // Stay signed out without auto-popping the login dialog.
-                            login_open = true;
-                            let _ = tx.send(Command::CopyNow);
+                        match Config::load() {
+                            Ok(mut c) => {
+                                if let Some(id) = c.apple_id.clone() {
+                                    c.remove_account(&id);
+                                    match c.save() {
+                                        Ok(()) => {
+                                            config::clear_session_for(&id);
+                                            cancel.store(true, Ordering::SeqCst);
+                                            login_open = c.apple_id.is_none();
+                                            let _ = tx.send(Command::CopyNow);
+                                        }
+                                        Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                                    }
+                                }
+                            }
+                            Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
                         }
                         p.reload_accounts();
                         p.refresh(&state);
                     }
                     Some(Action::ChangeDest) => {
                         if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
-                            let mut c = Config::load().unwrap_or_default();
-                            c.dest = Some(dir);
-                            let _ = c.save();
-                            cancel.store(true, Ordering::SeqCst);
-                            let _ = tx.send(Command::CopyNow);
+                            match Config::load().and_then(|mut c| {
+                                c.dest = Some(dir);
+                                c.save()
+                            }) {
+                                Ok(()) => {
+                                    cancel.store(true, Ordering::SeqCst);
+                                    let _ = tx.send(Command::CopyNow);
+                                }
+                                Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                            }
                             p.reload_accounts();
                             p.refresh(&state);
                         }
@@ -580,7 +650,7 @@ pub fn main() {
                         open_folder();
                     }
                     Some(Action::Release) => {
-                        open_wizard(&mut wizard, ev_target, &release);
+                        request_open_wizard(&mut wizard, &release, None);
                     }
                     Some(Action::ReleaseTogglePause) => {
                         let next = !control.pause.load(Ordering::SeqCst);
@@ -596,23 +666,7 @@ pub fn main() {
                         p.refresh(&state);
                     }
                     Some(Action::ReleasePreset(preset)) => {
-                        use icopia::criteria::ReleaseMedia;
-                        open_wizard(&mut wizard, ev_target, &release);
-                        if let Some(a) = wizard.as_mut() {
-                            match preset {
-                                FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::All),
-                                FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::Videos),
-                                FreePreset::DownloadedPeriods => {
-                                    let periods = Config::load().ok().and_then(|c| c.parsed_backup_periods().ok()).flatten();
-                                    a.model.apply_preset(WizardMode::Years, 0, periods, ReleaseMedia::All);
-                                }
-                                FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, ReleaseMedia::All),
-                                FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, ReleaseMedia::All),
-                                FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, ReleaseMedia::All),
-                                FreePreset::TargetGb { gb, largest_first } => a.model.apply_target_gb(gb, largest_first),
-                            }
-                            a.refresh();
-                        }
+                        request_open_wizard(&mut wizard, &release, Some(preset));
                     }
                     Some(Action::VerifyAll) => {
                         let _ = tx.send(Command::Verify);
@@ -727,21 +781,29 @@ pub fn main() {
                 if let Some(p) = panel.as_mut() {
                     p.hide();
                 }
-                open_wizard(&mut wizard, ev_target, &release);
+                request_open_wizard(&mut wizard, &release, None);
             } else if id == *i_login.id() {
                 launch_login(&tx, &cancel, paused, false);
             } else if id == *i_add_account.id() {
                 launch_login(&tx, &cancel, paused, true);
             } else if id == *i_logout.id() {
-                let mut c = Config::load().unwrap_or_default();
-                if let Some(acc) = c.apple_id.clone() {
-                    config::clear_session_for(&acc);
-                    c.remove_account(&acc);
-                    let _ = c.save();
+                match Config::load() {
+                    Ok(mut c) => {
+                        if let Some(acc) = c.apple_id.clone() {
+                            c.remove_account(&acc);
+                            match c.save() {
+                                Ok(()) => {
+                                    config::clear_session_for(&acc);
+                                    cancel.store(true, Ordering::SeqCst);
+                                    login_open = c.apple_id.is_none();
+                                    let _ = tx.send(Command::CopyNow);
+                                }
+                                Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                            }
+                        }
+                    }
+                    Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
                 }
-                cancel.store(true, Ordering::SeqCst);
-                login_open = c.apple_id.is_none();
-                let _ = tx.send(Command::CopyNow);
                 if let Some(p) = panel.as_mut() {
                     p.reload_accounts();
                     p.refresh(&state);
@@ -749,19 +811,32 @@ pub fn main() {
             } else if id == *i_open.id() {
                 open_folder();
             } else if id == *i_dest.id() {
-                if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
-                    let mut c = Config::load().unwrap_or_default();
-                    c.dest = Some(p);
-                    let _ = c.save();
-                    cancel.store(true, Ordering::SeqCst);
-                    let _ = tx.send(Command::CopyNow);
+                if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
+                    match Config::load().and_then(|mut c| {
+                        c.dest = Some(dir);
+                        c.save()
+                    }) {
+                        Ok(()) => {
+                            cancel.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Command::CopyNow);
+                        }
+                        Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                    }
                 }
             } else if id == *i_auto.id() {
-                let _ = autostart::set_enabled(i_auto.is_checked());
+                if let Err(e) = autostart::set_enabled(i_auto.is_checked()) {
+                    i_auto.set_checked(autostart::is_enabled());
+                    notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]));
+                }
             } else if id == *i_upd_auto.id() {
-                let mut c = Config::load().unwrap_or_default();
-                c.auto_update = i_upd_auto.is_checked();
-                let _ = c.save();
+                let desired = i_upd_auto.is_checked();
+                if let Err(e) = Config::load().and_then(|mut c| {
+                    c.auto_update = desired;
+                    c.save()
+                }) {
+                    i_upd_auto.set_checked(!desired);
+                    notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]));
+                }
             } else if id == *i_check.id() {
                 match &pending {
                     // Already downloaded and verified: install (backup, if any, resumes on its own afterwards)...

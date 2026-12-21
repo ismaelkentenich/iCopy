@@ -94,6 +94,7 @@ fn load_accounts_view() -> AccountsView {
         accounts: cfg.all_accounts(),
         base_dest: cfg.account_dest().or(cfg.dest).map(|d| d.display().to_string()),
         sync_all: cfg.sync_all_accounts,
+        save_error: None,
     }
 }
 
@@ -220,7 +221,7 @@ fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
         .unwrap_or_default()
 }
 
-fn load_settings_view() -> SettingsView {
+fn load_settings_view(cached_periods: Vec<crate::registry::PeriodAvailability>) -> SettingsView {
     let cfg = Config::load().unwrap_or_default();
     let periods = cfg.effective_backup_periods().unwrap_or_default().to_string();
     let use_periods = !periods.trim().is_empty();
@@ -232,7 +233,7 @@ fn load_settings_view() -> SettingsView {
         use_periods,
         periods_input: periods,
         periods_focused: false,
-        available_periods: load_available_periods(),
+        available_periods: cached_periods,
         expanded_year: None,
         media_filter: cfg.media_filter,
         min_free_gb: cfg.min_free_gb,
@@ -246,6 +247,7 @@ fn load_settings_view() -> SettingsView {
         auto_update: cfg.auto_update,
         saved_flash: false,
         dirty: false,
+        save_error: None,
         open_dropdown: None,
         scroll: 0,
     }
@@ -301,6 +303,9 @@ pub struct Panel {
     last_logs_load: Option<Instant>,
     last_theme_check: Option<Instant>,
     last_taskbar: Option<(TaskbarState, u64)>,
+    /// Non-blocking receivers for background SQLite inventory / period queries.
+    free_rx: Option<std::sync::mpsc::Receiver<FreeSpaceView>>,
+    periods_rx: Option<std::sync::mpsc::Receiver<Vec<crate::registry::PeriodAvailability>>>,
 }
 
 impl Panel {
@@ -322,7 +327,13 @@ impl Panel {
             .expect("main window");
         let dark = panel_gdi::dark_theme();
         apply_dark_titlebar(window.hwnd() as HWND, dark);
-        Panel {
+        let accounts = load_accounts_view();
+        let initial_free = FreeSpaceView {
+            active_account: accounts.active.clone(),
+            quick_largest_first: true,
+            ..FreeSpaceView::default()
+        };
+        let mut panel = Panel {
             window,
             canvas: None,
             scale: 1.0,
@@ -330,9 +341,9 @@ impl Panel {
             logical_h: panel_gdi::DEFAULT_HEIGHT,
             dark,
             tab: Tab::Backup,
-            accounts: load_accounts_view(),
-            free: load_free_space_view(),
-            settings: load_settings_view(),
+            accounts,
+            free: initial_free,
+            settings: load_settings_view(Vec::new()),
             settings_saved_at: None,
             logs: LogsView::default(),
             logs_copied_at: None,
@@ -350,12 +361,81 @@ impl Panel {
             t0: Instant::now(),
             release: None,
             footer: panel_gdi::Footer::default(),
-            last_free_load: Some(Instant::now()),
-            last_periods_load: Some(Instant::now()),
+            last_free_load: None,
+            last_periods_load: None,
             last_accounts_load: Some(Instant::now()),
             last_logs_load: None,
             last_theme_check: Some(Instant::now()),
             last_taskbar: None,
+            free_rx: None,
+            periods_rx: None,
+        };
+        panel.request_free_reload();
+        panel.request_periods_reload();
+        panel
+    }
+
+    /// Spawns a background SQLite read for the Free up view (no-op if already in flight).
+    fn request_free_reload(&mut self) {
+        if self.free_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.free_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(load_free_space_view());
+        });
+    }
+
+    /// Spawns a background SQLite read for available backup periods (no-op if already in flight).
+    fn request_periods_reload(&mut self) {
+        if self.periods_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.periods_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(load_available_periods());
+        });
+    }
+
+    /// Drains any completed background SQLite loads without blocking the UI thread.
+    fn poll_async_loads(&mut self, state: &UiState) {
+        if let Some(rx) = &self.free_rx {
+            match rx.try_recv() {
+                Ok(mut fresh) => {
+                    let prev_confirm = self.free.confirm_restore;
+                    let prev_scroll = self.free.scroll;
+                    let prev_largest = self.free.quick_largest_first;
+                    let prev_order_open = self.free.order_dropdown_open;
+                    fresh.quick_largest_first = prev_largest;
+                    fresh.order_dropdown_open = prev_order_open;
+                    fresh.confirm_restore = prev_confirm.filter(|&i| i < fresh.recent_deletions.len());
+                    let max_f = panel_gdi::free_max_scroll_for(&fresh, self.logical_h);
+                    fresh.scroll = prev_scroll.clamp(0, max_f);
+                    fresh.verifying = match state.phase {
+                        Phase::Verifying { done, total } => Some((done, total)),
+                        _ => None,
+                    };
+                    self.free = fresh;
+                    self.sync_free_release_fields();
+                    self.last_free_load = Some(Instant::now());
+                    self.free_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.free_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.periods_rx {
+            match rx.try_recv() {
+                Ok(periods) => {
+                    self.settings.available_periods = periods;
+                    self.last_periods_load = Some(Instant::now());
+                    self.periods_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.periods_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
     }
 
@@ -364,19 +444,29 @@ impl Panel {
         self.accounts = load_accounts_view();
     }
 
-    /// Reloads settings from `config.json` and Windows autostart state.
+    /// Reloads settings from `config.json` and refreshes periods asynchronously.
     pub fn reload_settings(&mut self) {
-        self.settings = load_settings_view();
+        let cached = std::mem::take(&mut self.settings.available_periods);
+        self.settings = load_settings_view(cached);
+        self.request_periods_reload();
     }
 
     fn save_settings(&mut self) -> bool {
+        self.settings.save_error = None;
+        self.settings.saved_flash = false;
         if self.settings.use_periods {
             let trimmed = self.settings.periods_input.trim();
             if trimmed.is_empty() || crate::criteria::parse_periods(trimmed).is_err() {
                 return false;
             }
         }
-        let mut cfg = Config::load().unwrap_or_default();
+        let mut cfg = match Config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+                return false;
+            }
+        };
         cfg.auto_check = self.settings.auto_check;
         cfg.interval_hours = self.settings.interval_hours;
         cfg.auto_save = self.settings.auto_save;
@@ -401,12 +491,20 @@ impl Panel {
             entry.backup_periods = new_periods.clone();
         }
         cfg.backup_periods = new_periods;
+        if let Err(e) = cfg.save() {
+            self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+            return false;
+        }
+        if let Err(e) = autostart::set_enabled(self.settings.autostart) {
+            self.settings.autostart = autostart::is_enabled();
+            self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+            return false;
+        }
         cfg.apply_language();
-        let _ = cfg.save();
-        let _ = autostart::set_enabled(self.settings.autostart);
         self.settings_saved_at = Some(Instant::now());
         self.settings.saved_flash = true;
         self.settings.dirty = false;
+        self.settings.save_error = None;
         true
     }
 
@@ -419,14 +517,10 @@ impl Panel {
                 self.reload_accounts();
                 self.last_accounts_load = Some(Instant::now());
             } else if tab == Tab::FreeSpace {
-                let prev_largest = self.free.quick_largest_first;
-                self.free = load_free_space_view();
-                self.free.quick_largest_first = prev_largest;
                 self.sync_free_release_fields();
-                self.last_free_load = Some(Instant::now());
+                self.request_free_reload();
             } else if tab == Tab::Settings && !self.settings.dirty {
                 self.reload_settings();
-                self.last_periods_load = Some(Instant::now());
             } else if tab == Tab::Logs {
                 self.logs.scroll = 0;
                 self.reload_logs();
@@ -469,9 +563,13 @@ impl Panel {
         }
     }
 
-    /// New "free up space" progress (or `None`): shown on the next repaint.
-    pub fn set_release(&mut self, p: Option<ReleaseProgress>) {
+    /// New "free up space" progress (or `None`): returns `true` only when the value changed.
+    pub fn set_release(&mut self, p: Option<ReleaseProgress>) -> bool {
+        if self.release == p {
+            return false;
+        }
         self.release = p;
+        true
     }
 
     pub fn id(&self) -> WindowId {
@@ -598,8 +696,11 @@ impl Panel {
     }
 
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
-    /// release bar moves).
+    /// release bar moves; async SQLite loads are polled quickly while in flight).
     pub fn interval(&self, state: &UiState) -> Duration {
+        if self.free_rx.is_some() || self.periods_rx.is_some() {
+            return Duration::from_millis(60);
+        }
         let animate_release = self
             .release
             .as_ref()
@@ -630,6 +731,7 @@ impl Panel {
 
     /// Repaints the content and blits it to the screen.
     pub fn refresh(&mut self, state: &UiState) {
+        self.poll_async_loads(state);
         if self.is_visible() && !self.is_minimized() {
             match self.tab {
                 Tab::Backup | Tab::Accounts => {
@@ -637,20 +739,13 @@ impl Panel {
                         self.reload_accounts();
                         self.last_accounts_load = Some(Instant::now());
                     }
+                    if self.tab == Tab::Backup && self.last_free_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+                        self.request_free_reload();
+                    }
                 }
                 Tab::FreeSpace => {
                     if self.last_free_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                        let prev_confirm = self.free.confirm_restore;
-                        let prev_scroll = self.free.scroll;
-                        let prev_largest = self.free.quick_largest_first;
-                        let prev_order_open = self.free.order_dropdown_open;
-                        self.free = load_free_space_view();
-                        self.free.quick_largest_first = prev_largest;
-                        self.free.order_dropdown_open = prev_order_open;
-                        self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
-                        let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
-                        self.free.scroll = prev_scroll.clamp(0, max_f);
-                        self.last_free_load = Some(Instant::now());
+                        self.request_free_reload();
                     }
                     self.sync_free_release_fields();
                     self.free.verifying = match state.phase {
@@ -665,8 +760,7 @@ impl Panel {
                     }
                     self.settings.saved_flash = flash;
                     if self.last_periods_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                        self.settings.available_periods = load_available_periods();
-                        self.last_periods_load = Some(Instant::now());
+                        self.request_periods_reload();
                     }
                 }
                 Tab::Logs => {
@@ -1338,10 +1432,18 @@ impl Panel {
                         return None;
                     }
                     Hit::AccountsSyncAll => {
-                        let mut c = Config::load().unwrap_or_default();
-                        c.sync_all_accounts = !c.sync_all_accounts;
-                        let _ = c.save();
-                        self.reload_accounts();
+                        match Config::load().and_then(|mut c| {
+                            c.sync_all_accounts = !c.sync_all_accounts;
+                            c.save()
+                        }) {
+                            Ok(()) => {
+                                self.reload_accounts();
+                            }
+                            Err(e) => {
+                                self.reload_accounts();
+                                self.accounts.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+                            }
+                        }
                         self.paint(state);
                         self.blit();
                         return None;

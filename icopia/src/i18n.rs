@@ -345,6 +345,7 @@ fn pt_text(k: T) -> Option<&'static str> {
         T::DashKpiActividad => "Atividade",
         T::DashKpiLiberar => "Pronto p/ liberar",
         T::DashKpiAbrir => "Ver opções ↗",
+        T::LogNoGuardada => "Não foi possível salvar a configuração: {e}",
         T::MenuAbrirApp => "Abrir iCopy",
         T::MenuCopiar => "Copiar agora",
         T::MenuPausar => "Pausar",

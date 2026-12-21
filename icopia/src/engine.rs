@@ -349,6 +349,7 @@ pub fn run_round_with(
                     Ok(v) => {
                         if let Err(e) = registry.lock().unwrap().mark_verified_with(&t.asset_id, t.kind, &v.sha, v.atypical) {
                             logger::write(&data_dir, &format!("ERROR registry {}: {e:#}", t.asset_id));
+                            failed.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let label = t.path.as_deref().unwrap_or(&t.base_name);
                             let short_sha = &v.sha[..v.sha.len().min(12)];
@@ -361,8 +362,8 @@ pub fn run_round_with(
                                     t.size as f64 / (1024.0 * 1024.0),
                                 ),
                             );
+                            verified.fetch_add(1, Ordering::Relaxed);
                         }
-                        verified.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(PartError::Cancelled) => break,
                     Err(PartError::Download(DownloadError::UrlExpired(_)))

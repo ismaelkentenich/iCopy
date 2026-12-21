@@ -137,6 +137,51 @@ CREATE TABLE IF NOT EXISTS partes(
   PRIMARY KEY(asset_id, tipo)
 );
 CREATE INDEX IF NOT EXISTS partes_estado ON partes(estado, proximo_intento);
+CREATE INDEX IF NOT EXISTS partes_estado_tamano ON partes(estado, tamano);
+CREATE TABLE IF NOT EXISTS progreso_cache(
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  parts INTEGER NOT NULL,
+  verified INTEGER NOT NULL,
+  with_error INTEGER NOT NULL,
+  total_bytes INTEGER NOT NULL,
+  verified_bytes INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO progreso_cache(id, parts, verified, with_error, total_bytes, verified_bytes)
+SELECT 1,
+       COUNT(*),
+       COALESCE(SUM(estado = 'verificado'), 0),
+       COALESCE(SUM(estado = 'error'), 0),
+       COALESCE(SUM(tamano), 0),
+       COALESCE(SUM(CASE WHEN estado = 'verificado' THEN tamano ELSE 0 END), 0)
+FROM partes;
+CREATE TRIGGER IF NOT EXISTS partes_ai_prog AFTER INSERT ON partes BEGIN
+  UPDATE progreso_cache SET
+    parts = parts + 1,
+    verified = verified + (NEW.estado = 'verificado'),
+    with_error = with_error + (NEW.estado = 'error'),
+    total_bytes = total_bytes + NEW.tamano,
+    verified_bytes = verified_bytes + CASE WHEN NEW.estado = 'verificado' THEN NEW.tamano ELSE 0 END
+  WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS partes_ad_prog AFTER DELETE ON partes BEGIN
+  UPDATE progreso_cache SET
+    parts = parts - 1,
+    verified = verified - (OLD.estado = 'verificado'),
+    with_error = with_error - (OLD.estado = 'error'),
+    total_bytes = total_bytes - OLD.tamano,
+    verified_bytes = verified_bytes - CASE WHEN OLD.estado = 'verificado' THEN OLD.tamano ELSE 0 END
+  WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS partes_au_prog AFTER UPDATE OF estado, tamano ON partes BEGIN
+  UPDATE progreso_cache SET
+    verified = verified - (OLD.estado = 'verificado') + (NEW.estado = 'verificado'),
+    with_error = with_error - (OLD.estado = 'error') + (NEW.estado = 'error'),
+    total_bytes = total_bytes - OLD.tamano + NEW.tamano,
+    verified_bytes = verified_bytes
+      - CASE WHEN OLD.estado = 'verificado' THEN OLD.tamano ELSE 0 END
+      + CASE WHEN NEW.estado = 'verificado' THEN NEW.tamano ELSE 0 END
+  WHERE id = 1;
+END;
 "#;
 
 // A change in size, extension, or checksum means the file in iCloud changed (e.g. a new edit).
@@ -809,16 +854,25 @@ impl Registry {
     }
 
     pub fn progress(&self) -> Result<Progress> {
-        let (parts, verified, with_error, total_bytes, verified_bytes): (i64, i64, i64, i64, i64) = self.con.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(estado = 'verificado'), 0),
-                    COALESCE(SUM(estado = 'error'), 0),
-                    COALESCE(SUM(tamano), 0),
-                    COALESCE(SUM(CASE WHEN estado = 'verificado' THEN tamano ELSE 0 END), 0)
-             FROM partes",
+        let cached: rusqlite::Result<(i64, i64, i64, i64, i64)> = self.con.query_row(
+            "SELECT parts, verified, with_error, total_bytes, verified_bytes FROM progreso_cache WHERE id = 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        );
+        let (parts, verified, with_error, total_bytes, verified_bytes) = match cached {
+            Ok(row) => row,
+            // Fallback for read-only connections opened on an older unmigrated database.
+            Err(_) => self.con.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(estado = 'verificado'), 0),
+                        COALESCE(SUM(estado = 'error'), 0),
+                        COALESCE(SUM(tamano), 0),
+                        COALESCE(SUM(CASE WHEN estado = 'verificado' THEN tamano ELSE 0 END), 0)
+                 FROM partes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?,
+        };
         Ok(Progress {
             parts: parts as u64,
             verified: verified as u64,
@@ -1270,5 +1324,44 @@ mod tests {
         let rc = r.release_candidates_for(100, &c_photos, now).unwrap();
         assert_eq!(rc.candidates.iter().map(|c| c.asset_id.as_str()).collect::<Vec<_>>(), vec!["P1", "P2"]);
         assert_eq!(rc.candidates.len() as u64, select(&inv, &c_photos, now).items);
+    }
+
+    #[test]
+    fn progress_cache_stays_exact_across_transitions() {
+        let mut r = Registry::in_memory().unwrap();
+        let assert_matches_summary = |r: &Registry| {
+            let p = r.progress().unwrap();
+            let s = r.summary().unwrap();
+            assert_eq!(
+                (p.parts, p.verified, p.with_error, p.total_bytes, p.verified_bytes),
+                (s.parts, s.verified, s.with_error, s.total_bytes, s.verified_bytes)
+            );
+        };
+        assert_matches_summary(&r);
+        r.upsert_asset(&asset("A1", "PrimarySync", AUG, &[(Original, 100), (Live, 50)]), 1).unwrap();
+        r.upsert_asset(&asset("A2", "PrimarySync", AUG, &[(Original, 200)]), 1).unwrap();
+        assert_matches_summary(&r);
+
+        r.mark_verified("A1", Original, "sha1").unwrap();
+        assert_matches_summary(&r);
+
+        // Push A1/Live to 'error' state (10 consecutive failures).
+        for i in 0..10 {
+            r.record_failure("A1", Live, "HTTP 500", 1000 + i).unwrap();
+        }
+        assert_eq!(r.progress().unwrap().with_error, 1);
+        assert_matches_summary(&r);
+
+        // Size change on verified part resets it to pending and updates total_bytes & verified_bytes.
+        r.upsert_asset(&asset("A1", "PrimarySync", AUG, &[(Original, 180), (Live, 50)]), 2).unwrap();
+        assert_eq!(r.progress().unwrap().verified, 0);
+        assert_eq!(r.progress().unwrap().total_bytes, 430);
+        assert_matches_summary(&r);
+
+        // Mark verified again, then delete a part to exercise AFTER DELETE trigger.
+        r.mark_verified("A2", Original, "sha2").unwrap();
+        assert_matches_summary(&r);
+        r.con.execute("DELETE FROM partes WHERE asset_id = 'A2'", []).unwrap();
+        assert_matches_summary(&r);
     }
 }

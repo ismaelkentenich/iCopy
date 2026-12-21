@@ -157,6 +157,8 @@ pub struct SettingsView {
     pub saved_flash: bool,
     /// True when the user modified settings that haven't been saved yet.
     pub dirty: bool,
+    /// Error message when saving config or autostart failed.
+    pub save_error: Option<String>,
     /// Currently open select dropdown in Settings, if any.
     pub open_dropdown: Option<SettingSelect>,
     /// Vertical scroll offset in 96-dpi pixels for the Settings body.
@@ -444,6 +446,7 @@ pub struct AccountsView {
     pub accounts: Vec<String>,
     pub base_dest: Option<String>,
     pub sync_all: bool,
+    pub save_error: Option<String>,
 }
 
 /// Interactive element under the cursor in the tabbed main window.
@@ -2012,7 +2015,11 @@ fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scal
     unsafe { gdi::GdiFlush() };
 
     text(dc, &f_title, t(T::CuentasTitulo), p.text, (left_x, e(TAB_BAR_H + 10), usable_w, e(26)), Align::Left);
-    text(dc, &f_sm, t(T::CuentasSub), p.secondary, (left_x, e(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+    if let Some(err) = &accounts.save_error {
+        text(dc, &f_sm_b, err, p.red, (left_x, e(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+    } else {
+        text(dc, &f_sm, t(T::CuentasSub), p.secondary, (left_x, e(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+    }
 
     text(dc, &f_sm_b, t(T::CuentasDestino), p.secondary, (left_x + e(12), dest_y + e(6), usable_w - e(114), e(16)), Align::Left);
     let dest_str = accounts.base_dest.as_deref().unwrap_or_else(|| t(T::CuentasSinDestino));
@@ -2946,7 +2953,11 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     if s.dirty && !s.saved_flash {
         text(dc, &f_sm_b, &format!("● {}", t(T::AjustesSinGuardar)), p.orange, (left_x + usable_w - e(190), sy(TAB_BAR_H + 12), e(190), e(20)), Align::Right);
     }
-    text(dc, &f_sm, t(T::AjustesSub), p.secondary, (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)), Align::Left);
+    if let Some(err) = &s.save_error {
+        text(dc, &f_sm_b, err, p.red, (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)), Align::Left);
+    } else {
+        text(dc, &f_sm, t(T::AjustesSub), p.secondary, (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)), Align::Left);
+    }
 
     // Section headers above each of the 4 cards.
     text(dc, &f_sm_b, t(T::AjustesSecSync), p.accent, (left_x + e(2), sy(SET_SYNC_Y - 18), usable_w, e(16)), Align::Left);
