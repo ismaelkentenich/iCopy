@@ -40,7 +40,10 @@ Usage:
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pause = args.iter().any(|a| a == "--pause" || a == "--pausa");
-    let args: Vec<String> = args.into_iter().filter(|a| a != "--pause" && a != "--pausa").collect();
+    let args: Vec<String> = args
+        .into_iter()
+        .filter(|a| a != "--pause" && a != "--pausa")
+        .collect();
     let r = run(&args);
     if let Err(e) = &r {
         eprintln!("\nError: {e:#}");
@@ -92,7 +95,10 @@ fn prompt(text: &str) -> Result<String> {
 }
 
 fn open_bridge(cfg: &Config) -> Result<Bridge> {
-    let apple_id = cfg.apple_id.as_deref().context("No Apple ID configured: run `icopia login`")?;
+    let apple_id = cfg
+        .apple_id
+        .as_deref()
+        .context("No Apple ID configured: run `icopia login`")?;
     Bridge::start(apple_id, &config::session_dir(), &config::bridge_log())
 }
 
@@ -187,9 +193,17 @@ fn cmd_diagnose() -> Result<()> {
     );
     let (url, size) = first.context("Library is empty")?;
     let end = size.min(1024).saturating_sub(1);
-    let resp = reqwest::blocking::Client::new().get(&url).header("Range", format!("bytes=0-{end}")).send()?;
+    let resp = reqwest::blocking::Client::new()
+        .get(&url)
+        .header("Range", format!("bytes=0-{end}"))
+        .send()?;
     let status = resp.status().as_u16();
-    let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+    let range = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
     println!("Test download without cookies: HTTP {status}, Content-Range: {range}");
     match status {
         206 => println!("OK: downloads work and support resuming."),
@@ -200,11 +214,15 @@ fn cmd_diagnose() -> Result<()> {
 }
 
 fn dest_of(cfg: &Config) -> Result<PathBuf> {
-    let base = cfg.dest.as_ref().context("No destination configured: run `icopia dest <folder>`")?;
+    let base = cfg
+        .dest
+        .as_ref()
+        .context("No destination configured: run `icopia dest <folder>`")?;
     if !base.is_dir() {
         return Ok(cfg.account_dest().expect("base exists"));
     }
-    cfg.ensure_account_dest()?.context("No destination configured: run `icopia dest <folder>`")
+    cfg.ensure_account_dest()?
+        .context("No destination configured: run `icopia dest <folder>`")
 }
 
 fn open_registry(dest: &Path) -> Result<Registry> {
@@ -213,18 +231,33 @@ fn open_registry(dest: &Path) -> Result<Registry> {
 
 fn print_summary(reg: &Registry) -> Result<()> {
     let r = reg.summary()?;
-    println!("Known iCloud items: {} (complete: {})", r.assets, r.complete_assets);
+    println!(
+        "Known iCloud items: {} (complete: {})",
+        r.assets, r.complete_assets
+    );
     println!(
         "Verified files: {} of {} ({:.1} of {:.1} GB)",
-        r.verified, r.parts, r.verified_bytes as f64 / 1e9, r.total_bytes as f64 / 1e9
+        r.verified,
+        r.parts,
+        r.verified_bytes as f64 / 1e9,
+        r.total_bytes as f64 / 1e9
     );
-    println!("Pending: {}   With error: {}   Deleted from iCloud: {}", r.pending, r.with_error, r.deleted_icloud);
+    println!(
+        "Pending: {}   With error: {}   Deleted from iCloud: {}",
+        r.pending, r.with_error, r.deleted_icloud
+    );
     if r.atypical_structure > 0 {
-        println!("Atypical structure (confirmed by double download): {}", r.atypical_structure);
+        println!(
+            "Atypical structure (confirmed by double download): {}",
+            r.atypical_structure
+        );
     }
     if let Some(m) = reg.list_mark()? {
         if let Some(f) = chrono::DateTime::from_timestamp(m, 0) {
-            println!("Last iCloud listing: {}", f.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"));
+            println!(
+                "Last iCloud listing: {}",
+                f.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+            );
         }
     }
     let errors = reg.errors(10)?;
@@ -249,8 +282,12 @@ fn cmd_copy(args: &[String]) -> Result<()> {
     let dest = dest_of(&cfg)?;
     let month = option(args, "--month", Some("--mes")).map(str::to_string);
     let periods = match option(args, "--periods", Some("--periodos")) {
-        Some(spec) => Some(icopia::criteria::parse_periods(spec).map_err(|e| anyhow!("--periods: {e}"))?),
-        None => cfg.parsed_backup_periods().map_err(|e| anyhow!("backup_periods: {e}"))?,
+        Some(spec) => {
+            Some(icopia::criteria::parse_periods(spec).map_err(|e| anyhow!("--periods: {e}"))?)
+        }
+        None => cfg
+            .parsed_backup_periods()
+            .map_err(|e| anyhow!("backup_periods: {e}"))?,
     };
     let data_dir = dest.join(".icopia");
     let _lock = lock::try_acquire(&data_dir)?
@@ -262,26 +299,55 @@ fn cmd_copy(args: &[String]) -> Result<()> {
     let cancel = AtomicBool::new(false);
     let progress = |a: ProgressEvent| match a {
         ProgressEvent::Listing { seen } => eprint!("\rChecking iCloud... {seen} items      "),
-        ProgressEvent::Copying { done, total, current }
-        | ProgressEvent::CopyingBytes { done, total, current, .. } => eprint!("\r[{done}/{total}] {current}                    "),
-        ProgressEvent::RefreshingLinks { n, done, total } => eprint!("\r[{done}/{total}] Refreshing links ({n})...                    "),
+        ProgressEvent::Copying {
+            done,
+            total,
+            current,
+        }
+        | ProgressEvent::CopyingBytes {
+            done,
+            total,
+            current,
+            ..
+        } => eprint!("\r[{done}/{total}] {current}                    "),
+        ProgressEvent::RefreshingLinks { n, done, total } => {
+            eprint!("\r[{done}/{total}] Refreshing links ({n})...                    ")
+        }
         ProgressEvent::RoundPlan { .. } => {}
     };
     loop {
         let mut bridge = open_bridge(&cfg)?;
-        let opt = RoundOptions { concurrency: cfg.concurrency, month: month.clone() };
+        let opt = RoundOptions {
+            concurrency: cfg.concurrency,
+            month: month.clone(),
+        };
         let policy = icopia::engine::RoundPolicy {
             periods: periods.clone(),
             download: true,
             media_filter: cfg.media_filter,
             min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
         };
-        let r = engine::run_round_with(&dest, &registry, &mut bridge, &http, &opt, &policy, &cancel, &progress)?;
+        let r = engine::run_round_with(
+            &dest,
+            &registry,
+            &mut bridge,
+            &http,
+            &opt,
+            &policy,
+            &cancel,
+            &progress,
+        )?;
         drop(bridge);
         eprintln!();
-        println!("Round: {} files copied and verified, {} failed", r.verified, r.failed);
+        println!(
+            "Round: {} files copied and verified, {} failed",
+            r.verified, r.failed
+        );
         if r.deferred > 0 {
-            println!("{} files deferred: their download links are expiring", r.deferred);
+            println!(
+                "{} files deferred: their download links are expiring",
+                r.deferred
+            );
         }
         match r.end {
             RoundEnd::Relist => {
@@ -294,7 +360,10 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             RoundEnd::Cancelled => return Ok(()),
             RoundEnd::Complete => {}
         }
-        let next = registry.lock().unwrap().next_retry_in(month.as_deref(), periods.as_ref())?;
+        let next = registry
+            .lock()
+            .unwrap()
+            .next_retry_in(month.as_deref(), periods.as_ref())?;
         match next {
             Some(t) if t - engine::now() <= 3600 => {
                 let s = (t - engine::now()).max(1) as u64;
@@ -311,26 +380,48 @@ fn cmd_copy(args: &[String]) -> Result<()> {
 fn cmd_verify(args: &[String]) -> Result<()> {
     let cfg = Config::load()?;
     let custom = option(args, "--dir", Some("--carpeta"))
-        .or_else(|| args.first().filter(|a| !a.starts_with('-')).map(String::as_str))
+        .or_else(|| {
+            args.first()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+        })
         .map(PathBuf::from);
     if let Some(folder) = custom {
         if !folder.is_dir() {
             bail!("Folder not found: {}", folder.display());
         }
-        let (files_dir, db_path) = audit::resolve_verify_target(&folder, &cfg)
-            .context("Could not find registro.db in this folder or in the active account's default folder")?;
-        println!("Verifying {} (read-only, using {})...", files_dir.display(), db_path.display());
+        let (files_dir, db_path) = audit::resolve_verify_target(&folder, &cfg).context(
+            "Could not find registro.db in this folder or in the active account's default folder",
+        )?;
+        println!(
+            "Verifying {} (read-only, using {})...",
+            files_dir.display(),
+            db_path.display()
+        );
         let registry = Mutex::new(Registry::open_readonly(&db_path)?);
-        let r = audit::verify_folder_readonly(&files_dir, &registry, &AtomicBool::new(false), &|done, total| {
-            if done % 100 == 0 || done == total {
-                eprint!("\rVerifying {done}/{total}...");
-            }
-        })?;
+        let r = audit::verify_folder_readonly(
+            &files_dir,
+            &registry,
+            &AtomicBool::new(false),
+            &|done, total| {
+                if done % 100 == 0 || done == total {
+                    eprint!("\rVerifying {done}/{total}...");
+                }
+            },
+        )?;
         eprintln!();
         if r.bad.is_empty() {
-            println!("All good: {} files verified in {}.", r.checked, files_dir.display());
+            println!(
+                "All good: {} files verified in {}.",
+                r.checked,
+                files_dir.display()
+            );
         } else {
-            println!("{} damaged or missing files in {}:", r.bad.len(), files_dir.display());
+            println!(
+                "{} damaged or missing files in {}:",
+                r.bad.len(),
+                files_dir.display()
+            );
             for (path, m) in r.bad.iter().take(20) {
                 println!("  - {path}: {m}");
             }
@@ -339,7 +430,8 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     }
     let dest = dest_of(&cfg)?;
     let data_dir = dest.join(".icopia");
-    let _lock = lock::try_acquire(&data_dir)?.context("A backup is currently running; try again later.")?;
+    let _lock =
+        lock::try_acquire(&data_dir)?.context("A backup is currently running; try again later.")?;
     let registry = Mutex::new(open_registry(&dest)?);
     let r = audit::verify_all(&dest, &registry, &AtomicBool::new(false), &|done, total| {
         if done % 100 == 0 || done == total {
@@ -350,7 +442,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     if r.bad.is_empty() {
         println!("All good: {} files verified.", r.checked);
     } else {
-        println!("{} damaged or missing files (will be re-downloaded on next backup):", r.bad.len());
+        println!(
+            "{} damaged or missing files (will be re-downloaded on next backup):",
+            r.bad.len()
+        );
         for (path, m) in r.bad.iter().take(20) {
             println!("  - {path}: {m}");
         }
@@ -370,9 +465,16 @@ fn cmd_restore(args: &[String]) -> Result<()> {
         }
     };
     let registry = Mutex::new(open_registry(&dest)?);
-    let session = match (option(args, "--session", Some("--sesion")), args.iter().any(|a| a == "--last" || a == "--ultima")) {
+    let session = match (
+        option(args, "--session", Some("--sesion")),
+        args.iter().any(|a| a == "--last" || a == "--ultima"),
+    ) {
         (Some(s), _) => s.to_string(),
-        (None, true) => registry.lock().unwrap().last_delete_session()?.context("No release session to restore")?,
+        (None, true) => registry
+            .lock()
+            .unwrap()
+            .last_delete_session()?
+            .context("No release session to restore")?,
         (None, false) => bail!("Usage: icopia restore --last | --session ID"),
     };
     let ids = registry.lock().unwrap().session_ids(&session)?;
@@ -380,7 +482,10 @@ fn cmd_restore(args: &[String]) -> Result<()> {
         println!("Release {session} has no deleted items to restore.");
         return Ok(());
     }
-    println!("Restore {} items from release {session} (returned from \"Recently Deleted\" to library).", ids.len());
+    println!(
+        "Restore {} items from release {session} (returned from \"Recently Deleted\" to library).",
+        ids.len()
+    );
     let answer = prompt("Type RESTORE to confirm: ")?;
     if answer != "RESTORE" && answer != "RESTAURAR" {
         println!("Cancelled.");
@@ -401,9 +506,15 @@ fn cmd_restore(args: &[String]) -> Result<()> {
 fn cmd_free(args: &[String]) -> Result<()> {
     let cfg = Config::load()?;
     let dest = dest_of(&cfg)?;
-    let videos_only = args.iter().any(|a| a == "--videos-only" || a == "--solo-videos");
-    let photos_only = args.iter().any(|a| a == "--photos-only" || a == "--solo-fotos");
-    let largest_first = args.iter().any(|a| a == "--largest-first" || a == "--mayores");
+    let videos_only = args
+        .iter()
+        .any(|a| a == "--videos-only" || a == "--solo-videos");
+    let photos_only = args
+        .iter()
+        .any(|a| a == "--photos-only" || a == "--solo-fotos");
+    let largest_first = args
+        .iter()
+        .any(|a| a == "--largest-first" || a == "--mayores");
     let media = if videos_only {
         icopia::criteria::ReleaseMedia::Videos
     } else if photos_only {
@@ -412,7 +523,9 @@ fn cmd_free(args: &[String]) -> Result<()> {
         icopia::criteria::ReleaseMedia::All
     };
     let criteria = if let Some(gb_str) = option(args, "--target-gb", Some("--meta-gb")) {
-        let gb: u64 = gb_str.parse().context("--target-gb must be a positive integer (e.g. 10)")?;
+        let gb: u64 = gb_str
+            .parse()
+            .context("--target-gb must be a positive integer (e.g. 10)")?;
         Criteria::TargetBytes {
             bytes: gb.saturating_mul(1_000_000_000),
             largest_first,
@@ -427,11 +540,16 @@ fn cmd_free(args: &[String]) -> Result<()> {
             option(args, "--days", Some("--dias")),
         ) {
             (Some(k), _, _, _, _) => {
-                let m = icopia::criteria::parse_periods(k).map_err(|e| anyhow!("--keep-periods: {e}"))?;
+                let m = icopia::criteria::parse_periods(k)
+                    .map_err(|e| anyhow!("--keep-periods: {e}"))?;
                 if media == icopia::criteria::ReleaseMedia::All {
                     Criteria::ExcludeMonths(m)
                 } else {
-                    Criteria::PeriodMedia { months: m, keep: true, media }
+                    Criteria::PeriodMedia {
+                        months: m,
+                        keep: true,
+                        media,
+                    }
                 }
             }
             (None, Some(m), _, _, _) => {
@@ -439,11 +557,21 @@ fn cmd_free(args: &[String]) -> Result<()> {
                 if media == icopia::criteria::ReleaseMedia::All {
                     Criteria::Months(m)
                 } else {
-                    Criteria::PeriodMedia { months: m, keep: false, media }
+                    Criteria::PeriodMedia {
+                        months: m,
+                        keep: false,
+                        media,
+                    }
                 }
             }
-            (None, None, Some(a), _, _) => Criteria::Years(icopia::criteria::parse_years(a).map_err(|e| anyhow!("--years: {e}"))?),
-            (None, None, None, Some(h), _) => Criteria::Years(icopia::criteria::until_year(h.trim().parse().context("--until-year: a year, e.g. 2025")?)),
+            (None, None, Some(a), _, _) => Criteria::Years(
+                icopia::criteria::parse_years(a).map_err(|e| anyhow!("--years: {e}"))?,
+            ),
+            (None, None, None, Some(h), _) => Criteria::Years(icopia::criteria::until_year(
+                h.trim()
+                    .parse()
+                    .context("--until-year: a year, e.g. 2025")?,
+            )),
             (None, None, None, None, Some(d)) => {
                 let days = d.parse().context("--days must be a number")?;
                 match media {
@@ -496,7 +624,12 @@ fn prompt_with_heartbeat(text: &str, registry: &Mutex<Registry>) -> Result<Strin
     })
 }
 
-fn free_with_registry(cfg: &Config, dest: &Path, registry: &Mutex<Registry>, criteria: &Criteria) -> Result<()> {
+fn free_with_registry(
+    cfg: &Config,
+    dest: &Path,
+    registry: &Mutex<Registry>,
+    criteria: &Criteria,
+) -> Result<()> {
     let days = criteria.days();
     let data_dir = dest.join(".icopia");
     let expected = registry.lock().unwrap().last_listing_assets()?.unwrap_or(0);
@@ -514,41 +647,71 @@ fn free_with_registry(cfg: &Config, dest: &Path, registry: &Mutex<Registry>, cri
     };
     match engine::list_into_registry(registry, &mut bridge, &cancel, &list_progress)? {
         ListingResult::Complete(n) => eprintln!("\r  {n} items in iCloud."),
-        ListingResult::Interrupted(RoundEnd::SessionExpired, _) => bail!("iCloud session expired: run `icopia login`"),
-        ListingResult::Interrupted(..) => bail!("iCloud listing did not complete; nothing will be deleted."),
+        ListingResult::Interrupted(RoundEnd::SessionExpired, _) => {
+            bail!("iCloud session expired: run `icopia login`")
+        }
+        ListingResult::Interrupted(..) => {
+            bail!("iCloud listing did not complete; nothing will be deleted.")
+        }
     }
     println!("Re-verifying each file on disk before proposing anything...");
-    let plan = release::prepare_criteria(dest, registry, criteria, engine::now(), &|done, total| {
-        if done % 100 == 0 || done == total {
-            eprint!("\r  {done}/{total}");
-        }
-    })?;
+    let plan =
+        release::prepare_criteria(dest, registry, criteria, engine::now(), &|done, total| {
+            if done % 100 == 0 || done == total {
+                eprint!("\r  {done}/{total}");
+            }
+        })?;
     eprintln!();
     println!("\n=== Free space in iCloud ===");
-    println!("Ready to delete from iCloud (and iPhone): {} items, {:.1} GB", plan.ready.len(), plan.bytes as f64 / 1e9);
+    println!(
+        "Ready to delete from iCloud (and iPhone): {} items, {:.1} GB",
+        plan.ready.len(),
+        plan.bytes as f64 / 1e9
+    );
     if let (Some(a), Some(b)) = (plan.ready.first(), plan.ready.last()) {
         println!("Dates: {} -> {}", &a.date[..10], &b.date[..10]);
     }
     if plan.atypical > 0 {
-        println!("Of these, {} have atypical structure (confirmed by double download)", plan.atypical);
+        println!(
+            "Of these, {} have atypical structure (confirmed by double download)",
+            plan.atypical
+        );
     }
     if let Some(a) = criteria.years() {
-        let (min, max) = (a.first().copied().unwrap_or_default(), a.last().copied().unwrap_or_default());
+        let (min, max) = (
+            a.first().copied().unwrap_or_default(),
+            a.last().copied().unwrap_or_default(),
+        );
         if a.len() as i32 == max - min + 1 && min <= 1900 {
             println!("Selected capture years: through {max} inclusive");
         } else {
-            println!("Selected capture years: {}", a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "));
+            println!(
+                "Selected capture years: {}",
+                a.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
     println!("Keeping the last {days} days and everything in the Shared Photo Library.");
     if plan.unverified > 0 {
-        println!("Excluded because not fully copied and verified: {}", plan.unverified);
+        println!(
+            "Excluded because not fully copied and verified: {}",
+            plan.unverified
+        );
     }
     if plan.non_releasable > 0 {
-        println!("Excluded because they contain data icopia cannot copy yet: {}", plan.non_releasable);
+        println!(
+            "Excluded because they contain data icopia cannot copy yet: {}",
+            plan.non_releasable
+        );
     }
     if !plan.excluded.is_empty() {
-        println!("EXCLUDED for failing re-verification: {}", plan.excluded.len());
+        println!(
+            "EXCLUDED for failing re-verification: {}",
+            plan.excluded.len()
+        );
         for (c, m) in plan.excluded.iter().take(10) {
             println!("  - {} ({}): {m}", c.base_name, &c.date[..10]);
         }
@@ -564,22 +727,34 @@ fn free_with_registry(cfg: &Config, dest: &Path, registry: &Mutex<Registry>, cri
         println!("Cancelled. Nothing was deleted.");
         return Ok(());
     }
-    let r = release::execute(dest, registry, &mut bridge, &plan.ready, &|done, total| eprint!("\r  deleted {done}/{total}"))?;
+    let r = release::execute(dest, registry, &mut bridge, &plan.ready, &|done, total| {
+        eprint!("\r  deleted {done}/{total}")
+    })?;
     eprintln!();
     println!("Deleted from iCloud: {}", r.deleted);
     if !r.failed.is_empty() {
-        println!("Could not delete {} (will retry next time):", r.failed.len());
+        println!(
+            "Could not delete {} (will retry next time):",
+            r.failed.len()
+        );
         for (id, e) in r.failed.iter().take(10) {
             println!("  - {id}: {e}");
         }
     }
     if !r.errors.is_empty() {
-        println!("WARNING: {} deletions could not be fully recorded:", r.errors.len());
+        println!(
+            "WARNING: {} deletions could not be fully recorded:",
+            r.errors.len()
+        );
         for (id, e) in r.errors.iter().take(10) {
             println!("  - {id}: {e}");
         }
     }
-    println!("Deletion log: {} (release {})", data_dir.join("borrados.csv").display(), r.session);
+    println!(
+        "Deletion log: {} (release {})",
+        data_dir.join("borrados.csv").display(),
+        r.session
+    );
     println!("To undo: icopia restore --session {}", r.session);
     println!("To reclaim space immediately: iPhone -> Photos -> Recently Deleted -> Delete All.");
     Ok(())

@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     CopyNow,
+    /// The saved account or destination changed; finish the current operation, then reload config.
+    Reconfigure,
     /// List/scan iCloud only (discovers available periods without downloading files).
     ScanOnly,
     Pause,
@@ -46,7 +48,13 @@ pub enum Command {
 
 impl Command {
     fn is_release(&self) -> bool {
-        matches!(self, Command::ReleaseReview(_) | Command::ReleaseExecute | Command::ReleaseDiscard | Command::ReleaseRestore(_))
+        matches!(
+            self,
+            Command::ReleaseReview(_)
+                | Command::ReleaseExecute
+                | Command::ReleaseDiscard
+                | Command::ReleaseRestore(_)
+        )
     }
 }
 
@@ -54,8 +62,21 @@ pub type LoadConfig = Box<dyn Fn() -> Config + Send>;
 pub type OpenSource = Box<dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>> + Send>;
 pub type Emit = Box<dyn Fn(UiEvent) + Send + Sync>;
 
-pub fn spawn(rx: Receiver<Command>, cancel: Arc<AtomicBool>, load_config: LoadConfig, open_source: OpenSource, emit: Emit) -> JoinHandle<()> {
-    spawn_with(rx, cancel, Arc::new(DeleteControl::default()), load_config, open_source, emit)
+pub fn spawn(
+    rx: Receiver<Command>,
+    cancel: Arc<AtomicBool>,
+    load_config: LoadConfig,
+    open_source: OpenSource,
+    emit: Emit,
+) -> JoinHandle<()> {
+    spawn_with(
+        rx,
+        cancel,
+        Arc::new(DeleteControl::default()),
+        load_config,
+        open_source,
+        emit,
+    )
 }
 
 /// Like `spawn`, with the control (pause/cancel) for deletions run by the engine.
@@ -67,18 +88,26 @@ pub fn spawn_with(
     open_source: OpenSource,
     emit: Emit,
 ) -> JoinHandle<()> {
-    std::thread::spawn(move || event_loop(rx, &cancel, &control, &*load_config, &*open_source, &*emit))
+    std::thread::spawn(move || {
+        event_loop(rx, &cancel, &control, &*load_config, &*open_source, &*emit)
+    })
 }
 
 fn notice_info(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync), text: impl Into<String>) {
     if cfg.notify_mode == crate::config::NotifyMode::All {
-        emit(UiEvent::Notice { title: "icopia".into(), text: text.into() });
+        emit(UiEvent::Notice {
+            title: "icopia".into(),
+            text: text.into(),
+        });
     }
 }
 
 fn notice_err(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync), text: impl Into<String>) {
     if cfg.notify_mode != crate::config::NotifyMode::Off {
-        emit(UiEvent::Notice { title: "icopia".into(), text: text.into() });
+        emit(UiEvent::Notice {
+            title: "icopia".into(),
+            text: text.into(),
+        });
     }
 }
 
@@ -107,7 +136,11 @@ enum Gate {
     Disconnected,
 }
 
-fn begin_cancellable(rx: &Receiver<Command>, cancel: &AtomicBool, backlog: &mut VecDeque<Command>) -> Gate {
+fn begin_cancellable(
+    rx: &Receiver<Command>,
+    cancel: &AtomicBool,
+    backlog: &mut VecDeque<Command>,
+) -> Gate {
     cancel.store(false, Ordering::SeqCst);
     loop {
         match rx.try_recv() {
@@ -134,7 +167,11 @@ fn event_loop(
     let http = download::client();
     let mut paused = false;
     let initial_cfg = load_config();
-    let mut wait: Option<Duration> = if initial_cfg.auto_check { Some(Duration::ZERO) } else { None };
+    let mut wait: Option<Duration> = if initial_cfg.auto_check {
+        Some(Duration::ZERO)
+    } else {
+        None
+    };
     let mut last_end: Option<RoundEnd> = None;
     // The previous round deferred files due to expired links: the next listing refreshes them.
     let mut refresh = false;
@@ -217,7 +254,7 @@ fn event_loop(
                 emit_summary(&load_config(), Phase::Paused, emit);
                 continue;
             }
-            Some(Command::Resume) | Some(Command::CopyNow) => {
+            Some(Command::Resume) | Some(Command::CopyNow) | Some(Command::Reconfigure) => {
                 paused = false;
                 force = true;
             }
@@ -256,7 +293,7 @@ fn event_loop(
                 match rx.try_recv() {
                     Ok(Command::Quit) | Err(TryRecvError::Disconnected) => return,
                     Ok(Command::Pause) => paused = true,
-                    Ok(Command::Resume) | Ok(Command::CopyNow) => {
+                    Ok(Command::Resume) | Ok(Command::CopyNow) | Ok(Command::Reconfigure) => {
                         paused = false;
                         force = true;
                         scan_only = false;
@@ -266,7 +303,9 @@ fn event_loop(
                         scan_only = true;
                     }
                     Ok(Command::Verify) => verify(&load_config(), cancel, emit),
-                    Ok(Command::VerifyIn(folder)) => verify_in_folder(&load_config(), &folder, cancel, emit),
+                    Ok(Command::VerifyIn(folder)) => {
+                        verify_in_folder(&load_config(), &folder, cancel, emit)
+                    }
                     Ok(c) if c.is_release() => {
                         deferred.push_back(c);
                         break;
@@ -288,7 +327,17 @@ fn event_loop(
             emit_summary(&load_config(), Phase::Paused, emit);
             continue;
         }
-        wait = one_round(&load_config(), &http, cancel, open_source, emit, force, scan_only, &mut last_end, &mut refresh);
+        wait = one_round(
+            &load_config(),
+            &http,
+            cancel,
+            open_source,
+            emit,
+            force,
+            scan_only,
+            &mut last_end,
+            &mut refresh,
+        );
     }
 }
 
@@ -307,7 +356,10 @@ fn one_round(
     // Quiet hours: defer automatic (non-forced, non-scan-only) rounds.
     if !force && !scan_only && cfg.in_quiet_hours() {
         if let Some(d) = cfg.account_dest().filter(|d| d.is_dir()) {
-            logger::write(&d.join(".icopia"), "INFO quiet hours active; deferring automatic check (5 min)");
+            logger::write(
+                &d.join(".icopia"),
+                "INFO quiet hours active; deferring automatic check (5 min)",
+            );
         }
         return Some(Duration::from_secs(300));
     }
@@ -330,7 +382,9 @@ fn one_round(
             return Some(Duration::from_secs(600));
         }
         Err(e) => {
-            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            emit(UiEvent::State(UiState::no_data(Phase::Error(
+                e.to_string(),
+            ))));
             return Some(Duration::from_secs(600));
         }
     };
@@ -339,14 +393,18 @@ fn one_round(
         Ok(Some(c)) => c,
         Ok(None) => return Some(Duration::from_secs(60)), // another process (e.g. "release") is working
         Err(e) => {
-            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            emit(UiEvent::State(UiState::no_data(Phase::Error(
+                e.to_string(),
+            ))));
             return Some(Duration::from_secs(600));
         }
     };
     let registry = match open_registry(&dest) {
         Ok(r) => Mutex::new(r),
         Err(e) => {
-            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            emit(UiEvent::State(UiState::no_data(Phase::Error(
+                e.to_string(),
+            ))));
             return Some(Duration::from_secs(600));
         }
     };
@@ -356,7 +414,10 @@ fn one_round(
     let periods = match cfg.parsed_backup_periods() {
         Ok(p) => p,
         Err(e) => {
-            logger::write(&data_dir, &format!("WARN invalid backup_periods ({e}); falling back to all"));
+            logger::write(
+                &data_dir,
+                &format!("WARN invalid backup_periods ({e}); falling back to all"),
+            );
             None
         }
     };
@@ -384,7 +445,9 @@ fn one_round(
                 return None;
             }
             logger::write(&data_dir, &format!("ERROR opening bridge: {e:#}"));
-            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            emit(UiEvent::State(UiState::no_data(Phase::Error(
+                e.to_string(),
+            ))));
             return Some(Duration::from_secs(900));
         }
     };
@@ -395,10 +458,20 @@ fn one_round(
     }
     // At most 4 UI updates per second and one registry query per second.
     let start = Instant::now() - Duration::from_secs(10);
-    let throttle = Mutex::new((start, start, registry.lock().unwrap().progress().unwrap_or_default(), None::<Round>));
+    let throttle = Mutex::new((
+        start,
+        start,
+        registry.lock().unwrap().progress().unwrap_or_default(),
+        None::<Round>,
+    ));
     let refreshing = std::mem::take(refresh);
     // What the last complete listing returned: expected total while re-listing.
-    let expected = registry.lock().unwrap().last_listing_assets().ok().flatten();
+    let expected = registry
+        .lock()
+        .unwrap()
+        .last_listing_assets()
+        .ok()
+        .flatten();
     let on_progress = |a: ProgressEvent| {
         // The engine already computed the round's file count and bytes: reuse them (no second registry scan).
         if let ProgressEvent::RoundPlan { files, bytes } = a {
@@ -406,17 +479,43 @@ fn one_round(
             if let Ok(p) = registry.lock().unwrap().progress() {
                 r.2 = p;
             }
-            r.3 = Some(Round { files: files as u64, bytes, base_bytes: r.2.verified_bytes });
+            r.3 = Some(Round {
+                files: files as u64,
+                bytes,
+                base_bytes: r.2.verified_bytes,
+            });
             return;
         }
         let (phase, current, in_flight, last) = match a {
             ProgressEvent::Listing { seen } => (Phase::Listing { seen }, None, 0, false),
-            ProgressEvent::Copying { done, total, current } => (Phase::Copying { done, total }, Some(current), 0, done == total),
-            ProgressEvent::CopyingBytes { done, total, current, in_flight_bytes } => {
-                (Phase::Copying { done, total }, Some(current), in_flight_bytes, false)
-            }
+            ProgressEvent::Copying {
+                done,
+                total,
+                current,
+            } => (
+                Phase::Copying { done, total },
+                Some(current),
+                0,
+                done == total,
+            ),
+            ProgressEvent::CopyingBytes {
+                done,
+                total,
+                current,
+                in_flight_bytes,
+            } => (
+                Phase::Copying { done, total },
+                Some(current),
+                in_flight_bytes,
+                false,
+            ),
             // Brief, without re-listing: always show (not dropped by the rate limit).
-            ProgressEvent::RefreshingLinks { n, done, total } => (Phase::Copying { done, total }, Some(tf(T::AvRenovando, &[("n", &n)])), 0, true),
+            ProgressEvent::RefreshingLinks { n, done, total } => (
+                Phase::Copying { done, total },
+                Some(tf(T::AvRenovando, &[("n", &n)])),
+                0,
+                true,
+            ),
             ProgressEvent::RoundPlan { .. } => return,
         };
         let mut r = throttle.lock().unwrap();
@@ -442,14 +541,26 @@ fn one_round(
         drop(r);
         emit(UiEvent::State(e));
     };
-    let opt = RoundOptions { concurrency: cfg.concurrency, month: None };
+    let opt = RoundOptions {
+        concurrency: cfg.concurrency,
+        month: None,
+    };
     let policy = RoundPolicy {
         periods: periods.clone(),
         download,
         media_filter: cfg.media_filter,
         min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
     };
-    let r = engine::run_round_with(&dest, &registry, source.as_mut(), http, &opt, &policy, cancel, &on_progress);
+    let r = engine::run_round_with(
+        &dest,
+        &registry,
+        source.as_mut(),
+        http,
+        &opt,
+        &policy,
+        cancel,
+        &on_progress,
+    );
     drop(source);
     let mut reg = registry.lock().unwrap();
     let progress = reg.progress().unwrap_or_default();
@@ -457,14 +568,27 @@ fn one_round(
     let now_ts = engine::now();
     // Freeable space alert (at most once per 24h when threshold exceeded).
     if r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete) && cfg.free_alert_gb > 0 {
-        let last_alert: i64 = reg.read_meta("alerta_liberar").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let last_alert: i64 = reg
+            .read_meta("alerta_liberar")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         if now_ts - last_alert >= 86_400 {
             if let Ok(inv) = reg.release_inventory() {
-                let sel = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now_ts);
+                let sel =
+                    crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now_ts);
                 let threshold = cfg.free_alert_gb.saturating_mul(1_000_000_000);
                 if sel.bytes >= threshold {
                     let _ = reg.save_meta("alerta_liberar", &now_ts.to_string());
-                    notice_info(cfg, emit, tf(T::AvEspacioLiberable, &[("b", &crate::tray::panel::bytes_dec(sel.bytes))]));
+                    notice_info(
+                        cfg,
+                        emit,
+                        tf(
+                            T::AvEspacioLiberable,
+                            &[("b", &crate::tray::panel::bytes_dec(sel.bytes))],
+                        ),
+                    );
                 }
             }
         }
@@ -473,7 +597,12 @@ fn one_round(
     let verify_due = r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete)
         && cfg.verify_interval_days > 0
         && {
-            let last_v: i64 = reg.read_meta("ultima_verificacion").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let last_v: i64 = reg
+                .read_meta("ultima_verificacion")
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             now_ts - last_v >= i64::from(cfg.verify_interval_days) * 86_400
         };
     // Final state carries the scheduled time of the next round.
@@ -497,7 +626,11 @@ fn one_round(
             // Only if files were deferred for re-listing (not those already gone when refreshing links).
             *refresh = r.end == RoundEnd::Relist && r.deferred > 0;
             if r.verified > 0 {
-                notice_info(cfg, emit, tf(T::AvCopiados, &[("n", &miles(r.verified as u64))]));
+                notice_info(
+                    cfg,
+                    emit,
+                    tf(T::AvCopiados, &[("n", &miles(r.verified as u64))]),
+                );
             }
             let is_new = *last_end != Some(r.end);
             *last_end = Some(r.end);
@@ -554,7 +687,10 @@ fn one_round(
                     let mut updated = cfg.clone();
                     updated.add_account(next_acc);
                     if updated.save().is_ok() {
-                        logger::write(&data_dir, &format!("INFO sync-all rotating active account to {next_acc}"));
+                        logger::write(
+                            &data_dir,
+                            &format!("INFO sync-all rotating active account to {next_acc}"),
+                        );
                         // If we haven't wrapped back to the first account yet, sync the next one right away.
                         if pos + 1 < all.len() {
                             return Some(Duration::from_secs(2));
@@ -568,33 +704,67 @@ fn one_round(
 }
 
 fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
-    let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) else { return };
+    let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) else {
+        return;
+    };
     let data_dir = dest.join(".icopia");
     let Ok(Some(_lock)) = lock::try_acquire(&data_dir) else {
         notice_info(cfg, emit, t(T::AvCopiaEnMarcha));
         return;
     };
-    let Ok(reg) = open_registry(&dest) else { return };
+    let Ok(reg) = open_registry(&dest) else {
+        return;
+    };
     let reg = Mutex::new(reg);
     logger::write(&data_dir, "INFO full verification started");
     let r = audit::verify_all(&dest, &reg, cancel, &|d, t| {
         if d % 50 == 0 || d == t {
-            emit(UiEvent::State(UiState::no_data(Phase::Verifying { done: d, total: t })));
+            emit(UiEvent::State(UiState::no_data(Phase::Verifying {
+                done: d,
+                total: t,
+            })));
         }
     });
     match r {
         Ok(res) if res.bad.is_empty() => {
-            let _ = reg.lock().unwrap().save_meta("ultima_verificacion", &engine::now().to_string());
-            logger::write(&data_dir, &format!("OK full verification complete: {} files checked, 0 corrupted", res.checked));
-            notice_info(cfg, emit, tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]));
+            let _ = reg
+                .lock()
+                .unwrap()
+                .save_meta("ultima_verificacion", &engine::now().to_string());
+            logger::write(
+                &data_dir,
+                &format!(
+                    "OK full verification complete: {} files checked, 0 corrupted",
+                    res.checked
+                ),
+            );
+            notice_info(
+                cfg,
+                emit,
+                tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]),
+            );
         }
         Ok(res) => {
-            let _ = reg.lock().unwrap().save_meta("ultima_verificacion", &engine::now().to_string());
+            let _ = reg
+                .lock()
+                .unwrap()
+                .save_meta("ultima_verificacion", &engine::now().to_string());
             for (path, m) in &res.bad {
                 logger::write(&data_dir, &format!("CORRUPT {path}: {m}"));
             }
-            logger::write(&data_dir, &format!("WARN full verification finished: {} checked, {} corrupted", res.checked, res.bad.len()));
-            notice_err(cfg, emit, tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]));
+            logger::write(
+                &data_dir,
+                &format!(
+                    "WARN full verification finished: {} checked, {} corrupted",
+                    res.checked,
+                    res.bad.len()
+                ),
+            );
+            notice_err(
+                cfg,
+                emit,
+                tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]),
+            );
         }
         Err(e) => {
             logger::write(&data_dir, &format!("ERROR full verification failed: {e:#}"));
@@ -605,13 +775,32 @@ fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
     emit_summary(cfg, Phase::Idle, emit);
 }
 
-fn verify_in_folder(cfg: &Config, folder: &Path, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+fn verify_in_folder(
+    cfg: &Config,
+    folder: &Path,
+    cancel: &AtomicBool,
+    emit: &(dyn Fn(UiEvent) + Sync),
+) {
     if !folder.is_dir() {
-        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &format!("folder not found: {}", folder.display()))]));
+        notice_err(
+            cfg,
+            emit,
+            tf(
+                T::AvNoVerificado,
+                &[("e", &format!("folder not found: {}", folder.display()))],
+            ),
+        );
         return;
     }
     let Some((files_dir, db_path)) = audit::resolve_verify_target(folder, cfg) else {
-        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &"no registro.db found for this account/folder")]));
+        notice_err(
+            cfg,
+            emit,
+            tf(
+                T::AvNoVerificado,
+                &[("e", &"no registro.db found for this account/folder")],
+            ),
+        );
         return;
     };
     let log_dir = cfg
@@ -620,36 +809,73 @@ fn verify_in_folder(cfg: &Config, folder: &Path, cancel: &AtomicBool, emit: &(dy
         .map(|d| d.join(".icopia"))
         .unwrap_or_else(|| files_dir.join(".icopia"));
     let Ok(reg) = Registry::open_readonly(&db_path) else {
-        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &"could not open registro.db")]));
+        notice_err(
+            cfg,
+            emit,
+            tf(T::AvNoVerificado, &[("e", &"could not open registro.db")]),
+        );
         return;
     };
     let reg = Mutex::new(reg);
     logger::write(
         &log_dir,
-        &format!("INFO custom folder verification started: dir={}, db={}", files_dir.display(), db_path.display()),
+        &format!(
+            "INFO custom folder verification started: dir={}, db={}",
+            files_dir.display(),
+            db_path.display()
+        ),
     );
     let r = audit::verify_folder_readonly(&files_dir, &reg, cancel, &|d, t| {
         if d % 50 == 0 || d == t {
-            emit(UiEvent::State(UiState::no_data(Phase::Verifying { done: d, total: t })));
+            emit(UiEvent::State(UiState::no_data(Phase::Verifying {
+                done: d,
+                total: t,
+            })));
         }
     });
     match r {
         Ok(res) if res.bad.is_empty() => {
-            logger::write(&log_dir, &format!("OK custom folder verification complete ({}): {} files verified, 0 issues", files_dir.display(), res.checked));
-            notice_info(cfg, emit, tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]));
+            logger::write(
+                &log_dir,
+                &format!(
+                    "OK custom folder verification complete ({}): {} files verified, 0 issues",
+                    files_dir.display(),
+                    res.checked
+                ),
+            );
+            notice_info(
+                cfg,
+                emit,
+                tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]),
+            );
         }
         Ok(res) => {
             for (path, m) in &res.bad {
-                logger::write(&log_dir, &format!("CORRUPT [{}] {path}: {m}", files_dir.display()));
+                logger::write(
+                    &log_dir,
+                    &format!("CORRUPT [{}] {path}: {m}", files_dir.display()),
+                );
             }
             logger::write(
                 &log_dir,
-                &format!("WARN custom folder verification finished ({}): {} checked, {} damaged/missing", files_dir.display(), res.checked, res.bad.len()),
+                &format!(
+                    "WARN custom folder verification finished ({}): {} checked, {} damaged/missing",
+                    files_dir.display(),
+                    res.checked,
+                    res.bad.len()
+                ),
             );
-            notice_err(cfg, emit, tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]));
+            notice_err(
+                cfg,
+                emit,
+                tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]),
+            );
         }
         Err(e) => {
-            logger::write(&log_dir, &format!("ERROR custom folder verification failed: {e:#}"));
+            logger::write(
+                &log_dir,
+                &format!("ERROR custom folder verification failed: {e:#}"),
+            );
             notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &e)]));
         }
     }

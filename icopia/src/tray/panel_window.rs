@@ -8,8 +8,14 @@ use crate::release_progress::ReleaseProgress;
 use crate::tray::autostart;
 use crate::tray::hover::Rect;
 use crate::tray::icon::{self, APP};
-use crate::tray::panel::{indicator, is_new_round, primary_action, release_view, view, Measurements, PrimaryAction, ReleaseTone, RoundAverage, Speedometer, View};
-use crate::tray::panel_gdi::{self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, SettingSelect, SettingsView, Tab};
+use crate::tray::panel::{
+    indicator, is_new_round, primary_action, release_view, view, Measurements, PrimaryAction,
+    ReleaseTone, RoundAverage, Speedometer, View,
+};
+use crate::tray::panel_gdi::{
+    self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView,
+    SettingSelect, SettingsView, Tab,
+};
 use crate::tray::state::{Phase, UiState};
 use crate::tray::taskbar_progress::{self, TaskbarState};
 use std::path::PathBuf;
@@ -30,7 +36,9 @@ use windows_sys::Win32::Graphics::Gdi as gdi;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn bring_to_front(hwnd: HWND) {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
     unsafe {
         let mine = GetCurrentThreadId();
         let other = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
@@ -49,7 +57,12 @@ fn apply_dark_titlebar(hwnd: HWND, dark: bool) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     let val: i32 = i32::from(dark);
     unsafe {
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &val as *const _ as _, 4);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &val as *const _ as _,
+            4,
+        );
     }
 }
 
@@ -92,7 +105,10 @@ fn load_accounts_view() -> AccountsView {
     AccountsView {
         active: cfg.apple_id.clone(),
         accounts: cfg.all_accounts(),
-        base_dest: cfg.account_dest().or(cfg.dest).map(|d| d.display().to_string()),
+        base_dest: cfg
+            .account_dest()
+            .or(cfg.dest)
+            .map(|d| d.display().to_string()),
         sync_all: cfg.sync_all_accounts,
         save_error: None,
     }
@@ -126,7 +142,10 @@ fn active_logs_dir(source: LogSource) -> PathBuf {
 
 fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported: bool) -> LogsView {
     let path = active_log_path(source);
-    let lines = path.as_deref().map(|p| logger::read_tail(p, MAX_LOG_LINES)).unwrap_or_default();
+    let lines = path
+        .as_deref()
+        .map(|p| logger::read_tail(p, MAX_LOG_LINES))
+        .unwrap_or_default();
     LogsView {
         source,
         path: path.map(|p| p.display().to_string()),
@@ -156,7 +175,8 @@ fn load_free_space_view() -> FreeSpaceView {
             .map(|r| {
                 (
                     r.release_inventory().unwrap_or_default(),
-                    r.delete_sessions(panel_gdi::MAX_FREE_HISTORY).unwrap_or_default(),
+                    r.delete_sessions(panel_gdi::MAX_FREE_HISTORY)
+                        .unwrap_or_default(),
                 )
             })
             .unwrap_or_default()
@@ -174,7 +194,11 @@ fn load_free_space_view() -> FreeSpaceView {
     let (periods_spec, periods_items, periods_bytes) = match cfg.parsed_backup_periods() {
         Ok(Some(set)) => {
             let s = crate::criteria::select(&inv, &crate::criteria::Criteria::Months(set), now);
-            (cfg.effective_backup_periods().map(str::to_string), s.items, s.bytes)
+            (
+                cfg.effective_backup_periods().map(str::to_string),
+                s.items,
+                s.bytes,
+            )
         }
         _ => (None, 0, 0),
     };
@@ -209,7 +233,11 @@ fn load_free_space_view() -> FreeSpaceView {
 }
 
 fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
-    let Some(path) = Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia").join("registro.db")) else {
+    let Some(path) = Config::load()
+        .ok()
+        .and_then(|c| c.account_dest())
+        .map(|d| d.join(".icopia").join("registro.db"))
+    else {
         return Vec::new();
     };
     if !path.exists() {
@@ -223,9 +251,13 @@ fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
 
 fn load_settings_view(cached_periods: Vec<crate::registry::PeriodAvailability>) -> SettingsView {
     let cfg = Config::load().unwrap_or_default();
-    let periods = cfg.effective_backup_periods().unwrap_or_default().to_string();
+    let periods = cfg
+        .effective_backup_periods()
+        .unwrap_or_default()
+        .to_string();
     let use_periods = !periods.trim().is_empty();
     SettingsView {
+        edited_fields: Default::default(),
         auto_check: cfg.auto_check,
         interval_hours: cfg.interval_hours,
         auto_save: cfg.auto_save,
@@ -322,7 +354,10 @@ impl Panel {
             .with_always_on_top(false)
             .with_window_icon(win_icon)
             .with_min_inner_size(LogicalSize::new(760.0, min_h as f64))
-            .with_inner_size(LogicalSize::new(panel_gdi::DEFAULT_WIDTH as f64, panel_gdi::DEFAULT_HEIGHT as f64))
+            .with_inner_size(LogicalSize::new(
+                panel_gdi::DEFAULT_WIDTH as f64,
+                panel_gdi::DEFAULT_HEIGHT as f64,
+            ))
             .build(target)
             .expect("main window");
         let dark = panel_gdi::dark_theme();
@@ -410,7 +445,8 @@ impl Panel {
                     let prev_order_open = self.free.order_dropdown_open;
                     fresh.quick_largest_first = prev_largest;
                     fresh.order_dropdown_open = prev_order_open;
-                    fresh.confirm_restore = prev_confirm.filter(|&i| i < fresh.recent_deletions.len());
+                    fresh.confirm_restore =
+                        prev_confirm.filter(|&i| i < fresh.recent_deletions.len());
                     let max_f = panel_gdi::free_max_scroll_for(&fresh, self.logical_h);
                     fresh.scroll = prev_scroll.clamp(0, max_f);
                     fresh.verifying = match state.phase {
@@ -463,47 +499,82 @@ impl Panel {
         let mut cfg = match Config::load() {
             Ok(c) => c,
             Err(e) => {
-                self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+                self.settings.save_error =
+                    Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
                 return false;
             }
         };
-        cfg.auto_check = self.settings.auto_check;
-        cfg.interval_hours = self.settings.interval_hours;
-        cfg.auto_save = self.settings.auto_save;
-        cfg.concurrency = self.settings.concurrency;
-        cfg.media_filter = self.settings.media_filter;
-        cfg.min_free_gb = self.settings.min_free_gb;
-        cfg.quiet_hours = self.settings.quiet_hours.clone();
-        cfg.verify_interval_days = self.settings.verify_interval_days;
-        cfg.free_alert_gb = self.settings.free_alert_gb;
-        cfg.notify_mode = self.settings.notify_mode;
-        cfg.domain = self.settings.domain;
-        cfg.language = self.settings.language.clone();
+        use panel_gdi::SettingSelect as S;
+        let edited = &self.settings.edited_fields;
+        if edited.contains(&S::AutoCheck) {
+            cfg.auto_check = self.settings.auto_check;
+        }
+        if edited.contains(&S::Interval) {
+            cfg.interval_hours = self.settings.interval_hours;
+        }
+        if edited.contains(&S::AutoSave) {
+            cfg.auto_save = self.settings.auto_save;
+        }
+        if edited.contains(&S::Concurrency) {
+            cfg.concurrency = self.settings.concurrency;
+        }
+        if edited.contains(&S::MediaFilter) {
+            cfg.media_filter = self.settings.media_filter;
+        }
+        if edited.contains(&S::MinFreeGb) {
+            cfg.min_free_gb = self.settings.min_free_gb;
+        }
+        if edited.contains(&S::QuietHours) {
+            cfg.quiet_hours = self.settings.quiet_hours.clone();
+        }
+        if edited.contains(&S::VerifyDays) {
+            cfg.verify_interval_days = self.settings.verify_interval_days;
+        }
+        if edited.contains(&S::FreeAlertGb) {
+            cfg.free_alert_gb = self.settings.free_alert_gb;
+        }
+        if edited.contains(&S::NotifyMode) {
+            cfg.notify_mode = self.settings.notify_mode;
+        }
+        if edited.contains(&S::Domain) {
+            cfg.domain = self.settings.domain;
+        }
+        if edited.contains(&S::Language) {
+            cfg.language = self.settings.language.clone();
+        }
         cfg.auto_update = self.settings.auto_update;
         let new_periods = if self.settings.use_periods {
             Some(self.settings.periods_input.trim().to_string())
         } else {
             None
         };
-        if let Some(id) = cfg.apple_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(id) = cfg
+            .apple_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let key = id.to_lowercase();
             let entry = cfg.account_overrides.entry(key).or_default();
             entry.backup_periods = new_periods.clone();
         }
         cfg.backup_periods = new_periods;
         if let Err(e) = cfg.save() {
-            self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+            self.settings.save_error =
+                Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
             return false;
         }
         if let Err(e) = autostart::set_enabled(self.settings.autostart) {
             self.settings.autostart = autostart::is_enabled();
-            self.settings.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+            self.settings.save_error =
+                Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
             return false;
         }
         cfg.apply_language();
         self.settings_saved_at = Some(Instant::now());
         self.settings.saved_flash = true;
         self.settings.dirty = false;
+        self.settings.edited_fields.clear();
         self.settings.save_error = None;
         true
     }
@@ -537,11 +608,15 @@ impl Panel {
 
     /// Reloads process logs for the currently selected log source.
     pub fn reload_logs(&mut self) {
-        let copied = self.logs_copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let copied = self
+            .logs_copied_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if !copied {
             self.logs_copied_at = None;
         }
-        let exported = self.logs_exported_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let exported = self
+            .logs_exported_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if !exported {
             self.logs_exported_at = None;
         }
@@ -577,11 +652,16 @@ impl Panel {
     }
 
     pub fn is_visible(&self) -> bool {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.window.hwnd() as HWND) != 0 }
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.window.hwnd() as HWND)
+                != 0
+        }
     }
 
     fn is_minimized(&self) -> bool {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(self.window.hwnd() as HWND) != 0 }
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(self.window.hwnd() as HWND) != 0
+        }
     }
 
     fn seconds(&self) -> f64 {
@@ -604,11 +684,17 @@ impl Panel {
     /// Samples the downloaded bytes counter (for speed), at most twice per second.
     pub fn sample(&mut self) {
         let now = Instant::now();
-        if self.last_sample.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500)) {
+        if self
+            .last_sample
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
+        {
             return;
         }
         self.last_sample = Some(now);
-        self.speedometer.record(now.duration_since(self.t0).as_secs_f64(), BYTES_RECEIVED.load(Ordering::Relaxed));
+        self.speedometer.record(
+            now.duration_since(self.t0).as_secs_f64(),
+            BYTES_RECEIVED.load(Ordering::Relaxed),
+        );
     }
 
     /// A new engine state arrived: when starting a round, speed is measured from zero.
@@ -635,13 +721,18 @@ impl Panel {
             return;
         }
         self.positioned = true;
-        if let Some(monitor) = self.window.current_monitor().or_else(|| self.window.primary_monitor()) {
+        if let Some(monitor) = self
+            .window
+            .current_monitor()
+            .or_else(|| self.window.primary_monitor())
+        {
             let mpos = monitor.position();
             let msize = monitor.size();
             let wsize = self.window.outer_size();
             let x = mpos.x + (msize.width as i32 - wsize.width as i32) / 2;
             let y = mpos.y + (msize.height as i32 - wsize.height as i32) / 2;
-            self.window.set_outer_position(PhysicalPosition::new(x.max(mpos.x), y.max(mpos.y)));
+            self.window
+                .set_outer_position(PhysicalPosition::new(x.max(mpos.x), y.max(mpos.y)));
         }
     }
 
@@ -669,7 +760,14 @@ impl Panel {
         self.hover = None;
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE, SW_SHOW};
         unsafe {
-            ShowWindow(hwnd, if self.is_minimized() { SW_RESTORE } else { SW_SHOW });
+            ShowWindow(
+                hwnd,
+                if self.is_minimized() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
         }
         bring_to_front(hwnd);
         self.paint(state);
@@ -692,7 +790,8 @@ impl Panel {
 
     fn update_min_size(&self) {
         let min_h = (self.footer.height + panel_gdi::TAB_BAR_H).max(604);
-        self.window.set_min_inner_size(Some(LogicalSize::new(760.0, min_h as f64)));
+        self.window
+            .set_min_inner_size(Some(LogicalSize::new(760.0, min_h as f64)));
     }
 
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
@@ -707,7 +806,11 @@ impl Panel {
             .and_then(|p| release_view(p, chrono::Utc::now().timestamp()))
             .is_some_and(|v| v.fraction.is_none());
         if self.tab == Tab::FreeSpace {
-            return if animate_release { Duration::from_millis(100) } else { Duration::from_secs(2) };
+            return if animate_release {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(2)
+            };
         }
         if self.tab != Tab::Backup {
             return Duration::from_secs(2);
@@ -722,10 +825,9 @@ impl Panel {
     fn sync_free_release_fields(&mut self) {
         let now = chrono::Utc::now().timestamp();
         self.free.active_release = self.release.as_ref().and_then(|p| release_view(p, now));
-        self.free.release_can_pause = self
-            .release
-            .as_ref()
-            .is_some_and(|p| p.phase == crate::release_progress::ReleasePhase::Deleting && !p.cancelled);
+        self.free.release_can_pause = self.release.as_ref().is_some_and(|p| {
+            p.phase == crate::release_progress::ReleasePhase::Deleting && !p.cancelled
+        });
         self.free.release_paused = self.release.as_ref().is_some_and(|p| p.paused);
     }
 
@@ -735,16 +837,26 @@ impl Panel {
         if self.is_visible() && !self.is_minimized() {
             match self.tab {
                 Tab::Backup | Tab::Accounts => {
-                    if self.last_accounts_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    if self
+                        .last_accounts_load
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                    {
                         self.reload_accounts();
                         self.last_accounts_load = Some(Instant::now());
                     }
-                    if self.tab == Tab::Backup && self.last_free_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+                    if self.tab == Tab::Backup
+                        && self
+                            .last_free_load
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+                    {
                         self.request_free_reload();
                     }
                 }
                 Tab::FreeSpace => {
-                    if self.last_free_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                    if self
+                        .last_free_load
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                    {
                         self.request_free_reload();
                     }
                     self.sync_free_release_fields();
@@ -754,17 +866,25 @@ impl Panel {
                     };
                 }
                 Tab::Settings => {
-                    let flash = self.settings_saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let flash = self
+                        .settings_saved_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     if !flash {
                         self.settings_saved_at = None;
                     }
                     self.settings.saved_flash = flash;
-                    if self.last_periods_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                    if self
+                        .last_periods_load
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                    {
                         self.request_periods_reload();
                     }
                 }
                 Tab::Logs => {
-                    if self.last_logs_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    if self
+                        .last_logs_load
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                    {
                         self.reload_logs();
                         self.last_logs_load = Some(Instant::now());
                     }
@@ -780,7 +900,10 @@ impl Panel {
                 }
                 self.hover = None;
             }
-            if self.last_theme_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            if self
+                .last_theme_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
                 self.last_theme_check = Some(Instant::now());
                 let dark = panel_gdi::dark_theme();
                 if dark != self.dark {
@@ -796,8 +919,13 @@ impl Panel {
     fn paint(&mut self, state: &UiState) {
         let (w, h) = unsafe {
             let mut r = std::mem::zeroed();
-            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.window.hwnd() as HWND, &mut r);
-            self.scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window.hwnd() as HWND).max(96) as f32 / 96.0;
+            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
+                self.window.hwnd() as HWND,
+                &mut r,
+            );
+            self.scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window.hwnd() as HWND)
+                .max(96) as f32
+                / 96.0;
             (r.right, r.bottom)
         };
         if w <= 0 || h <= 0 {
@@ -805,17 +933,36 @@ impl Panel {
         }
         self.logical_w = (w as f32 / self.scale).round() as i32;
         self.logical_h = (h as f32 / self.scale).round() as i32;
-        if self.canvas.as_ref().is_none_or(|l| l.width != w || l.height != h) {
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|l| l.width != w || l.height != h)
+        {
             self.canvas = Some(Canvas::new(w, h));
         }
         let pulse = (self.t0.elapsed().as_secs_f32() / 1.6).fract();
         let v = self.current_view(state);
         let l = self.canvas.as_mut().expect("canvas");
-        panel_gdi::paint_window(l, self.tab, &v, &self.accounts, &self.free, &self.settings, &self.logs, self.dark, self.scale, self.hover, pulse);
+        panel_gdi::paint_window(
+            l,
+            self.tab,
+            &v,
+            &self.accounts,
+            &self.free,
+            &self.settings,
+            &self.logs,
+            self.dark,
+            self.scale,
+            self.hover,
+            pulse,
+        );
         // Update main window taskbar progress overlay only when state/value actually changes.
         let desired_tb = if state.working() {
             match v.fraction {
-                Some(fr) => (TaskbarState::Normal, (fr.clamp(0.0, 1.0) * 1000.0).round() as u64),
+                Some(fr) => (
+                    TaskbarState::Normal,
+                    (fr.clamp(0.0, 1.0) * 1000.0).round() as u64,
+                ),
                 None => (TaskbarState::Indeterminate, 0),
             }
         } else if matches!(state.phase, Phase::Paused) {
@@ -826,7 +973,11 @@ impl Panel {
         if self.last_taskbar != Some(desired_tb) {
             self.last_taskbar = Some(desired_tb);
             let hwnd = self.window.hwnd() as HWND;
-            let total = if desired_tb.0 == TaskbarState::Normal { 1000 } else { desired_tb.1 };
+            let total = if desired_tb.0 == TaskbarState::Normal {
+                1000
+            } else {
+                desired_tb.1
+            };
             taskbar_progress::set_progress(hwnd, desired_tb.0, desired_tb.1, total);
         }
     }
@@ -841,7 +992,10 @@ impl Panel {
         let mut v = view(state, measurements, now);
         v.release = self.release.as_ref().and_then(|p| release_view(p, now));
         // While freeing space, the button is redundant (one is already running).
-        v.release_button &= v.release.as_ref().is_none_or(|l| l.tone != ReleaseTone::Active);
+        v.release_button &= v
+            .release
+            .as_ref()
+            .is_none_or(|l| l.tone != ReleaseTone::Active);
         v
     }
 
@@ -876,7 +1030,11 @@ impl Panel {
         self.settings.scroll = self.settings.scroll.clamp(0, max_s);
         let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
         self.free.scroll = self.free.scroll.clamp(0, max_f);
-        let max_l = self.logs.lines.len().saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
+        let max_l = self
+            .logs
+            .lines
+            .len()
+            .saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
         self.logs.scroll = self.logs.scroll.min(max_l);
     }
 
@@ -896,7 +1054,8 @@ impl Panel {
         match self.tab {
             Tab::Settings => {
                 self.settings.open_dropdown = None;
-                let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                let max_sc =
+                    panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
                 let next = (ratio * max_sc as f64).round() as i32;
                 let changed = next != self.settings.scroll;
                 self.settings.scroll = next;
@@ -925,7 +1084,8 @@ impl Panel {
     fn scroll_by_key(&mut self, key: &Key) -> bool {
         match self.tab {
             Tab::Settings if !self.settings.periods_focused => {
-                let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                let max_sc =
+                    panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
                 if max_sc <= 0 {
                     return false;
                 }
@@ -1001,8 +1161,12 @@ impl Panel {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = *m,
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && event.logical_key == Key::Escape => {
-                if self.settings.open_dropdown.take().is_some() || std::mem::replace(&mut self.free.order_dropdown_open, false) {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && event.logical_key == Key::Escape =>
+            {
+                if self.settings.open_dropdown.take().is_some()
+                    || std::mem::replace(&mut self.free.order_dropdown_open, false)
+                {
                     self.hover = self.hit();
                     self.paint(state);
                     self.blit();
@@ -1011,7 +1175,9 @@ impl Panel {
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
-                if self.tab == Tab::Settings && self.settings.open_dropdown.is_some() && event.state == ElementState::Pressed =>
+                if self.tab == Tab::Settings
+                    && self.settings.open_dropdown.is_some()
+                    && event.state == ElementState::Pressed =>
             {
                 if let Some(sel) = self.settings.open_dropdown {
                     let count = sel.options().len();
@@ -1040,7 +1206,9 @@ impl Panel {
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
-                if self.tab == Tab::FreeSpace && self.free.order_dropdown_open && event.state == ElementState::Pressed =>
+                if self.tab == Tab::FreeSpace
+                    && self.free.order_dropdown_open
+                    && event.state == ElementState::Pressed =>
             {
                 match &event.logical_key {
                     Key::ArrowUp | Key::ArrowDown => {
@@ -1058,7 +1226,9 @@ impl Panel {
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
-                if self.tab == Tab::Settings && self.settings.periods_focused && event.state == ElementState::Pressed =>
+                if self.tab == Tab::Settings
+                    && self.settings.periods_focused
+                    && event.state == ElementState::Pressed =>
             {
                 match &event.logical_key {
                     Key::Backspace => {
@@ -1077,7 +1247,9 @@ impl Panel {
                         self.paint(state);
                         self.blit();
                     }
-                    Key::Character(c) if self.modifiers.control_key() && c.eq_ignore_ascii_case("v") => {
+                    Key::Character(c)
+                        if self.modifiers.control_key() && c.eq_ignore_ascii_case("v") =>
+                    {
                         if let Some(clip) = platform::read_clipboard() {
                             for ch in clip.chars() {
                                 if self.settings.periods_input.len() < 120
@@ -1091,7 +1263,9 @@ impl Panel {
                             self.blit();
                         }
                     }
-                    Key::Character(s) if !self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                    Key::Character(s)
+                        if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                    {
                         for ch in s.chars() {
                             if self.settings.periods_input.len() < 120
                                 && (ch.is_ascii_digit() || matches!(ch, '-' | ',' | '.' | ' '))
@@ -1126,7 +1300,10 @@ impl Panel {
                 self.blit();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = (position.x / self.scale as f64, position.y / self.scale as f64);
+                self.cursor = (
+                    position.x / self.scale as f64,
+                    position.y / self.scale as f64,
+                );
                 if self.dragging_scroll {
                     self.hover = Some(Hit::Scrollbar);
                     if self.scroll_to_y(self.cursor.1) {
@@ -1156,7 +1333,8 @@ impl Panel {
                 };
                 if dy != 0.0 {
                     let closed = self.settings.open_dropdown.take().is_some();
-                    let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                    let max_sc =
+                        panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
                     let next = (self.settings.scroll - dy.round() as i32).clamp(0, max_sc);
                     if next != self.settings.scroll || closed {
                         self.settings.scroll = next;
@@ -1206,7 +1384,11 @@ impl Panel {
                     }
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
                 let h = self.hit();
                 if h == Some(Hit::Scrollbar) {
                     self.dragging_scroll = true;
@@ -1220,7 +1402,11 @@ impl Panel {
                     self.pressed = h;
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 if self.dragging_scroll {
                     self.dragging_scroll = false;
                     self.hover = self.hit();
@@ -1229,7 +1415,10 @@ impl Panel {
                     return None;
                 }
                 let released = self.hit();
-                if self.tab == Tab::Settings && released != Some(Hit::SetPeriodsInput) && self.settings.periods_focused {
+                if self.tab == Tab::Settings
+                    && released != Some(Hit::SetPeriodsInput)
+                    && self.settings.periods_focused
+                {
                     self.settings.periods_focused = false;
                 }
                 let clicked = self.pressed.take().filter(|&h| Some(h) == released)?;
@@ -1281,11 +1470,12 @@ impl Panel {
                     | Hit::SetDomain
                     | Hit::SetLanguage => {
                         if let Some(sel) = SettingSelect::from_hit(clicked) {
-                            self.settings.open_dropdown = if self.settings.open_dropdown == Some(sel) {
-                                None
-                            } else {
-                                Some(sel)
-                            };
+                            self.settings.open_dropdown =
+                                if self.settings.open_dropdown == Some(sel) {
+                                    None
+                                } else {
+                                    Some(sel)
+                                };
                             self.hover = self.hit();
                             self.paint(state);
                             self.blit();
@@ -1322,11 +1512,20 @@ impl Panel {
                         let y = now.year();
                         let m = now.month();
                         match idx {
-                            0 => append_period_token(&mut self.settings.periods_input, &y.to_string()),
-                            1 => append_period_token(&mut self.settings.periods_input, &(y - 1).to_string()),
+                            0 => append_period_token(
+                                &mut self.settings.periods_input,
+                                &y.to_string(),
+                            ),
+                            1 => append_period_token(
+                                &mut self.settings.periods_input,
+                                &(y - 1).to_string(),
+                            ),
                             2 => {
                                 let (sy, sm) = if m > 2 { (y, m - 2) } else { (y - 1, m + 10) };
-                                append_period_token(&mut self.settings.periods_input, &format!("{sy:04}-{sm:02}..{y:04}-{m:02}"));
+                                append_period_token(
+                                    &mut self.settings.periods_input,
+                                    &format!("{sy:04}-{sm:02}..{y:04}-{m:02}"),
+                                );
                             }
                             _ => self.settings.periods_input.clear(),
                         }
@@ -1340,9 +1539,11 @@ impl Panel {
                         return Some(Action::ScanAccount);
                     }
                     Hit::SetToggleYear(yr) => {
-                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input).unwrap_or_default();
+                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input)
+                            .unwrap_or_default();
                         let avail_m = self.settings.available_months_in(yr);
-                        let all_selected = !avail_m.is_empty() && avail_m.iter().all(|(m, _, _)| set.contains(&(yr, *m)));
+                        let all_selected = !avail_m.is_empty()
+                            && avail_m.iter().all(|(m, _, _)| set.contains(&(yr, *m)));
                         if all_selected {
                             for m in 1..=12 {
                                 set.remove(&(yr, m));
@@ -1371,7 +1572,8 @@ impl Panel {
                         return None;
                     }
                     Hit::SetToggleMonth(yr, m) => {
-                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input).unwrap_or_default();
+                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input)
+                            .unwrap_or_default();
                         if !set.remove(&(yr, m)) {
                             set.insert((yr, m));
                         }
@@ -1441,18 +1643,28 @@ impl Panel {
                             }
                             Err(e) => {
                                 self.reload_accounts();
-                                self.accounts.save_error = Some(crate::i18n::tf(crate::i18n::T::LogNoGuardada, &[("e", &e)]));
+                                self.accounts.save_error = Some(crate::i18n::tf(
+                                    crate::i18n::T::LogNoGuardada,
+                                    &[("e", &e)],
+                                ));
                             }
                         }
                         self.paint(state);
                         self.blit();
                         return None;
                     }
-                    Hit::BackupButton(Button::Pause) => return Some(Action::Primary(primary_action(state))),
-                    Hit::BackupButton(Button::Folder) | Hit::BackupDestChip | Hit::AccountsOpenDest | Hit::HelpOpenFolder => {
+                    Hit::BackupButton(Button::Pause) => {
+                        return Some(Action::Primary(primary_action(state)))
+                    }
+                    Hit::BackupButton(Button::Folder)
+                    | Hit::BackupDestChip
+                    | Hit::AccountsOpenDest
+                    | Hit::HelpOpenFolder => {
                         return Some(Action::OpenFolder);
                     }
-                    Hit::BackupButton(Button::Release) | Hit::BackupReleaseCard | Hit::FreeActiveOpen => return Some(Action::Release),
+                    Hit::BackupButton(Button::Release)
+                    | Hit::BackupReleaseCard
+                    | Hit::FreeActiveOpen => return Some(Action::Release),
                     Hit::FreeActivePause => return Some(Action::ReleaseTogglePause),
                     Hit::FreeQuickGoal(gb) => {
                         return Some(Action::ReleasePreset(FreePreset::TargetGb {
@@ -1476,7 +1688,9 @@ impl Panel {
                         return None;
                     }
                     Hit::FreeOpenIcloud => {
-                        let _ = std::process::Command::new("explorer").arg("https://www.icloud.com/photos/").spawn();
+                        let _ = std::process::Command::new("explorer")
+                            .arg("https://www.icloud.com/photos/")
+                            .spawn();
                         return None;
                     }
                     Hit::AddAccount => return Some(Action::AddAccount),
@@ -1487,7 +1701,12 @@ impl Panel {
                     Hit::FreeRestore(idx) => {
                         if self.free.confirm_restore == Some(idx) {
                             self.free.confirm_restore = None;
-                            if let Some(sess) = self.free.recent_deletions.get(idx).map(|s| s.session.clone()) {
+                            if let Some(sess) = self
+                                .free
+                                .recent_deletions
+                                .get(idx)
+                                .map(|s| s.session.clone())
+                            {
                                 self.paint(state);
                                 self.blit();
                                 return Some(Action::RestoreSession(sess));
@@ -1559,7 +1778,12 @@ impl Panel {
                     }
                     Hit::AccountRow(i) => {
                         if let Some(acc) = self.accounts.accounts.get(i).cloned() {
-                            if self.accounts.active.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(&acc)) {
+                            if self
+                                .accounts
+                                .active
+                                .as_deref()
+                                .is_none_or(|a| !a.eq_ignore_ascii_case(&acc))
+                            {
                                 return Some(Action::SwitchAccount(acc));
                             }
                         }

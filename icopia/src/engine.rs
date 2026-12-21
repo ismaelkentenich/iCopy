@@ -36,14 +36,32 @@ pub struct RoundResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProgressEvent {
-    Listing { seen: usize },
-    Copying { done: usize, total: usize, current: String },
+    Listing {
+        seen: usize,
+    },
+    Copying {
+        done: usize,
+        total: usize,
+        current: String,
+    },
     /// Periodic in-flight byte progress while a file is streaming from iCloud.
-    CopyingBytes { done: usize, total: usize, current: String, in_flight_bytes: u64 },
+    CopyingBytes {
+        done: usize,
+        total: usize,
+        current: String,
+        in_flight_bytes: u64,
+    },
     /// Requesting fresh URLs for the next `n` assets (without re-listing).
-    RefreshingLinks { n: usize, done: usize, total: usize },
+    RefreshingLinks {
+        n: usize,
+        done: usize,
+        total: usize,
+    },
     /// Work of this round, computed once by the engine right after listing (no second scan needed by the UI).
-    RoundPlan { files: usize, bytes: u64 },
+    RoundPlan {
+        files: usize,
+        bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,7 +138,13 @@ pub fn now() -> i64 {
 }
 
 fn result(end: RoundEnd, listed: usize) -> RoundResult {
-    RoundResult { end, listed, verified: 0, failed: 0, deferred: 0 }
+    RoundResult {
+        end,
+        listed,
+        verified: 0,
+        failed: 0,
+        deferred: 0,
+    }
 }
 
 /// Do not start a download if its link expires before `now + MARGIN + size / CONSERVATIVE_RATE`.
@@ -148,8 +172,21 @@ struct JobBatcher<'a> {
 }
 
 impl<'a> JobBatcher<'a> {
-    fn new(now_ts: i64, month: Option<&'a str>, periods: Option<&'a BTreeSet<(i32, u8)>>, media: crate::config::MediaFilter) -> Self {
-        Self { buf: VecDeque::new(), cursor: None, exhausted: false, now_ts, month, periods, media }
+    fn new(
+        now_ts: i64,
+        month: Option<&'a str>,
+        periods: Option<&'a BTreeSet<(i32, u8)>>,
+        media: crate::config::MediaFilter,
+    ) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            cursor: None,
+            exhausted: false,
+            now_ts,
+            month,
+            periods,
+            media,
+        }
     }
 
     fn refill(&mut self, registry: &Mutex<Registry>) -> anyhow::Result<()> {
@@ -211,7 +248,10 @@ struct Refresher<'a> {
 pub fn url_expiry(url: &str) -> Option<i64> {
     let without_frag = url.split('#').next()?;
     let (_, query) = without_frag.split_once('?')?;
-    query.split('&').find_map(|kv| kv.strip_prefix("e=")).and_then(|v| v.parse().ok())
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("e="))
+        .and_then(|v| v.parse().ok())
 }
 
 /// Link will expire before `size` bytes can be downloaded at a conservative rate.
@@ -223,7 +263,8 @@ pub fn expires_soon(url: &str, size: u64, now: i64) -> bool {
 /// or is it a real asset failure (counts as an attempt, to avoid infinite retries)?
 /// `trust_e` is false when the clock disagrees with expiries (see `run_round`).
 pub fn rejected_due_to_expiry(url: &str, list_end: i64, now: i64, trust_e: bool) -> bool {
-    now - list_end > RECENT_LISTING || (trust_e && url_expiry(url).is_some_and(|e| e <= now + EXPIRY_MARGIN))
+    now - list_end > RECENT_LISTING
+        || (trust_e && url_expiry(url).is_some_and(|e| e <= now + EXPIRY_MARGIN))
 }
 
 /// Lists iCloud into the registry. Only saves the list mark if listing finished cleanly.
@@ -259,7 +300,9 @@ pub fn list_into_registry(
             progress(ProgressEvent::Listing { seen });
             Ok(ListingResult::Complete(seen))
         }
-        Err(SourceError::SessionExpired) => Ok(ListingResult::Interrupted(RoundEnd::SessionExpired, seen)),
+        Err(SourceError::SessionExpired) => {
+            Ok(ListingResult::Interrupted(RoundEnd::SessionExpired, seen))
+        }
         Err(SourceError::Cancelled) => Ok(ListingResult::Interrupted(RoundEnd::Cancelled, seen)),
         Err(e) => Err(anyhow::anyhow!("listing iCloud: {e}")),
     }
@@ -274,7 +317,16 @@ pub fn run_round(
     cancel: &AtomicBool,
     progress: &(dyn Fn(ProgressEvent) + Sync),
 ) -> anyhow::Result<RoundResult> {
-    run_round_with(dest, registry, source, http, opt, &RoundPolicy::default(), cancel, progress)
+    run_round_with(
+        dest,
+        registry,
+        source,
+        http,
+        opt,
+        &RoundPolicy::default(),
+        cancel,
+        progress,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,21 +351,39 @@ pub fn run_round_with(
     logger::write(&data_dir, "INFO listing iCloud library...");
     let listed = match list_into_registry(registry, source, cancel, progress)? {
         ListingResult::Complete(n) => {
-            logger::write(&data_dir, &format!("INFO listing complete: {n} items in {:.1}s", t_list.elapsed().as_secs_f64()));
+            logger::write(
+                &data_dir,
+                &format!(
+                    "INFO listing complete: {n} items in {:.1}s",
+                    t_list.elapsed().as_secs_f64()
+                ),
+            );
             n
         }
         ListingResult::Interrupted(end, n) => {
-            logger::write(&data_dir, &format!("WARN listing interrupted ({end:?}) after {n} items"));
+            logger::write(
+                &data_dir,
+                &format!("WARN listing interrupted ({end:?}) after {n} items"),
+            );
             return Ok(result(end, n));
         }
     };
     let list_end = now();
 
     if let Some(p) = &policy.periods {
-        logger::write(&data_dir, &format!("INFO local backup period filter active: {} month(s)", p.len()));
+        logger::write(
+            &data_dir,
+            &format!(
+                "INFO local backup period filter active: {} month(s)",
+                p.len()
+            ),
+        );
     }
     if policy.media_filter != crate::config::MediaFilter::All {
-        logger::write(&data_dir, &format!("INFO media filter active: {:?}", policy.media_filter));
+        logger::write(
+            &data_dir,
+            &format!("INFO media filter active: {:?}", policy.media_filter),
+        );
     }
     let query_now = now();
     let (total, total_bytes) = registry.lock().unwrap().pending_parts_stats(
@@ -329,15 +399,31 @@ pub fn run_round_with(
         );
         return Ok(result(RoundEnd::Complete, listed));
     }
-    progress(ProgressEvent::RoundPlan { files: total, bytes: total_bytes });
-    let mut initial_batcher = JobBatcher::new(query_now, opt.month.as_deref(), policy.periods.as_ref(), policy.media_filter);
+    progress(ProgressEvent::RoundPlan {
+        files: total,
+        bytes: total_bytes,
+    });
+    let mut initial_batcher = JobBatcher::new(
+        query_now,
+        opt.month.as_deref(),
+        policy.periods.as_ref(),
+        policy.media_filter,
+    );
     initial_batcher.refill(registry)?;
     // If right after listing all links already appear expired, re-listing would not help
     // (skewed clock or listing took longer than link lifetime): ignore `e` and try anyway.
-    let mut with_e = initial_batcher.buf.iter().filter(|t| url_expiry(&t.url).is_some()).peekable();
-    let trust_e = with_e.peek().is_none() || !with_e.all(|t| expires_soon(&t.url, t.size, list_end));
+    let mut with_e = initial_batcher
+        .buf
+        .iter()
+        .filter(|t| url_expiry(&t.url).is_some())
+        .peekable();
+    let trust_e =
+        with_e.peek().is_none() || !with_e.all(|t| expires_soon(&t.url, t.size, list_end));
     if !trust_e {
-        logger::write(&data_dir, "WARN all links appear expired right after listing (skewed clock?); trying anyway");
+        logger::write(
+            &data_dir,
+            "WARN all links appear expired right after listing (skewed clock?); trying anyway",
+        );
     }
     if total == 0 {
         logger::write(&data_dir, "INFO library up to date: 0 pending files");
@@ -368,8 +454,25 @@ pub fn run_round_with(
         batches: AtomicUsize::new(0),
         links: AtomicUsize::new(0),
     };
-    let on_refresh = |n: usize| progress(ProgressEvent::RefreshingLinks { n, done: done.load(Ordering::Relaxed), total });
-    let refresh = |t: &PartJob| refresh_links(&refresher, t, &queue, registry, &data_dir, cancel, &deferred, &on_refresh);
+    let on_refresh = |n: usize| {
+        progress(ProgressEvent::RefreshingLinks {
+            n,
+            done: done.load(Ordering::Relaxed),
+            total,
+        })
+    };
+    let refresh = |t: &PartJob| {
+        refresh_links(
+            &refresher,
+            t,
+            &queue,
+            registry,
+            &data_dir,
+            cancel,
+            &deferred,
+            &on_refresh,
+        )
+    };
 
     std::thread::scope(|s| {
         for _ in 0..opt.concurrency.max(1) {
@@ -479,21 +582,38 @@ pub fn run_round_with(
         }
     });
 
-    if stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) && !no_space.load(Ordering::Relaxed) {
-        let already_accounted = verified.load(Ordering::Relaxed) + failed.load(Ordering::Relaxed) + deferred.load(Ordering::Relaxed);
+    if stop.load(Ordering::Relaxed)
+        && !cancel.load(Ordering::Relaxed)
+        && !no_space.load(Ordering::Relaxed)
+    {
+        let already_accounted = verified.load(Ordering::Relaxed)
+            + failed.load(Ordering::Relaxed)
+            + deferred.load(Ordering::Relaxed);
         deferred.fetch_add(total.saturating_sub(already_accounted), Ordering::Relaxed);
     }
-    let (batches, links) = (refresher.batches.load(Ordering::Relaxed), refresher.links.load(Ordering::Relaxed));
+    let (batches, links) = (
+        refresher.batches.load(Ordering::Relaxed),
+        refresher.links.load(Ordering::Relaxed),
+    );
     let draining = download::active_readers();
     if draining > 0 {
-        logger::write(&data_dir, &format!("INFO {draining} download reader thread(s) still draining after round end"));
+        logger::write(
+            &data_dir,
+            &format!("INFO {draining} download reader thread(s) still draining after round end"),
+        );
     }
     if batches > 0 {
-        logger::write(&data_dir, &format!("LINKS REFRESHED: {links} assets in {batches} batches, without re-listing"));
+        logger::write(
+            &data_dir,
+            &format!("LINKS REFRESHED: {links} assets in {batches} batches, without re-listing"),
+        );
     }
     let deferred = deferred.load(Ordering::Relaxed);
     if deferred > 0 {
-        logger::write(&data_dir, &format!("LINKS EXPIRING: {deferred} files deferred until next listing"));
+        logger::write(
+            &data_dir,
+            &format!("LINKS EXPIRING: {deferred} files deferred until next listing"),
+        );
     }
 
     let end = if cancel.load(Ordering::Relaxed) {
@@ -541,14 +661,22 @@ fn refresh_links(
         let mut c = queue.lock().unwrap();
         let _ = c.refill(registry);
         let mut seen: HashSet<&str> = HashSet::from([t.asset_id.as_str()]);
-        for j in c.buf.iter().filter(|j| expires_soon(&j.url, j.size, start + REFRESH_HORIZON)).take(REFRESH_BATCH - 1) {
+        for j in c
+            .buf
+            .iter()
+            .filter(|j| expires_soon(&j.url, j.size, start + REFRESH_HORIZON))
+            .take(REFRESH_BATCH - 1)
+        {
             if seen.insert(j.asset_id.as_str()) {
                 ids.push(j.asset_id.clone());
             }
         }
     }
     notify(ids.len());
-    logger::write(data_dir, &format!("INFO refreshing {} expiring iCloud link(s)...", ids.len()));
+    logger::write(
+        data_dir,
+        &format!("INFO refreshing {} expiring iCloud link(s)...", ids.len()),
+    );
     let mut refreshed_ids: HashSet<String> = HashSet::new();
     let mut reg_error: Option<anyhow::Error> = None;
     let res = source.refresh(&ids, &mut |a| {
@@ -572,16 +700,29 @@ fn refresh_links(
     };
     if let Some(m) = err_msg {
         if !cancel.load(Ordering::Relaxed) {
-            logger::write(data_dir, &format!("WARNING: could not refresh links ({m}); will re-list"));
+            logger::write(
+                data_dir,
+                &format!("WARNING: could not refresh links ({m}); will re-list"),
+            );
         }
         r.broken.store(true, Ordering::Relaxed);
         return Refreshed::Unavailable;
     }
     r.batches.fetch_add(1, Ordering::Relaxed);
     r.links.fetch_add(refreshed_ids.len(), Ordering::Relaxed);
-    let missing: HashSet<&str> = ids.iter().map(String::as_str).filter(|i| !refreshed_ids.contains(*i)).collect();
+    let missing: HashSet<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|i| !refreshed_ids.contains(*i))
+        .collect();
     if !missing.is_empty() {
-        logger::write(data_dir, &format!("WARNING: {} assets no longer in iCloud; waiting for next listing", missing.len()));
+        logger::write(
+            data_dir,
+            &format!(
+                "WARNING: {} assets no longer in iCloud; waiting for next listing",
+                missing.len()
+            ),
+        );
     }
     // Fresh jobs from registry (url, size, checksum, path... already updated).
     let mut fresh: HashMap<(String, PartKind), PartJob> = HashMap::new();
@@ -616,7 +757,9 @@ fn refresh_links(
     match fresh.remove(&(t.asset_id.clone(), t.kind)) {
         // Freshly refreshed is the newest available: attempt even if the file is so large
         // the link might expire before finishing (download will resume with another link).
-        Some(n) if url_expiry(&n.url).is_none_or(|e| e > now() + EXPIRY_MARGIN) => Refreshed::New(n),
+        Some(n) if url_expiry(&n.url).is_none_or(|e| e > now() + EXPIRY_MARGIN) => {
+            Refreshed::New(n)
+        }
         _ => Refreshed::Missing,
     }
 }
@@ -630,7 +773,10 @@ struct InFlightTracker<'a> {
 
 impl<'a> InFlightTracker<'a> {
     fn new(shared: &'a AtomicU64) -> Self {
-        Self { shared, reported: AtomicU64::new(0) }
+        Self {
+            shared,
+            reported: AtomicU64::new(0),
+        }
     }
 
     fn update(&self, written: u64) -> u64 {
@@ -639,7 +785,9 @@ impl<'a> InFlightTracker<'a> {
             self.shared.fetch_add(written - prev, Ordering::Relaxed) + (written - prev)
         } else {
             let diff = prev - written;
-            self.shared.fetch_sub(diff, Ordering::Relaxed).saturating_sub(diff)
+            self.shared
+                .fetch_sub(diff, Ordering::Relaxed)
+                .saturating_sub(diff)
         }
     }
 }
@@ -667,13 +815,23 @@ fn process_part(
             let mut reg = registry.lock().unwrap();
             let rel = {
                 let query = &*reg;
-                layout::choose_path(&t.base_name, &t.asset_id, &t.date, t.kind, &t.extension, &mut |key| {
-                    let on_disk = layout::on_disk(dest, key);
-                    query.path_taken(key).unwrap_or(true) || on_disk.exists() || download::part_path(&on_disk).exists()
-                })
+                layout::choose_path(
+                    &t.base_name,
+                    &t.asset_id,
+                    &t.date,
+                    t.kind,
+                    &t.extension,
+                    &mut |key| {
+                        let on_disk = layout::on_disk(dest, key);
+                        query.path_taken(key).unwrap_or(true)
+                            || on_disk.exists()
+                            || download::part_path(&on_disk).exists()
+                    },
+                )
                 .map_err(|e| PartError::Path(e.to_string()))?
             };
-            reg.assign_path(&t.asset_id, t.kind, &rel).map_err(|e| PartError::Path(e.to_string()))?;
+            reg.assign_path(&t.asset_id, t.kind, &rel)
+                .map_err(|e| PartError::Path(e.to_string()))?;
             rel
         }
     };
@@ -692,21 +850,36 @@ fn process_part(
             };
             if let Ok(sha) = v {
                 if &sha == expected {
-                    return Ok(Verified { sha, atypical: t.atypical_structure });
+                    return Ok(Verified {
+                        sha,
+                        atypical: t.atypical_structure,
+                    });
                 }
             }
         }
     }
     let part = download::part_path(&final_path);
     let identity = format!("{}:{}", t.size, t.checksum);
-    download::download_with_progress(http, &t.url, &part, t.size, &identity, cancel, download::READ_TIMEOUT, on_bytes)
-        .map_err(download_error)?;
+    download::download_with_progress(
+        http,
+        &t.url,
+        &part,
+        t.size,
+        &identity,
+        cancel,
+        download::READ_TIMEOUT,
+        on_bytes,
+    )
+    .map_err(download_error)?;
     let (sha, atypical) = match verify::verify_file(&part, t.size, &t.extension) {
         Ok(sha) => (sha, false),
         // Exact size but non-standard structure: may be the original as stored by Apple
         // (e.g. JPEG without EOI saved from WhatsApp). Accept only if a second independent
         // download yields the exact same bytes.
-        Err(VerifyError::Structure(_)) => (confirm_by_double_download(dest, http, t, &part, &final_path, &identity, cancel)?, true),
+        Err(VerifyError::Structure(_)) => (
+            confirm_by_double_download(dest, http, t, &part, &final_path, &identity, cancel)?,
+            true,
+        ),
         Err(f) => {
             download::delete_part(&part);
             return Err(PartError::Verification(f));
@@ -751,10 +924,19 @@ fn confirm_by_double_download(
 ) -> Result<String, PartError> {
     let part2 = part2_path(final_path);
     download::delete_part(&part2);
-    let second = download::download(http, &t.url, &part2, t.size, &format!("{identity}:2"), cancel);
+    let second = download::download(
+        http,
+        &t.url,
+        &part2,
+        t.size,
+        &format!("{identity}:2"),
+        cancel,
+    );
     let compare = second.map_err(download_error).and_then(|_| {
-        let a = verify::verify_file_without_structure(part, t.size).map_err(PartError::Verification)?;
-        let b = verify::verify_file_without_structure(&part2, t.size).map_err(PartError::Verification)?;
+        let a =
+            verify::verify_file_without_structure(part, t.size).map_err(PartError::Verification)?;
+        let b = verify::verify_file_without_structure(&part2, t.size)
+            .map_err(PartError::Verification)?;
         Ok((a, b))
     });
     download::delete_part(&part2);
@@ -762,7 +944,12 @@ fn confirm_by_double_download(
     let data_dir = dest.join(".icopia");
     let label = format!("{} ({})", t.base_name, t.kind.as_str());
     if a == b {
-        logger::write(&data_dir, &format!("ATYPICAL {label}: non-standard structure in iCloud; confirmed by double download"));
+        logger::write(
+            &data_dir,
+            &format!(
+                "ATYPICAL {label}: non-standard structure in iCloud; confirmed by double download"
+            ),
+        );
         Ok(a)
     } else {
         logger::write(&data_dir, &format!("ATYPICAL {label}: non-standard structure in iCloud; the two downloads do not match"));
@@ -795,7 +982,10 @@ mod tests {
         // 200 MiB at 2 MiB/s = 100 s extra margin.
         assert!(expires_soon(URL, 200 * 1024 * 1024, e - 220));
         assert!(!expires_soon(URL, 200 * 1024 * 1024, e - 221));
-        assert!(!expires_soon("http://x/no-expiry", u64::MAX / 2, 0), "without `e` never deferred");
+        assert!(
+            !expires_soon("http://x/no-expiry", u64::MAX / 2, 0),
+            "without `e` never deferred"
+        );
     }
 
     #[test]
@@ -808,7 +998,12 @@ mod tests {
         assert!(rejected_due_to_expiry(URL, e - 500, e + 10, true));
         // Listing older than 10 min: expiry even without `e`.
         assert!(rejected_due_to_expiry("http://x/a", 1000, 1000 + 601, true));
-        assert!(!rejected_due_to_expiry("http://x/a", 1000, 1000 + 600, true));
+        assert!(!rejected_due_to_expiry(
+            "http://x/a",
+            1000,
+            1000 + 600,
+            true
+        ));
         // Without trusting `e` (skewed clock) only listing age counts.
         assert!(!rejected_due_to_expiry(URL, e + 5000, e + 5100, false));
         assert!(rejected_due_to_expiry(URL, e + 5000, e + 5700, false));

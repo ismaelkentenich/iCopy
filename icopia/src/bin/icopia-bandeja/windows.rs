@@ -31,7 +31,10 @@ enum Ev {
     Ui(UiEvent),
     Tray(TrayIconEvent),
     /// Fresh registry read: totals (only when panel is open) and "free up space" progress.
-    Read { progress: Option<icopia::registry::Progress>, release: Option<ReleaseProgress> },
+    Read {
+        progress: Option<icopia::registry::Progress>,
+        release: Option<ReleaseProgress>,
+    },
     /// Background-loaded inventory for opening the "Free up space" wizard without blocking the UI thread.
     WizardInventory {
         inventory: Vec<icopia::criteria::InventoryRow>,
@@ -53,19 +56,33 @@ static OPEN_CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 fn show_menu(menu: &Menu, owner: isize) {
     use tray_icon::menu::ContextMenu;
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, TrackPopupMenu, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, PostMessageW, TrackPopupMenu, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_NULL,
+    };
     let hwnd = owner as windows_sys::Win32::Foundation::HWND;
     unsafe {
         let mut p = POINT { x: 0, y: 0 };
         GetCursorPos(&mut p);
         bring_to_front(hwnd);
-        TrackPopupMenu(menu.hpopupmenu() as _, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
+        TrackPopupMenu(
+            menu.hpopupmenu() as _,
+            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
 }
 
 fn center_of(r: &tray_icon::Rect) -> (i32, i32) {
-    (r.position.x as i32 + r.size.width as i32 / 2, r.position.y as i32 + r.size.height as i32 / 2)
+    (
+        r.position.x as i32 + r.size.width as i32 / 2,
+        r.position.y as i32 + r.size.height as i32 / 2,
+    )
 }
 
 /// Polls the registry (read-only, on its own thread): every second while the panel is open,
@@ -74,7 +91,8 @@ fn center_of(r: &tray_icon::Rect) -> (i32, i32) {
 fn poll_registry(open: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<Ev>) {
     std::thread::spawn(move || {
         let mut opened: Option<(std::path::PathBuf, Registry)> = None;
-        let mut last_sent: Option<(Option<icopia::registry::Progress>, Option<ReleaseProgress>)> = None;
+        let mut last_sent: Option<(Option<icopia::registry::Progress>, Option<ReleaseProgress>)> =
+            None;
         let mut tick = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -84,15 +102,29 @@ fn poll_registry(open: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<E
             if !panel && !tick.is_multiple_of(5) {
                 continue;
             }
-            let Some(path) = Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia").join("registro.db")) else { continue };
+            let Some(path) = Config::load()
+                .ok()
+                .and_then(|c| c.account_dest())
+                .map(|d| d.join(".icopia").join("registro.db"))
+            else {
+                continue;
+            };
             if opened.as_ref().is_none_or(|(r, _)| *r != path) {
-                opened = path.exists().then(|| Registry::open_readonly(&path).ok().map(|reg| (path, reg))).flatten();
+                opened = path
+                    .exists()
+                    .then(|| Registry::open_readonly(&path).ok().map(|reg| (path, reg)))
+                    .flatten();
                 last_sent = None;
             }
-            let Some((_, reg)) = opened.as_ref() else { continue };
+            let Some((_, reg)) = opened.as_ref() else {
+                continue;
+            };
             let progress = if panel { reg.progress().ok() } else { None };
             let release = release_progress::read(reg);
-            if last_sent.as_ref().is_some_and(|(lp, lr)| *lp == progress && *lr == release) {
+            if last_sent
+                .as_ref()
+                .is_some_and(|(lp, lr)| *lp == progress && *lr == release)
+            {
                 continue;
             }
             last_sent = Some((progress.clone(), release.clone()));
@@ -121,7 +153,12 @@ fn icon_for(color: Color) -> Icon {
 }
 
 /// Runs `cmd` on another thread, pausing backup while it runs and resuming when done.
-fn launch_pausing(mut cmd: std::process::Command, tx: &mpsc::Sender<Command>, cancel: &AtomicBool, already_paused: bool) {
+fn launch_pausing(
+    mut cmd: std::process::Command,
+    tx: &mpsc::Sender<Command>,
+    cancel: &AtomicBool,
+    already_paused: bool,
+) {
     if !already_paused {
         // Command first, then `cancel`: so the engine thread cannot miss the pause.
         let _ = tx.send(Command::Pause);
@@ -140,12 +177,24 @@ fn launch_pausing(mut cmd: std::process::Command, tx: &mpsc::Sender<Command>, ca
 
 /// Opens the sign-in window (`icopia-login.exe`), pausing backup in the meantime.
 /// When `new_account` is true, starts with an empty Apple ID field to add another account.
-fn launch_login(tx: &mpsc::Sender<Command>, cancel: &AtomicBool, already_paused: bool, new_account: bool) {
+fn launch_login(
+    tx: &mpsc::Sender<Command>,
+    cancel: &AtomicBool,
+    already_paused: bool,
+    new_account: bool,
+) {
     let mut cmd = std::process::Command::new(platform::sibling_exe("icopia-login"));
     if new_account {
         cmd.arg("--new");
     }
     launch_pausing(cmd, tx, cancel, already_paused);
+}
+
+/// Queue the next round before requesting cancellation, so the engine cannot clear the flag
+/// between the request and its command. The next round reloads the newly saved account/destination.
+fn restart_after_config_change(tx: &mpsc::Sender<Command>, cancel: &AtomicBool) {
+    cancel.store(true, Ordering::SeqCst);
+    let _ = tx.send(Command::Reconfigure);
 }
 
 pub fn main() {
@@ -155,7 +204,10 @@ pub fn main() {
     let mut cfg = Config::load().unwrap_or_default();
     cfg.apply_language();
     if cfg.dest.is_none() {
-        if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgDestino)).pick_folder() {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title(t(T::DlgDestino))
+            .pick_folder()
+        {
             cfg.dest = Some(p);
             let _ = cfg.save();
         }
@@ -180,7 +232,11 @@ pub fn main() {
         Box::new(|| Config::load().unwrap_or_default()),
         Box::new(|cfg: &Config| {
             let id = cfg.apple_id.as_deref().context("no Apple ID")?;
-            Ok(Box::new(Bridge::start(id, &config::session_dir(), &config::bridge_log())?) as Box<dyn IcloudSource>)
+            Ok(Box::new(Bridge::start(
+                id,
+                &config::session_dir(),
+                &config::bridge_log(),
+            )?) as Box<dyn IcloudSource>)
         }),
         Box::new(move |e| {
             let _ = proxy.lock().unwrap().send_event(Ev::Ui(e));
@@ -191,9 +247,13 @@ pub fn main() {
     let updates_allowed = updater::allowed();
     if updates_allowed {
         let proxy_upd = Mutex::new(event_loop.create_proxy());
-        update_thread::spawn(rx_check, config::app_dir().join("actualizaciones"), move |e| {
-            let _ = proxy_upd.lock().unwrap().send_event(Ev::Update(e));
-        });
+        update_thread::spawn(
+            rx_check,
+            config::app_dir().join("actualizaciones"),
+            move |e| {
+                let _ = proxy_upd.lock().unwrap().send_event(Ev::Update(e));
+            },
+        );
     }
     // Without an Apple ID, prompt sign-in right away. With one, the first engine round (on its thread)
     // checks the session and, if expired, the loop opens the window (once per expiration).
@@ -270,9 +330,12 @@ pub fn main() {
     let mut last_upd_check = Instant::now();
     // Requests opening the free-up-space wizard: brings an already active/visible wizard to front
     // immediately, or loads the SQLite inventory on a background thread so the UI never freezes.
-    let request_open_wizard = move |wizard: &mut Option<WizardWindow>, release: &Option<ReleaseProgress>, preset: Option<FreePreset>| {
+    let request_open_wizard = move |wizard: &mut Option<WizardWindow>,
+                                    release: &Option<ReleaseProgress>,
+                                    preset: Option<FreePreset>| {
         if let Some(a) = wizard.as_mut() {
-            let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
+            let active = a.model.busy()
+                || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
             if a.is_visible() || active {
                 a.model.progress = release.clone();
                 a.show();
@@ -295,7 +358,11 @@ pub fn main() {
                 .unwrap_or_default();
             let now = chrono::Utc::now().timestamp();
             loading_flag.store(false, Ordering::SeqCst);
-            let _ = proxy_w.send_event(Ev::WizardInventory { inventory, now, preset });
+            let _ = proxy_w.send_event(Ev::WizardInventory {
+                inventory,
+                now,
+                preset,
+            });
         });
     };
     let (tx_wiz, cancel_wiz, control_wiz) = (tx.clone(), cancel.clone(), control.clone());
@@ -382,7 +449,8 @@ pub fn main() {
                         .build()
                         .expect("tray icon"),
                 );
-                let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--oculto");
+                let start_minimized =
+                    std::env::args().any(|a| a == "--minimized" || a == "--oculto");
                 let mut main_panel = Panel::new(ev_target);
                 if !start_minimized {
                     main_panel.show_window(&state);
@@ -410,7 +478,8 @@ pub fn main() {
                 let txt = e.text();
                 i_state.set_text(&txt);
                 if let Some(tr) = &tray {
-                    if e.color() != state.color() || state.phase == Phase::Idle && state.total == 0 {
+                    if e.color() != state.color() || state.phase == Phase::Idle && state.total == 0
+                    {
                         let _ = tr.set_icon(Some(icon_for(e.color())));
                     }
                 }
@@ -429,7 +498,10 @@ pub fn main() {
                 state = e;
                 tooltip = tooltip_text(&state, release.as_ref());
             }
-            Event::UserEvent(Ev::Read { progress, release: l }) => {
+            Event::UserEvent(Ev::Read {
+                progress,
+                release: l,
+            }) => {
                 let mut changed = false;
                 if let Some(p) = progress {
                     let prev = state.clone();
@@ -452,31 +524,66 @@ pub fn main() {
                     tooltip = tooltip_text(&state, release.as_ref());
                 }
             }
-            Event::UserEvent(Ev::WizardInventory { inventory, now, preset }) => {
+            Event::UserEvent(Ev::WizardInventory {
+                inventory,
+                now,
+                preset,
+            }) => {
                 match wizard.as_mut() {
                     Some(a) => {
-                        let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
+                        let active = a.model.busy()
+                            || a.model.step == Step::Review
+                                && a.model.review == ReviewState::InProgress;
                         if !a.is_visible() && !active {
                             a.model.reset(inventory, now);
                         }
                     }
-                    None => wizard = Some(WizardWindow::new(ev_target, Wizard::new(inventory, now))),
+                    None => {
+                        wizard = Some(WizardWindow::new(ev_target, Wizard::new(inventory, now)))
+                    }
                 }
                 if let Some(a) = wizard.as_mut() {
                     a.model.progress = release.clone();
                     if let Some(pr) = preset {
                         use icopia::criteria::ReleaseMedia;
                         match pr {
-                            FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::All),
-                            FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::Videos),
-                            FreePreset::DownloadedPeriods => {
-                                let periods = Config::load().ok().and_then(|c| c.parsed_backup_periods().ok()).flatten();
-                                a.model.apply_preset(WizardMode::Years, 0, periods, ReleaseMedia::All);
+                            FreePreset::AllDownloaded => {
+                                a.model
+                                    .apply_preset(WizardMode::Days, 0, None, ReleaseMedia::All)
                             }
-                            FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, ReleaseMedia::All),
-                            FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, ReleaseMedia::All),
-                            FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, ReleaseMedia::All),
-                            FreePreset::TargetGb { gb, largest_first } => a.model.apply_target_gb(gb, largest_first),
+                            FreePreset::VideosOnly => a.model.apply_preset(
+                                WizardMode::Days,
+                                0,
+                                None,
+                                ReleaseMedia::Videos,
+                            ),
+                            FreePreset::DownloadedPeriods => {
+                                let periods = Config::load()
+                                    .ok()
+                                    .and_then(|c| c.parsed_backup_periods().ok())
+                                    .flatten();
+                                a.model.apply_preset(
+                                    WizardMode::Years,
+                                    0,
+                                    periods,
+                                    ReleaseMedia::All,
+                                );
+                            }
+                            FreePreset::Keep6Months => {
+                                a.model
+                                    .apply_preset(WizardMode::Days, 2, None, ReleaseMedia::All)
+                            }
+                            FreePreset::Keep1Year => {
+                                a.model
+                                    .apply_preset(WizardMode::Days, 3, None, ReleaseMedia::All)
+                            }
+                            FreePreset::CustomPeriods => {
+                                a.model
+                                    .apply_preset(WizardMode::Years, 0, None, ReleaseMedia::All)
+                            }
+                            FreePreset::TargetGb { gb, largest_first } => {
+                                a.model.apply_target_gb(gb, largest_first)
+                            }
                         }
                     }
                     a.show();
@@ -491,14 +598,26 @@ pub fn main() {
                     // One notification per version, even if checked again.
                     if notified.as_deref() != Some(version.as_str()) {
                         let auto = Config::load().map(|c| c.auto_update).unwrap_or(true);
-                        let text = tf(if auto { T::AvActLista } else { T::AvActListaManual }, &[("v", &version)]);
+                        let text = tf(
+                            if auto {
+                                T::AvActLista
+                            } else {
+                                T::AvActListaManual
+                            },
+                            &[("v", &version)],
+                        );
                         notifications::show(t(T::AvActTitulo), &text);
                         notified = Some(version);
                     }
                 }
                 UpdateEvent::UpToDate if installing.is_some() => {}
-                UpdateEvent::UpToDate => notifications::show(t(T::AvActTitulo), &tf(T::AvActAlDia, &[("v", &updater::VERSION)])),
-                UpdateEvent::Error(e) => notifications::show(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &e)])),
+                UpdateEvent::UpToDate => notifications::show(
+                    t(T::AvActTitulo),
+                    &tf(T::AvActAlDia, &[("v", &updater::VERSION)]),
+                ),
+                UpdateEvent::Error(e) => {
+                    notifications::show(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &e)]))
+                }
             },
             Event::UserEvent(Ev::InstallerFinished(code)) => {
                 let was_paused = installing.take().unwrap_or(false);
@@ -511,17 +630,24 @@ pub fn main() {
                     }
                     install_failed = true;
                     let v = pending.as_ref().map(|p| p.0.clone()).unwrap_or_default();
-                    notifications::show(t(T::AvActTitulo), &tf(T::AvActFalloInstalar, &[("v", &v)]));
+                    notifications::show(
+                        t(T::AvActTitulo),
+                        &tf(T::AvActFalloInstalar, &[("v", &v)]),
+                    );
                 }
             }
-            Event::UserEvent(Ev::Ui(UiEvent::Notice { title, text })) => notifications::show(&title, &text),
+            Event::UserEvent(Ev::Ui(UiEvent::Notice { title, text })) => {
+                notifications::show(&title, &text)
+            }
             Event::UserEvent(Ev::Ui(UiEvent::Release(e))) => {
                 if let Some(a) = wizard.as_mut() {
                     a.model.event(e);
                     a.refresh();
                 }
             }
-            Event::UserEvent(Ev::Tray(TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. })) => {
+            Event::UserEvent(Ev::Tray(
+                TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. },
+            )) => {
                 if let Some(p) = panel.as_mut() {
                     p.icon_notice(center_of(&rect));
                 }
@@ -531,18 +657,29 @@ pub fn main() {
                     p.icon_left();
                 }
             }
-            Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. })) => {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            })) => {
                 if let Some(d) = &menu_owner {
                     use tao::platform::windows::WindowExtWindows;
                     show_menu(&menu, d.hwnd());
                 }
             }
-            Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) => {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            })) => {
                 if let Some(p) = panel.as_mut() {
                     p.toggle(center_of(&rect), &state);
                 }
             }
-            Event::WindowEvent { window_id, event, .. } if panel.as_ref().is_some_and(|p| p.id() == window_id) => {
+            Event::WindowEvent {
+                window_id, event, ..
+            } if panel.as_ref().is_some_and(|p| p.id() == window_id) => {
                 let p = panel.as_mut().expect("panel");
                 match p.event(&event, &state) {
                     Some(Action::Primary(PrimaryAction::Pause)) => {
@@ -586,10 +723,11 @@ pub fn main() {
                                 login_open = false;
                                 paused = false;
                                 i_pause.set_text(t(T::MenuPausar));
-                                cancel.store(true, Ordering::SeqCst);
-                                let _ = tx.send(Command::CopyNow);
+                                restart_after_config_change(&tx, &cancel);
                             }
-                            Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                            Err(e) => {
+                                notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]))
+                            }
                         }
                         p.reload_accounts();
                         p.refresh(&state);
@@ -606,26 +744,36 @@ pub fn main() {
                                             login_open = c.apple_id.is_none();
                                             let _ = tx.send(Command::CopyNow);
                                         }
-                                        Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                                        Err(e) => notifications::show(
+                                            "iCopy",
+                                            &tf(T::LogNoGuardada, &[("e", &e)]),
+                                        ),
                                     }
                                 }
                             }
-                            Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                            Err(e) => {
+                                notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]))
+                            }
                         }
                         p.reload_accounts();
                         p.refresh(&state);
                     }
                     Some(Action::ChangeDest) => {
-                        if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title(t(T::DlgNuevoDestino))
+                            .pick_folder()
+                        {
                             match Config::load().and_then(|mut c| {
                                 c.dest = Some(dir);
                                 c.save()
                             }) {
                                 Ok(()) => {
-                                    cancel.store(true, Ordering::SeqCst);
-                                    let _ = tx.send(Command::CopyNow);
+                                    restart_after_config_change(&tx, &cancel);
                                 }
-                                Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                                Err(e) => notifications::show(
+                                    "iCopy",
+                                    &tf(T::LogNoGuardada, &[("e", &e)]),
+                                ),
                             }
                             p.reload_accounts();
                             p.refresh(&state);
@@ -636,8 +784,7 @@ pub fn main() {
                         i_auto.set_checked(autostart::is_enabled());
                         i_upd_auto.set_checked(c.auto_update);
                         if c.auto_check && !paused {
-                            cancel.store(true, Ordering::SeqCst);
-                            let _ = tx.send(Command::CopyNow);
+                            restart_after_config_change(&tx, &cancel);
                         }
                     }
                     Some(Action::ScanAccount) => {
@@ -672,7 +819,10 @@ pub fn main() {
                         let _ = tx.send(Command::Verify);
                     }
                     Some(Action::VerifyFolder) => {
-                        if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgVerificarCarpeta)).pick_folder() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title(t(T::DlgVerificarCarpeta))
+                            .pick_folder()
+                        {
                             let _ = tx.send(Command::VerifyIn(dir));
                         }
                     }
@@ -681,11 +831,16 @@ pub fn main() {
                     }
                     None => {}
                 }
-                if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                if matches!(
+                    event,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ) {
                     p.refresh(&state);
                 }
             }
-            Event::WindowEvent { window_id, event, .. } if wizard.as_ref().is_some_and(|a| a.id() == window_id) => {
+            Event::WindowEvent {
+                window_id, event, ..
+            } if wizard.as_ref().is_some_and(|a| a.id() == window_id) => {
                 let a = wizard.as_mut().expect("wizard");
                 if let Some(act) = a.event(&event) {
                     handle_wizard(act, a);
@@ -723,7 +878,10 @@ pub fn main() {
                 }
                 set_tooltip = want;
             }
-            panel_open.store(p.is_visible() || wizard.as_ref().is_some_and(|a| a.is_visible()), Ordering::Relaxed);
+            panel_open.store(
+                p.is_visible() || wizard.as_ref().is_some_and(|a| a.is_visible()),
+                Ordering::Relaxed,
+            );
             p.sample();
             if p.is_visible() {
                 let every = p.interval(&state);
@@ -774,7 +932,10 @@ pub fn main() {
             } else if id == *i_verify.id() {
                 let _ = tx.send(Command::Verify);
             } else if id == *i_verify_dir.id() {
-                if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgVerificarCarpeta)).pick_folder() {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(t(T::DlgVerificarCarpeta))
+                    .pick_folder()
+                {
                     let _ = tx.send(Command::VerifyIn(dir));
                 }
             } else if id == *i_release.id() {
@@ -798,7 +959,10 @@ pub fn main() {
                                     login_open = c.apple_id.is_none();
                                     let _ = tx.send(Command::CopyNow);
                                 }
-                                Err(e) => notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)])),
+                                Err(e) => notifications::show(
+                                    "iCopy",
+                                    &tf(T::LogNoGuardada, &[("e", &e)]),
+                                ),
                             }
                         }
                     }
@@ -811,7 +975,10 @@ pub fn main() {
             } else if id == *i_open.id() {
                 open_folder();
             } else if id == *i_dest.id() {
-                if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(t(T::DlgNuevoDestino))
+                    .pick_folder()
+                {
                     match Config::load().and_then(|mut c| {
                         c.dest = Some(dir);
                         c.save()
@@ -842,7 +1009,10 @@ pub fn main() {
                     // Already downloaded and verified: install (backup, if any, resumes on its own afterwards)...
                     Some(_) if installing.is_some() => {}
                     Some((_, package)) => {
-                        if update_thread::is_releasing(release.as_ref(), chrono::Utc::now().timestamp()) {
+                        if update_thread::is_releasing(
+                            release.as_ref(),
+                            chrono::Utc::now().timestamp(),
+                        ) {
                             // ...except while deleting in iCloud.
                             notifications::show(t(T::AvActTitulo), t(T::AvActLiberando));
                         } else {
@@ -861,16 +1031,28 @@ pub fn main() {
             }
         }
         // Automatic install: only when nothing is running and no windows are open.
-        if install_now.is_none() && installing.is_none() && !install_failed && last_upd_check.elapsed() >= Duration::from_secs(5) {
+        if install_now.is_none()
+            && installing.is_none()
+            && !install_failed
+            && last_upd_check.elapsed() >= Duration::from_secs(5)
+        {
             last_upd_check = Instant::now();
             if let Some((_, package)) = &pending {
                 if Config::load().map(|c| c.auto_update).unwrap_or(true) {
                     let moment = Moment {
-                        copying: matches!(state.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. }),
+                        copying: matches!(
+                            state.phase,
+                            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. }
+                        ),
                         paused,
-                        releasing: update_thread::is_releasing(release.as_ref(), chrono::Utc::now().timestamp()),
+                        releasing: update_thread::is_releasing(
+                            release.as_ref(),
+                            chrono::Utc::now().timestamp(),
+                        ),
                         window_open: OPEN_CHILDREN.load(Ordering::SeqCst) > 0
-                            || wizard.as_ref().is_some_and(|a| a.is_visible() || a.model.busy()),
+                            || wizard
+                                .as_ref()
+                                .is_some_and(|a| a.is_visible() || a.model.busy()),
                     };
                     if quiet_moment(moment) {
                         install_now = Some(package.clone());
@@ -899,7 +1081,10 @@ pub fn main() {
                         let _ = tx.send(Command::Resume);
                     }
                     install_failed = true;
-                    notifications::show(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &format!("{e:#}"))]));
+                    notifications::show(
+                        t(T::AvActTitulo),
+                        &tf(T::AvActError, &[("e", &format!("{e:#}"))]),
+                    );
                 }
             }
         }

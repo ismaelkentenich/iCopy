@@ -14,8 +14,18 @@ fn first_round_copies_and_notifies() {
     let data = jpeg(1000);
     let s = server(vec![("/a", Behavior::Serve(data.clone()))]);
     let dest = tempfile::tempdir().unwrap();
-    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
-    let a = asset("A1", "IMG_0001", "2026-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &data, s.url("/a"), "JPG")]);
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
+    let a = asset(
+        "A1",
+        "IMG_0001",
+        "2026-08-10T19:37:18-04:00",
+        "PrimarySync",
+        vec![part(PartKind::Original, &data, s.url("/a"), "JPG")],
+    );
 
     let (tx, rx) = mpsc::channel();
     let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
@@ -24,7 +34,12 @@ fn first_round_copies_and_notifies() {
         rx,
         Arc::new(AtomicBool::new(false)),
         Box::new(move || cfg.clone()),
-        Box::new(move |_| Ok(Box::new(FakeSource { assets: vec![a.clone()], ..Default::default() }) as Box<dyn IcloudSource>)),
+        Box::new(move |_| {
+            Ok(Box::new(FakeSource {
+                assets: vec![a.clone()],
+                ..Default::default()
+            }) as Box<dyn IcloudSource>)
+        }),
         Box::new(move |e| {
             let _ = tx_ev.lock().unwrap().send(e);
         }),
@@ -35,12 +50,21 @@ fn first_round_copies_and_notifies() {
     while Instant::now() < deadline && !(notice && up_to_date) {
         match rx_ev.recv_timeout(Duration::from_secs(1)) {
             // Text is in the system language: Spanish or English.
-            Ok(UiEvent::Notice { text, .. }) if text.starts_with("1 archivos") || text.starts_with("1 new files") => notice = true,
-            Ok(UiEvent::State(e)) if e.phase == Phase::Idle && e.verified == 1 && e.total == 1 => up_to_date = true,
+            Ok(UiEvent::Notice { text, .. })
+                if text.starts_with("1 archivos") || text.starts_with("1 new files") =>
+            {
+                notice = true
+            }
+            Ok(UiEvent::State(e)) if e.phase == Phase::Idle && e.verified == 1 && e.total == 1 => {
+                up_to_date = true
+            }
             _ => {}
         }
     }
-    assert!(notice && up_to_date, "notice={notice} up_to_date={up_to_date}");
+    assert!(
+        notice && up_to_date,
+        "notice={notice} up_to_date={up_to_date}"
+    );
     assert!(icopia::layout::on_disk(dest.path(), r"me@x.com\2026\2026-08\IMG_0001.JPG").exists());
     tx.send(Command::Quit).unwrap();
     h.join().unwrap();
@@ -52,8 +76,18 @@ fn pause_arriving_just_before_round_is_not_lost() {
     let data = jpeg(1000);
     let s = server(vec![("/a", Behavior::Serve(data.clone()))]);
     let dest = tempfile::tempdir().unwrap();
-    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
-    let a = asset("A1", "IMG_0001", "2026-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &data, s.url("/a"), "JPG")]);
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
+    let a = asset(
+        "A1",
+        "IMG_0001",
+        "2026-08-10T19:37:18-04:00",
+        "PrimarySync",
+        vec![part(PartKind::Original, &data, s.url("/a"), "JPG")],
+    );
 
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -71,7 +105,10 @@ fn pause_arriving_just_before_round_is_not_lost() {
         Box::new(move || cfg.clone()),
         Box::new(move |_| {
             op.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(FakeSource { assets: vec![a.clone()], ..Default::default() }) as Box<dyn IcloudSource>)
+            Ok(Box::new(FakeSource {
+                assets: vec![a.clone()],
+                ..Default::default()
+            }) as Box<dyn IcloudSource>)
         }),
         Box::new(move |e| {
             let _ = tx_ev.lock().unwrap().send(e);
@@ -87,7 +124,11 @@ fn pause_arriving_just_before_round_is_not_lost() {
     tx.send(Command::Quit).unwrap();
     h.join().unwrap();
     assert!(paused);
-    assert_eq!(opens.load(Ordering::SeqCst), 0, "must not start a round while paused");
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        0,
+        "must not start a round while paused"
+    );
     assert!(!icopia::layout::on_disk(dest.path(), r"me@x.com\2026\2026-08\IMG_0001.JPG").exists());
 }
 
@@ -98,7 +139,11 @@ struct Shared(Arc<Mutex<FakeSource>>);
 fn pause_queued_behind_verify_is_not_erased_by_verify() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dest = tempfile::tempdir().unwrap();
-    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     // Same order as the tray: command first, then the cancel flag.
@@ -132,20 +177,46 @@ fn pause_queued_behind_verify_is_not_erased_by_verify() {
     tx.send(Command::Quit).unwrap();
     h.join().unwrap();
     assert!(paused, "Pause after Verify must win");
-    assert!(!verified_started, "verification must not start once a pause is pending");
-    assert_eq!(opens.load(Ordering::SeqCst), 0, "no round may start while paused");
+    assert!(
+        !verified_started,
+        "verification must not start once a pause is pending"
+    );
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        0,
+        "no round may start while paused"
+    );
 }
 
 #[test]
 fn round_reports_its_plan_once_with_file_count_and_bytes() {
     let (d1, d2) = (jpeg(1000), jpeg(2000));
     let (d1_len, d2_len) = (d1.len(), d2.len());
-    let s = server(vec![("/a", Behavior::Serve(d1.clone())), ("/b", Behavior::Serve(d2.clone()))]);
+    let s = server(vec![
+        ("/a", Behavior::Serve(d1.clone())),
+        ("/b", Behavior::Serve(d2.clone())),
+    ]);
     let dest = tempfile::tempdir().unwrap();
-    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
     let assets = vec![
-        asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")]),
-        asset("B1", "IMG_0002", "2025-03-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")]),
+        asset(
+            "A1",
+            "IMG_0001",
+            "2024-08-10T19:37:18-04:00",
+            "PrimarySync",
+            vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")],
+        ),
+        asset(
+            "B1",
+            "IMG_0002",
+            "2025-03-10T19:37:18-04:00",
+            "PrimarySync",
+            vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")],
+        ),
     ];
     let (tx, rx) = mpsc::channel();
     let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
@@ -154,7 +225,12 @@ fn round_reports_its_plan_once_with_file_count_and_bytes() {
         rx,
         Arc::new(AtomicBool::new(false)),
         Box::new(move || cfg.clone()),
-        Box::new(move |_| Ok(Box::new(FakeSource { assets: assets.clone(), ..Default::default() }) as Box<dyn IcloudSource>)),
+        Box::new(move |_| {
+            Ok(Box::new(FakeSource {
+                assets: assets.clone(),
+                ..Default::default()
+            }) as Box<dyn IcloudSource>)
+        }),
         Box::new(move |e| {
             let _ = tx_ev.lock().unwrap().send(e);
         }),
@@ -180,7 +256,11 @@ impl IcloudSource for Shared {
     fn list(&mut self, f: &mut dyn FnMut(IcloudAsset) -> bool) -> Result<usize, SourceError> {
         self.0.lock().unwrap().list(f)
     }
-    fn refresh(&mut self, ids: &[String], f: &mut dyn FnMut(IcloudAsset) -> bool) -> Result<Vec<String>, SourceError> {
+    fn refresh(
+        &mut self,
+        ids: &[String],
+        f: &mut dyn FnMut(IcloudAsset) -> bool,
+    ) -> Result<Vec<String>, SourceError> {
         self.0.lock().unwrap().refresh(ids, f)
     }
     fn delete(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError> {
@@ -197,13 +277,32 @@ fn release_from_tray_reviews_deletes_and_restores() {
     use icopia::release_progress::{self, ReleasePhase};
     use icopia::tray::wizard::ReleaseEvent;
     let (d1, d2) = (jpeg(1000), jpeg(2000));
-    let s = server(vec![("/a", Behavior::Serve(d1.clone())), ("/b", Behavior::Serve(d2.clone()))]);
+    let s = server(vec![
+        ("/a", Behavior::Serve(d1.clone())),
+        ("/b", Behavior::Serve(d2.clone())),
+    ]);
     let dest = tempfile::tempdir().unwrap();
-    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
     let source = Arc::new(Mutex::new(FakeSource {
         assets: vec![
-            asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")]),
-            asset("B1", "IMG_0002", "2025-03-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")]),
+            asset(
+                "A1",
+                "IMG_0001",
+                "2024-08-10T19:37:18-04:00",
+                "PrimarySync",
+                vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")],
+            ),
+            asset(
+                "B1",
+                "IMG_0002",
+                "2025-03-10T19:37:18-04:00",
+                "PrimarySync",
+                vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")],
+            ),
         ],
         ..Default::default()
     }));
@@ -234,30 +333,68 @@ fn release_from_tray_reviews_deletes_and_restores() {
         None
     };
     // First round: everything copied.
-    wait_for(&|e| matches!(e, UiEvent::State(e) if e.phase == Phase::Idle && e.verified == 2)).expect("round");
+    wait_for(&|e| matches!(e, UiEvent::State(e) if e.phase == Phase::Idle && e.verified == 2))
+        .expect("round");
     // 2024 only.
-    tx.send(Command::ReleaseReview(Criteria::Years([2024].into_iter().collect()))).unwrap();
-    let Some(UiEvent::Release(ReleaseEvent::Plan(plan))) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no plan") };
+    tx.send(Command::ReleaseReview(Criteria::Years(
+        [2024].into_iter().collect(),
+    )))
+    .unwrap();
+    let Some(UiEvent::Release(ReleaseEvent::Plan(plan))) =
+        wait_for(&|e| matches!(e, UiEvent::Release(_)))
+    else {
+        panic!("no plan")
+    };
     assert_eq!((plan.items, plan.bytes), (1, d1.len() as u64));
     assert!(plan.list.as_ref().is_some_and(|l| l.exists()));
-    let reg = icopia::registry::Registry::open_readonly(&icopia::layout::on_disk(dest.path(), r"me@x.com\.icopia\registro.db")).unwrap();
-    assert_eq!(release_progress::read(&reg).unwrap().phase, ReleasePhase::Confirming);
+    let reg = icopia::registry::Registry::open_readonly(&icopia::layout::on_disk(
+        dest.path(),
+        r"me@x.com\.icopia\registro.db",
+    ))
+    .unwrap();
+    assert_eq!(
+        release_progress::read(&reg).unwrap().phase,
+        ReleasePhase::Confirming
+    );
     tx.send(Command::ReleaseExecute).unwrap();
-    let Some(UiEvent::Release(ReleaseEvent::Finished(fin))) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no finished") };
+    let Some(UiEvent::Release(ReleaseEvent::Finished(fin))) =
+        wait_for(&|e| matches!(e, UiEvent::Release(_)))
+    else {
+        panic!("no finished")
+    };
     assert_eq!((fin.deleted, fin.failed, fin.cancelled), (1, 0, false));
     assert_eq!(source.lock().unwrap().deleted, vec!["A1"]);
-    assert_eq!(release_progress::read(&reg).unwrap().phase, ReleasePhase::Finished);
-    tx.send(Command::ReleaseRestore(fin.session.clone())).unwrap();
-    let Some(UiEvent::Release(r)) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no restore") };
-    assert_eq!(r, ReleaseEvent::Restored { restored: 1, failed: 0 });
+    assert_eq!(
+        release_progress::read(&reg).unwrap().phase,
+        ReleasePhase::Finished
+    );
+    tx.send(Command::ReleaseRestore(fin.session.clone()))
+        .unwrap();
+    let Some(UiEvent::Release(r)) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else {
+        panic!("no restore")
+    };
+    assert_eq!(
+        r,
+        ReleaseEvent::Restored {
+            restored: 1,
+            failed: 0
+        }
+    );
     assert_eq!(source.lock().unwrap().assets.len(), 2);
     // Review and discard: nothing is deleted and no progress remains.
-    tx.send(Command::ReleaseReview(Criteria::KeepDays(30))).unwrap();
-    assert!(matches!(wait_for(&|e| matches!(e, UiEvent::Release(_))), Some(UiEvent::Release(ReleaseEvent::Plan(p))) if p.items == 2));
+    tx.send(Command::ReleaseReview(Criteria::KeepDays(30)))
+        .unwrap();
+    assert!(
+        matches!(wait_for(&|e| matches!(e, UiEvent::Release(_))), Some(UiEvent::Release(ReleaseEvent::Plan(p))) if p.items == 2)
+    );
     tx.send(Command::ReleaseDiscard).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(release_progress::read(&reg), None);
     tx.send(Command::Quit).unwrap();
     h.join().unwrap();
-    assert_eq!(source.lock().unwrap().deleted, vec!["A1"], "nothing else was deleted");
+    assert_eq!(
+        source.lock().unwrap().deleted,
+        vec!["A1"],
+        "nothing else was deleted"
+    );
 }

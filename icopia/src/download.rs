@@ -97,7 +97,10 @@ fn read_meta(part: &Path) -> Option<(String, u64)> {
     let text = std::fs::read_to_string(meta_path(part)).ok()?;
     let mut lines = text.lines();
     let identity = lines.next()?.to_string();
-    let synced = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+    let synced = lines
+        .next()
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or(0);
     Some((identity, synced))
 }
 
@@ -108,7 +111,12 @@ fn write_meta(part: &Path, identity: &str, synced: u64) -> Result<(), DownloadEr
 }
 
 /// Flushes `.part` to disk and records how much is written; on failure, `.meta` keeps a smaller (safe) value.
-fn sync_file(file: &std::fs::File, part: &Path, identity: &str, written: u64) -> Result<(), DownloadError> {
+fn sync_file(
+    file: &std::fs::File,
+    part: &Path,
+    identity: &str,
+    written: u64,
+) -> Result<(), DownloadError> {
     file.sync_all().map_err(disk)?;
     write_meta(part, identity, written)
 }
@@ -119,8 +127,24 @@ fn content_range_start(v: &str) -> Option<u64> {
 
 /// Leaves `size` bytes downloaded from `url` in `part`, resuming if matching content
 /// (`identity`, recorded in `<part>.meta`) already exists; otherwise starts from scratch.
-pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &str, cancel: &AtomicBool) -> Result<(), DownloadError> {
-    download_with_progress(client, url, part, size, identity, cancel, READ_TIMEOUT, None)
+pub fn download(
+    client: &Client,
+    url: &str,
+    part: &Path,
+    size: u64,
+    identity: &str,
+    cancel: &AtomicBool,
+) -> Result<(), DownloadError> {
+    download_with_progress(
+        client,
+        url,
+        part,
+        size,
+        identity,
+        cancel,
+        READ_TIMEOUT,
+        None,
+    )
 }
 
 /// Like [`download`], with an explicit per-read idle timeout (`read_timeout`) so stalled
@@ -134,7 +158,16 @@ pub fn download_with_read_timeout(
     cancel: &AtomicBool,
     read_timeout: Duration,
 ) -> Result<(), DownloadError> {
-    download_with_progress(client, url, part, size, identity, cancel, read_timeout, None)
+    download_with_progress(
+        client,
+        url,
+        part,
+        size,
+        identity,
+        cancel,
+        read_timeout,
+        None,
+    )
 }
 
 /// Like [`download_with_read_timeout`], invoking `on_bytes(written, total_size)` periodically
@@ -198,16 +231,24 @@ pub fn download_with_progress(
                 .and_then(content_range_start);
             if start != Some(have) {
                 delete_part(part);
-                return Err(DownloadError::Transient("server returned unexpected range; restarting".into()));
+                return Err(DownloadError::Transient(
+                    "server returned unexpected range; restarting".into(),
+                ));
             }
             true
         }
         StatusCode::OK => false,
         StatusCode::RANGE_NOT_SATISFIABLE => {
             delete_part(part);
-            return Err(DownloadError::Transient("range not satisfiable; restarting".into()));
+            return Err(DownloadError::Transient(
+                "range not satisfiable; restarting".into(),
+            ));
         }
-        s if s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND || s == StatusCode::GONE => {
+        s if s == StatusCode::UNAUTHORIZED
+            || s == StatusCode::FORBIDDEN
+            || s == StatusCode::NOT_FOUND
+            || s == StatusCode::GONE =>
+        {
             return Err(DownloadError::UrlExpired(s.as_u16()));
         }
         s => return Err(DownloadError::Transient(format!("HTTP {}", s.as_u16()))),
@@ -218,7 +259,11 @@ pub fn download_with_progress(
     let mut file = if append {
         OpenOptions::new().append(true).open(part)
     } else {
-        OpenOptions::new().create(true).write(true).truncate(true).open(part)
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(part)
     }
     .map_err(disk)?;
     let mut written = if append { have } else { 0 };
@@ -249,7 +294,9 @@ pub fn download_with_progress(
             }
         }
     });
-    let poll_step = read_timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10));
+    let poll_step = read_timeout
+        .min(Duration::from_millis(100))
+        .max(Duration::from_millis(10));
     let mut last_data = Instant::now();
     let mut last_report = Instant::now() - Duration::from_secs(1);
     if let Some(cb) = on_bytes {
@@ -305,14 +352,18 @@ pub fn download_with_progress(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let _ = sync_file(&file, part, identity, written);
-                return Err(DownloadError::Transient("download reader disconnected".into()));
+                return Err(DownloadError::Transient(
+                    "download reader disconnected".into(),
+                ));
             }
         }
     }
     sync_file(&file, part, identity, written)?;
     let final_len = std::fs::metadata(part).map_err(disk)?.len();
     if final_len != size {
-        return Err(DownloadError::Transient(format!("incomplete download: {final_len} of {size} bytes")));
+        return Err(DownloadError::Transient(format!(
+            "incomplete download: {final_len} of {size} bytes"
+        )));
     }
     Ok(())
 }
@@ -346,7 +397,9 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req_buf = [0u8; 1024];
                 let _ = stream.read(&mut req_buf);
-                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n");
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                );
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.write_all(prefix);
                 let _ = stream.flush();
@@ -370,12 +423,32 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let started = Instant::now();
-        let err = download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_millis(200)).unwrap_err();
+        let err = download_with_read_timeout(
+            &http,
+            &url,
+            &part,
+            10_000,
+            "10000:chk",
+            &cancel,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
         release.store(true, Ordering::Relaxed);
 
-        assert!(started.elapsed() < Duration::from_secs(2), "stalled read must time out promptly: {:?}", started.elapsed());
-        assert!(matches!(err, DownloadError::Transient(_)), "expected transient timeout, got {err:?}");
-        assert_eq!(std::fs::read(&part).unwrap(), b"hello", "synced bytes before stall are preserved for resume");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled read must time out promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, DownloadError::Transient(_)),
+            "expected transient timeout, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            b"hello",
+            "synced bytes before stall are preserved for resume"
+        );
     }
 
     #[test]
@@ -394,13 +467,30 @@ mod tests {
         });
 
         let started = Instant::now();
-        let err = download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_secs(30)).unwrap_err();
+        let err = download_with_read_timeout(
+            &http,
+            &url,
+            &part,
+            10_000,
+            "10000:chk",
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
         release.store(true, Ordering::Relaxed);
 
-        assert!(started.elapsed() < Duration::from_secs(1), "pause during stall must return promptly even with 30s read_timeout: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "pause during stall must return promptly even with 30s read_timeout: {:?}",
+            started.elapsed()
+        );
         assert_eq!(err, DownloadError::Cancelled);
         // The abandoned reader thread must exit once the server closes the connection (no leak).
-        assert!(wait_until_no_readers(), "reader threads still alive: {}", active_readers());
+        assert!(
+            wait_until_no_readers(),
+            "reader threads still alive: {}",
+            active_readers()
+        );
     }
 
     #[test]
@@ -416,16 +506,31 @@ mod tests {
             let cancel = cancel.clone();
             handles.push(std::thread::spawn(move || {
                 let http = client();
-                download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_secs(30))
+                download_with_read_timeout(
+                    &http,
+                    &url,
+                    &part,
+                    10_000,
+                    "10000:chk",
+                    &cancel,
+                    Duration::from_secs(30),
+                )
             }));
         }
         std::thread::sleep(Duration::from_millis(300));
-        assert!(active_readers() > 0, "readers should be active while connections are open");
+        assert!(
+            active_readers() > 0,
+            "readers should be active while connections are open"
+        );
         cancel.store(true, Ordering::SeqCst);
         for h in handles {
             assert_eq!(h.join().unwrap().unwrap_err(), DownloadError::Cancelled);
         }
         release.store(true, Ordering::Relaxed);
-        assert!(wait_until_no_readers(), "reader threads leaked: {}", active_readers());
+        assert!(
+            wait_until_no_readers(),
+            "reader threads leaked: {}",
+            active_readers()
+        );
     }
 }
