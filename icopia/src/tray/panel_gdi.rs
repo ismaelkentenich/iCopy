@@ -462,7 +462,8 @@ impl SettingSelect {
 }
 
 impl SettingsView {
-    /// Distinct years discovered from iCloud: `(year, total_items, pending_items)`, newest to oldest (max 8).
+    /// Years from the latest listing plus saved years with no discovered items. Selected years
+    /// remain visible so users can see and remove selections that currently match nothing.
     pub fn available_years(&self) -> Vec<(i32, u64, u64)> {
         let mut map: std::collections::BTreeMap<i32, (u64, u64)> = Default::default();
         for p in &self.available_periods {
@@ -470,11 +471,31 @@ impl SettingsView {
             e.0 += p.total;
             e.1 += p.pending;
         }
-        map.into_iter()
-            .rev()
-            .take(8)
-            .map(|(y, (t, pend))| (y, t, pend))
-            .collect()
+        let selected: std::collections::BTreeSet<i32> =
+            crate::criteria::parse_periods(&self.periods_input)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(year, _)| year)
+                .collect();
+        let mut years: Vec<_> = selected
+            .iter()
+            .map(|year| {
+                let (total, pending) = map.get(year).copied().unwrap_or_default();
+                (*year, total, pending)
+            })
+            .collect();
+        years.sort_by_key(|(year, _, _)| std::cmp::Reverse(*year));
+        years.truncate(8);
+        for (year, (total, pending)) in map.into_iter().rev() {
+            if years.len() == 8 {
+                break;
+            }
+            if !selected.contains(&year) {
+                years.push((year, total, pending));
+            }
+        }
+        years.sort_by_key(|(year, _, _)| std::cmp::Reverse(*year));
+        years
     }
 
     /// Discovered months present in `year`: `(month, total_items, pending_items)`, newest to oldest.
@@ -1959,7 +1980,11 @@ pub fn hit_at(
                         let expand_r = (cx + cw - 20, cy, 20, ch);
                         let toggle_r = (cx, cy, cw - 20, ch);
                         if in_rect(x, sy, expand_r) {
-                            return Some(Hit::SetExpandYear(yr));
+                            return Some(if settings.available_months_in(yr).is_empty() {
+                                Hit::SetToggleYear(yr)
+                            } else {
+                                Hit::SetExpandYear(yr)
+                            });
                         }
                         if in_rect(x, sy, toggle_r) {
                             return Some(Hit::SetToggleYear(yr));
@@ -4566,11 +4591,21 @@ fn paint_settings_body(
                 for (idx, &(yr, _, _)) in avail_years.iter().enumerate() {
                     let (yx, yy, yw, yh) = settings_year_chip_rect(idx, canvas_w);
                     let avail_m = s.available_months_in(yr);
-                    let sel_m = avail_m
-                        .iter()
-                        .filter(|(m, _, _)| parsed_sel.contains(&(yr, *m)))
-                        .count();
-                    let all_sel = !avail_m.is_empty() && sel_m == avail_m.len();
+                    let sel_m = if avail_m.is_empty() {
+                        (1..=12)
+                            .filter(|m| parsed_sel.contains(&(yr, *m)))
+                            .count()
+                    } else {
+                        avail_m
+                            .iter()
+                            .filter(|(m, _, _)| parsed_sel.contains(&(yr, *m)))
+                            .count()
+                    };
+                    let all_sel = if avail_m.is_empty() {
+                        sel_m == 12
+                    } else {
+                        sel_m == avail_m.len()
+                    };
                     let partial = sel_m > 0 && !all_sel;
                     let is_hover = hover == Some(Hit::SetToggleYear(yr))
                         || hover == Some(Hit::SetExpandYear(yr));
@@ -5108,14 +5143,25 @@ fn paint_settings_body(
                 for (idx, &(yr, total, _)) in avail_years.iter().enumerate() {
                     let (yx, yy, yw, yh) = settings_year_chip_rect(idx, canvas_w);
                     let avail_m = s.available_months_in(yr);
-                    let sel_m = avail_m
-                        .iter()
-                        .filter(|(m, _, _)| parsed_sel.contains(&(yr, *m)))
-                        .count();
-                    let all_sel = !avail_m.is_empty() && sel_m == avail_m.len();
+                    let sel_m = if avail_m.is_empty() {
+                        (1..=12)
+                            .filter(|m| parsed_sel.contains(&(yr, *m)))
+                            .count()
+                    } else {
+                        avail_m
+                            .iter()
+                            .filter(|(m, _, _)| parsed_sel.contains(&(yr, *m)))
+                            .count()
+                    };
+                    let all_sel = if avail_m.is_empty() {
+                        sel_m == 12
+                    } else {
+                        sel_m == avail_m.len()
+                    };
                     let color = if all_sel { p.accent_text } else { p.text };
                     let label = if sel_m > 0 && !all_sel {
-                        format!("{yr} ({sel_m}/{})", avail_m.len())
+                        let count = if avail_m.is_empty() { 12 } else { avail_m.len() };
+                        format!("{yr} ({sel_m}/{count})")
                     } else {
                         format!("{yr} ({total})")
                     };
@@ -7504,5 +7550,28 @@ mod tests {
         );
         SettingSelect::Interval.apply(4, &mut s);
         assert_eq!(s.interval_hours, 12);
+    }
+
+    #[test]
+    fn saved_years_without_detected_items_stay_visible() {
+        let s = SettingsView {
+            periods_input: "2023, 2019".into(),
+            available_periods: vec![
+                crate::registry::PeriodAvailability { year: 2026, month: 1, total: 43, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2024, month: 1, total: 1, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2022, month: 1, total: 10, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2021, month: 1, total: 10, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2020, month: 1, total: 10, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2018, month: 1, total: 10, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2017, month: 1, total: 10, pending: 0 },
+                crate::registry::PeriodAvailability { year: 2009, month: 1, total: 1, pending: 0 },
+            ],
+            ..SettingsView::default()
+        };
+        let years = s.available_years();
+        assert_eq!(years.len(), 8);
+        assert!(years.iter().any(|(year, total, _)| *year == 2023 && *total == 0));
+        assert!(years.iter().any(|(year, total, _)| *year == 2019 && *total == 0));
+        assert!(!years.iter().any(|(year, _, _)| *year == 2009));
     }
 }

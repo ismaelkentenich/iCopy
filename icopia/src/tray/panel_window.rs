@@ -1542,8 +1542,11 @@ impl Panel {
                         let mut set = crate::criteria::parse_periods(&self.settings.periods_input)
                             .unwrap_or_default();
                         let avail_m = self.settings.available_months_in(yr);
-                        let all_selected = !avail_m.is_empty()
-                            && avail_m.iter().all(|(m, _, _)| set.contains(&(yr, *m)));
+                        let all_selected = if avail_m.is_empty() {
+                            (1..=12).all(|m| set.contains(&(yr, m)))
+                        } else {
+                            avail_m.iter().all(|(m, _, _)| set.contains(&(yr, *m)))
+                        };
                         if all_selected {
                             for m in 1..=12 {
                                 set.remove(&(yr, m));
