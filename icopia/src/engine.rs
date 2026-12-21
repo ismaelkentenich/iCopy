@@ -42,6 +42,8 @@ pub enum ProgressEvent {
     CopyingBytes { done: usize, total: usize, current: String, in_flight_bytes: u64 },
     /// Requesting fresh URLs for the next `n` assets (without re-listing).
     RefreshingLinks { n: usize, done: usize, total: usize },
+    /// Work of this round, computed once by the engine right after listing (no second scan needed by the UI).
+    RoundPlan { files: usize, bytes: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -327,6 +329,7 @@ pub fn run_round_with(
         );
         return Ok(result(RoundEnd::Complete, listed));
     }
+    progress(ProgressEvent::RoundPlan { files: total, bytes: total_bytes });
     let mut initial_batcher = JobBatcher::new(query_now, opt.month.as_deref(), policy.periods.as_ref(), policy.media_filter);
     initial_batcher.refill(registry)?;
     // If right after listing all links already appear expired, re-listing would not help
@@ -481,6 +484,10 @@ pub fn run_round_with(
         deferred.fetch_add(total.saturating_sub(already_accounted), Ordering::Relaxed);
     }
     let (batches, links) = (refresher.batches.load(Ordering::Relaxed), refresher.links.load(Ordering::Relaxed));
+    let draining = download::active_readers();
+    if draining > 0 {
+        logger::write(&data_dir, &format!("INFO {draining} download reader thread(s) still draining after round end"));
+    }
     if batches > 0 {
         logger::write(&data_dir, &format!("LINKS REFRESHED: {links} assets in {batches} batches, without re-listing"));
     }

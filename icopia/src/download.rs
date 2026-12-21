@@ -4,7 +4,7 @@ use reqwest::StatusCode;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,29 @@ impl std::fmt::Display for DownloadError {
 
 /// Bytes received by this process since startup (used by the tray to compute speed).
 pub static BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+static ACTIVE_READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Download reader threads currently alive (including ones abandoned after a pause or timeout that
+/// are still unblocking). Exposed for diagnostics and tests.
+pub fn active_readers() -> usize {
+    ACTIVE_READERS.load(Ordering::Relaxed)
+}
+
+struct ReaderGuard;
+
+impl ReaderGuard {
+    fn new() -> Self {
+        ACTIVE_READERS.fetch_add(1, Ordering::Relaxed);
+        ReaderGuard
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        ACTIVE_READERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn disk(e: std::io::Error) -> DownloadError {
     DownloadError::Disk(e.to_string())
@@ -201,7 +224,12 @@ pub fn download_with_progress(
     let mut written = if append { have } else { 0 };
     let mut unsynced = 0u64;
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
+    // One short-lived reader thread per download. When the consumer returns early (pause, timeout,
+    // error) it drops `rx`: the reader exits at its next `send`, or when its blocked `read` returns
+    // (data, EOF, connection reset, or the per-request timeout set above, which bounds its lifetime).
+    let guard = ReaderGuard::new();
     std::thread::spawn(move || {
+        let _guard = guard;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match resp.read(&mut buf) {
@@ -293,7 +321,21 @@ pub fn download_with_progress(
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    /// Tests that look at the global reader counter must not overlap.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn wait_until_no_readers() -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if active_readers() == 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        active_readers() == 0
+    }
 
     /// Spawns a local server that sends HTTP 200 headers + `prefix` bytes, then keeps the
     /// TCP connection open without sending more data until `release` is set.
@@ -319,6 +361,7 @@ mod tests {
 
     #[test]
     fn stalled_connection_hits_read_timeout_and_preserves_partial_bytes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let release = Arc::new(AtomicBool::new(false));
         let url = stalled_server(10_000, b"hello", release.clone());
         let dir = tempfile::tempdir().unwrap();
@@ -337,6 +380,7 @@ mod tests {
 
     #[test]
     fn stalled_connection_returns_cancelled_promptly_when_paused() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let release = Arc::new(AtomicBool::new(false));
         let url = stalled_server(10_000, b"abc", release.clone());
         let dir = tempfile::tempdir().unwrap();
@@ -355,5 +399,33 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(1), "pause during stall must return promptly even with 30s read_timeout: {:?}", started.elapsed());
         assert_eq!(err, DownloadError::Cancelled);
+        // The abandoned reader thread must exit once the server closes the connection (no leak).
+        assert!(wait_until_no_readers(), "reader threads still alive: {}", active_readers());
+    }
+
+    #[test]
+    fn many_concurrent_stalled_downloads_leave_no_reader_threads() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let release = Arc::new(AtomicBool::new(false));
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let url = stalled_server(10_000, b"x", release.clone());
+            let part = dir.path().join(format!("f{i}.part"));
+            let cancel = cancel.clone();
+            handles.push(std::thread::spawn(move || {
+                let http = client();
+                download_with_read_timeout(&http, &url, &part, 10_000, "10000:chk", &cancel, Duration::from_secs(30))
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(active_readers() > 0, "readers should be active while connections are open");
+        cancel.store(true, Ordering::SeqCst);
+        for h in handles {
+            assert_eq!(h.join().unwrap().unwrap_err(), DownloadError::Cancelled);
+        }
+        release.store(true, Ordering::Relaxed);
+        assert!(wait_until_no_readers(), "reader threads leaked: {}", active_readers());
     }
 }

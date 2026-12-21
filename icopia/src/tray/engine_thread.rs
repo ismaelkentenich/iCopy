@@ -15,6 +15,7 @@ use crate::source::IcloudSource;
 use crate::tray::release_thread::{self, PendingPlan};
 use crate::tray::state::{Phase, Round, UiEvent, UiState};
 use reqwest::blocking::Client;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -95,6 +96,33 @@ fn emit_summary(cfg: &Config, phase: Phase, emit: &(dyn Fn(UiEvent) + Sync)) {
     emit(UiEvent::State(UiState::with_progress(phase, &progress)));
 }
 
+/// Concurrency policy between copying and verifying: both share the single `cancel` flag, and
+/// the UI always sends the command *before* raising the flag. So before starting a cancellable
+/// operation we clear the flag and then drain the queue: a `Pause`/`Quit` that was already
+/// requested is detected (instead of being erased by the reset) and the operation is skipped.
+/// Other commands drained on the way are kept in order in `backlog`.
+enum Gate {
+    Go,
+    Skip,
+    Disconnected,
+}
+
+fn begin_cancellable(rx: &Receiver<Command>, cancel: &AtomicBool, backlog: &mut VecDeque<Command>) -> Gate {
+    cancel.store(false, Ordering::SeqCst);
+    loop {
+        match rx.try_recv() {
+            Ok(c @ (Command::Pause | Command::Quit)) => {
+                // Re-queue it at the end so the main loop applies it in order, and do not start.
+                backlog.push_back(c);
+                return Gate::Skip;
+            }
+            Ok(c) => backlog.push_back(c),
+            Err(TryRecvError::Empty) => return Gate::Go,
+            Err(TryRecvError::Disconnected) => return Gate::Disconnected,
+        }
+    }
+}
+
 fn event_loop(
     rx: Receiver<Command>,
     cancel: &AtomicBool,
@@ -113,11 +141,11 @@ fn event_loop(
     // Release plan waiting for confirmation, and the round wait that was active before it.
     let mut plan: Option<PendingPlan> = None;
     let mut normal_wait: Option<Option<Duration>> = None;
-    // Release command that arrived while draining the queue before a round: handle it first.
-    let mut deferred: Option<Command> = None;
+    // Commands that must be handled first, in order (release commands met while draining, backlog from gates).
+    let mut deferred: VecDeque<Command> = VecDeque::new();
     emit_summary(&initial_cfg, Phase::Idle, emit);
     loop {
-        let cmd = if let Some(c) = deferred.take() {
+        let cmd = if let Some(c) = deferred.pop_front() {
             Some(c)
         } else {
             match wait {
@@ -198,11 +226,19 @@ fn event_loop(
                 scan_only = true;
             }
             Some(Command::Verify) => {
-                verify(&load_config(), cancel, emit);
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => verify(&load_config(), cancel, emit),
+                    Gate::Skip => {}
+                    Gate::Disconnected => return,
+                }
                 continue;
             }
             Some(Command::VerifyIn(folder)) => {
-                verify_in_folder(&load_config(), &folder, cancel, emit);
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => verify_in_folder(&load_config(), &folder, cancel, emit),
+                    Gate::Skip => {}
+                    Gate::Disconnected => return,
+                }
                 continue;
             }
             None => {}
@@ -232,7 +268,7 @@ fn event_loop(
                     Ok(Command::Verify) => verify(&load_config(), cancel, emit),
                     Ok(Command::VerifyIn(folder)) => verify_in_folder(&load_config(), &folder, cancel, emit),
                     Ok(c) if c.is_release() => {
-                        deferred = Some(c);
+                        deferred.push_back(c);
                         break;
                     }
                     Ok(_) => {}
@@ -240,11 +276,11 @@ fn event_loop(
                 }
                 had_any = true;
             }
-            if !had_any || paused || deferred.is_some() {
+            if !had_any || paused || !deferred.is_empty() {
                 break;
             }
         }
-        if deferred.is_some() {
+        if !deferred.is_empty() {
             continue;
         }
         if paused {
@@ -364,6 +400,15 @@ fn one_round(
     // What the last complete listing returned: expected total while re-listing.
     let expected = registry.lock().unwrap().last_listing_assets().ok().flatten();
     let on_progress = |a: ProgressEvent| {
+        // The engine already computed the round's file count and bytes: reuse them (no second registry scan).
+        if let ProgressEvent::RoundPlan { files, bytes } = a {
+            let mut r = throttle.lock().unwrap();
+            if let Ok(p) = registry.lock().unwrap().progress() {
+                r.2 = p;
+            }
+            r.3 = Some(Round { files: files as u64, bytes, base_bytes: r.2.verified_bytes });
+            return;
+        }
         let (phase, current, in_flight, last) = match a {
             ProgressEvent::Listing { seen } => (Phase::Listing { seen }, None, 0, false),
             ProgressEvent::Copying { done, total, current } => (Phase::Copying { done, total }, Some(current), 0, done == total),
@@ -372,20 +417,9 @@ fn one_round(
             }
             // Brief, without re-listing: always show (not dropped by the rate limit).
             ProgressEvent::RefreshingLinks { n, done, total } => (Phase::Copying { done, total }, Some(tf(T::AvRenovando, &[("n", &n)])), 0, true),
+            ProgressEvent::RoundPlan { .. } => return,
         };
         let mut r = throttle.lock().unwrap();
-        if let (Phase::Copying { total, .. }, None) = (&phase, &r.3) {
-            // First file of the round: measure its work to show its own progress.
-            let reg = registry.lock().unwrap();
-            let bytes = reg
-                .pending_parts_stats(engine::now(), None, periods.as_ref(), cfg.media_filter)
-                .map(|(_, b)| b)
-                .unwrap_or(0);
-            if let Ok(p) = reg.progress() {
-                r.2 = p;
-            }
-            r.3 = Some(Round { files: *total as u64, bytes, base_bytes: r.2.verified_bytes });
-        }
         let now = Instant::now();
         if !last && now.duration_since(r.0) < Duration::from_millis(250) {
             return;
@@ -542,7 +576,6 @@ fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
     };
     let Ok(reg) = open_registry(&dest) else { return };
     let reg = Mutex::new(reg);
-    cancel.store(false, Ordering::SeqCst);
     logger::write(&data_dir, "INFO full verification started");
     let r = audit::verify_all(&dest, &reg, cancel, &|d, t| {
         if d % 50 == 0 || d == t {
@@ -591,7 +624,6 @@ fn verify_in_folder(cfg: &Config, folder: &Path, cancel: &AtomicBool, emit: &(dy
         return;
     };
     let reg = Mutex::new(reg);
-    cancel.store(false, Ordering::SeqCst);
     logger::write(
         &log_dir,
         &format!("INFO custom folder verification started: dir={}, db={}", files_dir.display(), db_path.display()),

@@ -94,6 +94,88 @@ fn pause_arriving_just_before_round_is_not_lost() {
 /// Fake source shared across opens (like a real iCloud account: deleted items stay deleted).
 struct Shared(Arc<Mutex<FakeSource>>);
 
+#[test]
+fn pause_queued_behind_verify_is_not_erased_by_verify() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Same order as the tray: command first, then the cancel flag.
+    tx.send(Command::Verify).unwrap();
+    tx.send(Command::Pause).unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let op = opens.clone();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let h = engine_thread::spawn(
+        rx,
+        cancel,
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| {
+            op.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeSource::default()) as Box<dyn IcloudSource>)
+        }),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut paused, mut verified_started) = (false, false);
+    while Instant::now() < deadline && !paused {
+        if let Ok(UiEvent::State(e)) = rx_ev.recv_timeout(Duration::from_secs(1)) {
+            verified_started |= matches!(e.phase, Phase::Verifying { .. });
+            paused = e.phase == Phase::Paused;
+        }
+    }
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert!(paused, "Pause after Verify must win");
+    assert!(!verified_started, "verification must not start once a pause is pending");
+    assert_eq!(opens.load(Ordering::SeqCst), 0, "no round may start while paused");
+}
+
+#[test]
+fn round_reports_its_plan_once_with_file_count_and_bytes() {
+    let (d1, d2) = (jpeg(1000), jpeg(2000));
+    let (d1_len, d2_len) = (d1.len(), d2.len());
+    let s = server(vec![("/a", Behavior::Serve(d1.clone())), ("/b", Behavior::Serve(d2.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let assets = vec![
+        asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")]),
+        asset("B1", "IMG_0002", "2025-03-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")]),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let h = engine_thread::spawn(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| Ok(Box::new(FakeSource { assets: assets.clone(), ..Default::default() }) as Box<dyn IcloudSource>)),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut round = None;
+    let mut idle = false;
+    while Instant::now() < deadline && !idle {
+        if let Ok(UiEvent::State(e)) = rx_ev.recv_timeout(Duration::from_secs(1)) {
+            if let (Some(r), None) = (&e.detail.round, &round) {
+                round = Some(r.clone());
+            }
+            idle = e.phase == Phase::Idle && e.verified == 2;
+        }
+    }
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    let r = round.expect("a state with the round plan");
+    assert_eq!((r.files, r.bytes), (2, (d1_len + d2_len) as u64));
+}
+
 impl IcloudSource for Shared {
     fn list(&mut self, f: &mut dyn FnMut(IcloudAsset) -> bool) -> Result<usize, SourceError> {
         self.0.lock().unwrap().list(f)

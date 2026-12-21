@@ -265,6 +265,7 @@ fn cmd_copy(args: &[String]) -> Result<()> {
         ProgressEvent::Copying { done, total, current }
         | ProgressEvent::CopyingBytes { done, total, current, .. } => eprint!("\r[{done}/{total}] {current}                    "),
         ProgressEvent::RefreshingLinks { n, done, total } => eprint!("\r[{done}/{total}] Refreshing links ({n})...                    "),
+        ProgressEvent::RoundPlan { .. } => {}
     };
     loop {
         let mut bridge = open_bridge(&cfg)?;
