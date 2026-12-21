@@ -788,10 +788,17 @@ pub fn main() {
                         }
                     }
                     Some(Action::ScanAccount) => {
+                        let choice = rfd::MessageDialog::new().set_description(t(T::InventoryScope))
+                            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(t(T::VerifyGlobal).into(), t(T::VerifySelected).into(), t(T::VerifyCancel).into())).show();
+                        let command = if choice == rfd::MessageDialogResult::Custom(t(T::VerifyGlobal).into()) {
+                            Command::ScanAll
+                        } else if choice == rfd::MessageDialogResult::Custom(t(T::VerifySelected).into()) {
+                            Command::ScanOnly
+                        } else { return; };
                         paused = false;
                         i_pause.set_text(t(T::MenuPausar));
                         cancel.store(true, Ordering::SeqCst);
-                        let _ = tx.send(Command::ScanOnly);
+                        let _ = tx.send(command);
                     }
                     Some(Action::OpenFolder) => {
                         open_folder();
@@ -816,7 +823,17 @@ pub fn main() {
                         request_open_wizard(&mut wizard, &release, Some(preset));
                     }
                     Some(Action::VerifyAll) => {
-                        let _ = tx.send(Command::Verify);
+                        let choice = rfd::MessageDialog::new()
+                            .set_title(t(T::LibTabVerificar))
+                            .set_description(t(T::VerifyScope))
+                            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                                t(T::VerifyGlobal).into(), t(T::VerifySelected).into(), t(T::VerifyCancel).into(),
+                            )).show();
+                        if choice == rfd::MessageDialogResult::Custom(t(T::VerifyGlobal).into()) {
+                            let _ = tx.send(Command::Verify);
+                        } else if choice == rfd::MessageDialogResult::Custom(t(T::VerifySelected).into()) {
+                            let _ = tx.send(Command::VerifyPeriods);
+                        }
                     }
                     Some(Action::VerifyFolder) => {
                         if let Some(dir) = rfd::FileDialog::new()

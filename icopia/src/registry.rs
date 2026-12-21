@@ -602,7 +602,7 @@ impl Registry {
         Ok(())
     }
 
-    pub fn record_failure(&mut self, asset_id: &str, kind: PartKind, error: &str, now: i64) -> Result<()> {
+    pub fn record_failure(&mut self, asset_id: &str, kind: PartKind, error: &str, now: i64) -> Result<i64> {
         let attempts: i64 = self.con.query_row(
             "SELECT intentos FROM partes WHERE asset_id = ?1 AND tipo = ?2",
             params![asset_id, kind.as_str()],
@@ -614,7 +614,7 @@ impl Registry {
             "UPDATE partes SET intentos = ?3, proximo_intento = ?4, ultimo_error = ?5, estado = ?6 WHERE asset_id = ?1 AND tipo = ?2",
             params![asset_id, kind.as_str(), attempts, now + wait, error, state],
         )?;
-        Ok(())
+        Ok(now + wait)
     }
 
     pub fn mark_for_redownload(&mut self, asset_id: &str, kind: PartKind, reason: &str) -> Result<()> {
@@ -628,11 +628,16 @@ impl Registry {
     }
 
     pub fn verified_parts(&self) -> Result<Vec<SavedPart>> {
+        self.verified_parts_in(None)
+    }
+
+    pub fn verified_parts_in(&self, periods: Option<&BTreeSet<(i32, u8)>>) -> Result<Vec<SavedPart>> {
         let mut st = self.con.prepare(
             "SELECT asset_id, tipo, ruta, tamano, extension, sha256, estructura_atipica FROM partes
-             WHERE estado = 'verificado' AND ruta IS NOT NULL AND sha256 IS NOT NULL ORDER BY ruta",
+             WHERE estado = 'verificado' AND ruta IS NOT NULL AND sha256 IS NOT NULL
+             AND (?1 IS NULL OR asset_id IN (SELECT id FROM assets WHERE substr(fecha, 1, 7) IN (SELECT value FROM json_each(?1)))) ORDER BY ruta",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map(params![periods_to_json(periods)], |r| {
             Ok(SavedPart {
                 asset_id: r.get(0)?,
                 kind: kind_from(r.get(1)?),

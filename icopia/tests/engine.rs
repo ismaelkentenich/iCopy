@@ -221,7 +221,9 @@ fn existing_final_file_is_adopted_without_downloading() {
     let sha = reg.lock().unwrap().verified_parts().unwrap()[0].sha256.clone();
     reg.lock().unwrap().mark_for_redownload("A1", PartKind::Original, "test").unwrap();
     reg.lock().unwrap().record_pending_sha("A1", PartKind::Original, &sha, false).unwrap();
-    assert_eq!(round(d.path(), &reg, &mut f).verified, 1);
+    let recovered = round(d.path(), &reg, &mut f);
+    assert_eq!(recovered.verified, 1);
+    assert_eq!(recovered.downloaded, 0);
     assert_eq!(s.total_requests(), 1);
 }
 
@@ -326,6 +328,7 @@ fn link_about_to_expire_is_deferred_without_counting_failure() {
     let reg = new_registry();
     let r = round_with(d.path(), &reg, &mut f, 1, None);
     assert_eq!((r.end, r.failed, r.deferred, r.verified), (RoundEnd::Relist, 0, 1, 1));
+    assert!(r.issues.iter().any(|issue| issue.contains("IMG_0001") && issue.contains("next inventory")));
     assert_eq!(s.requests_to("/a").len(), 0, "do not download an expiring link");
     // Still pending, unpenalized: with a fresh link it is copied in the next round.
     let p = reg.lock().unwrap().pending_parts(engine::now(), None).unwrap();

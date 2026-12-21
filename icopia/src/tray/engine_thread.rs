@@ -30,9 +30,11 @@ pub enum Command {
     Reconfigure,
     /// List/scan iCloud only (discovers available periods without downloading files).
     ScanOnly,
+    ScanAll,
     Pause,
     Resume,
     Verify,
+    VerifyPeriods,
     /// Read-only verification against a custom folder (e.g. an external HD where copies were moved).
     VerifyIn(std::path::PathBuf),
     Quit,
@@ -199,6 +201,7 @@ fn event_loop(
         };
         let mut force = false;
         let mut scan_only = false;
+        let mut all_periods = false;
         match cmd {
             Some(Command::Quit) => {
                 if let Some(p) = plan.take() {
@@ -258,13 +261,22 @@ fn event_loop(
                 paused = false;
                 force = true;
             }
-            Some(Command::ScanOnly) => {
+            Some(cmd @ (Command::ScanOnly | Command::ScanAll)) => {
+                all_periods = cmd == Command::ScanAll;
                 paused = false;
                 scan_only = true;
             }
             Some(Command::Verify) => {
                 match begin_cancellable(&rx, cancel, &mut deferred) {
                     Gate::Go => verify(&load_config(), cancel, emit),
+                    Gate::Skip => {}
+                    Gate::Disconnected => return,
+                }
+                continue;
+            }
+            Some(Command::VerifyPeriods) => {
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => verify_scoped(&load_config(), cancel, emit, true),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
                 }
@@ -298,11 +310,13 @@ fn event_loop(
                         force = true;
                         scan_only = false;
                     }
-                    Ok(Command::ScanOnly) => {
+                    Ok(cmd @ (Command::ScanOnly | Command::ScanAll)) => {
+                        all_periods = cmd == Command::ScanAll;
                         paused = false;
                         scan_only = true;
                     }
                     Ok(Command::Verify) => verify(&load_config(), cancel, emit),
+                    Ok(Command::VerifyPeriods) => verify_scoped(&load_config(), cancel, emit, true),
                     Ok(Command::VerifyIn(folder)) => {
                         verify_in_folder(&load_config(), &folder, cancel, emit)
                     }
@@ -335,6 +349,7 @@ fn event_loop(
             emit,
             force,
             scan_only,
+            all_periods,
             &mut last_end,
             &mut refresh,
         );
@@ -350,6 +365,7 @@ fn one_round(
     emit: &(dyn Fn(UiEvent) + Sync),
     force: bool,
     scan_only: bool,
+    all_periods: bool,
     last_end: &mut Option<RoundEnd>,
     refresh: &mut bool,
 ) -> Option<Duration> {
@@ -412,6 +428,7 @@ fn one_round(
         let _ = registry.lock().unwrap().retry_now();
     }
     let periods = match cfg.parsed_backup_periods() {
+        Ok(_) if scan_only && all_periods => None,
         Ok(p) => p,
         Err(e) => {
             logger::write(
@@ -551,7 +568,7 @@ fn one_round(
         media_filter: cfg.media_filter,
         min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
     };
-    let r = engine::run_round_with(
+    let mut r = engine::run_round_with(
         &dest,
         &registry,
         source.as_mut(),
@@ -562,6 +579,18 @@ fn one_round(
         &on_progress,
     );
     drop(source);
+    let local_check = if scan_only && r.as_ref().is_ok_and(|r| r.end == RoundEnd::Complete) {
+        Some(audit::verify_periods(&dest, &registry, cancel, periods.as_ref(), &|done, total| {
+            if done % 50 == 0 || done == total {
+                emit(UiEvent::State(UiState::no_data(Phase::Verifying { done, total })));
+            }
+        }))
+    } else { None };
+    if local_check.is_some() && cancel.load(Ordering::Relaxed) {
+        if let Ok(result) = &mut r {
+            result.end = RoundEnd::Cancelled;
+        }
+    }
     let mut reg = registry.lock().unwrap();
     let progress = reg.progress().unwrap_or_default();
     let next_retry = reg.next_retry_in(None, periods.as_ref()).ok().flatten();
@@ -594,7 +623,7 @@ fn one_round(
         }
     }
     // Check if scheduled integrity verification is due.
-    let verify_due = r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete)
+    let verify_due = !scan_only && r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete)
         && cfg.verify_interval_days > 0
         && {
             let last_v: i64 = reg
@@ -618,6 +647,7 @@ fn one_round(
         }
         Err(e) => {
             logger::write(&data_dir, &format!("ERROR in round: {e:#}"));
+            let _ = reg.save_meta("last_stage_summary", &format!("{}\nERROR: {e:#}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
             let wait = Some(Duration::from_secs(900));
             emit(state(Phase::Error(e.to_string()), wait));
             wait
@@ -668,6 +698,37 @@ fn one_round(
                     r.end, r.listed, r.verified, r.failed, r.deferred
                 ),
             );
+            {
+                if let (Ok(valid), Ok((pending, _))) = (
+                    reg.verified_parts_in(periods.as_ref()),
+                    reg.pending_parts_stats(i64::MAX, None, periods.as_ref(), cfg.media_filter),
+                ) {
+                    let summary = tf(T::RoundStageSummary, &[
+                        ("listed", &r.listed), ("valid", &valid.len()),
+                        ("downloaded", &r.downloaded), ("copied", &r.verified), ("failed", &r.failed),
+                        ("deferred", &r.deferred), ("pending", &pending), ("next", &next_str),
+                    ]);
+                    let mut saved = format!("{} · {:?}\n{summary}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), r.end);
+                    if let Some(check) = &local_check {
+                        match check {
+                            Ok(report) => saved.push_str(&format!("\n{}", audit_report(report))),
+                            Err(e) => saved.push_str(&format!("\nERROR: {e}")),
+                        }
+                    }
+                    if !r.issues.is_empty() {
+                        saved.push_str(&format!("\n{}", r.issues.join("\n")));
+                    }
+                    if let Some(at) = next_retry.and_then(|v| chrono::DateTime::from_timestamp(v, 0)) {
+                        saved.push_str(&format!("\n{} {}", t(T::RetryFilesAt), at.with_timezone(&chrono::Local)));
+                    }
+                    if let Err(e) = reg.save_meta("last_stage_summary", &saved) {
+                        logger::write(&data_dir, &format!("ERROR saving stage summary: {e}"));
+                    }
+                    if r.end == RoundEnd::Complete {
+                        notice_info(cfg, emit, summary);
+                    }
+                }
+            }
             emit(state(phase, wait));
             wait
         }
@@ -704,6 +765,25 @@ fn one_round(
 }
 
 fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    verify_scoped(cfg, cancel, emit, false);
+}
+
+fn audit_report(report: &audit::AuditResult) -> String {
+    let missing = report.bad.iter().filter(|(_, reason)| reason == "file does not exist").count();
+    let mut text = tf(T::AuditCounts, &[("ok", &(report.checked - report.bad.len())), ("missing", &missing), ("bad", &(report.bad.len() - missing))]);
+    for (path, reason) in &report.bad {
+        text.push_str(&format!("\n{path}: {reason}"));
+    }
+    text
+}
+
+fn verify_scoped(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync), selected: bool) {
+    let periods = if selected {
+        match cfg.parsed_backup_periods() {
+            Ok(p) => p,
+            Err(e) => { notice_err(cfg, emit, e.to_string()); return; }
+        }
+    } else { None };
     let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) else {
         return;
     };
@@ -717,7 +797,7 @@ fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
     };
     let reg = Mutex::new(reg);
     logger::write(&data_dir, "INFO full verification started");
-    let r = audit::verify_all(&dest, &reg, cancel, &|d, t| {
+    let r = audit::verify_periods(&dest, &reg, cancel, periods.as_ref(), &|d, t| {
         if d % 50 == 0 || d == t {
             emit(UiEvent::State(UiState::no_data(Phase::Verifying {
                 done: d,
@@ -725,12 +805,20 @@ fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
             })));
         }
     });
+    if let Ok(report) = &r {
+        let summary = format!("{}\n{}", chrono::Local::now(), audit_report(report));
+        let _ = reg.lock().unwrap().save_meta("last_stage_summary", &summary);
+    }
     match r {
+        Ok(_) if cancel.load(Ordering::Relaxed) => {
+            logger::write(&data_dir, "INFO local verification cancelled; completion date preserved");
+            emit_summary(cfg, Phase::Paused, emit);
+        }
         Ok(res) if res.bad.is_empty() => {
             let _ = reg
                 .lock()
                 .unwrap()
-                .save_meta("ultima_verificacion", &engine::now().to_string());
+                .save_meta(if selected { "ultima_verificacion_periodos" } else { "ultima_verificacion" }, &engine::now().to_string());
             logger::write(
                 &data_dir,
                 &format!(
@@ -748,7 +836,7 @@ fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
             let _ = reg
                 .lock()
                 .unwrap()
-                .save_meta("ultima_verificacion", &engine::now().to_string());
+                .save_meta(if selected { "ultima_verificacion_periodos" } else { "ultima_verificacion" }, &engine::now().to_string());
             for (path, m) in &res.bad {
                 logger::write(&data_dir, &format!("CORRUPT {path}: {m}"));
             }

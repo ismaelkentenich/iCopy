@@ -511,6 +511,7 @@ impl SettingsView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogSource {
     #[default]
+    Summary,
     App,
     Bridge,
 }
@@ -1652,9 +1653,10 @@ pub fn logs_source_rect(source: LogSource, canvas_w: i32) -> (i32, i32, i32, i32
     let (ox, cw) = desktop_bounds(canvas_w);
     let pill_w = 72;
     let gap = 6;
-    let total = pill_w * 2 + gap;
+    let total = pill_w * 3 + gap * 2;
     let start_x = ox + cw - P - total;
     let i = match source {
+        LogSource::Summary => 2,
         LogSource::App => 0,
         LogSource::Bridge => 1,
     };
@@ -2035,6 +2037,9 @@ pub fn hit_at(
             None
         }
         Tab::Logs => {
+            if in_rect(x, y, logs_source_rect(LogSource::Summary, canvas_w)) {
+                return Some(Hit::LogsSource(LogSource::Summary));
+            }
             if in_rect(x, y, logs_source_rect(LogSource::App, canvas_w)) {
                 return Some(Hit::LogsSource(LogSource::App));
             }
@@ -5729,7 +5734,7 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
     );
 
     // Source toggle pills (App | iCloud).
-    for src in [LogSource::App, LogSource::Bridge] {
+    for src in [LogSource::App, LogSource::Bridge, LogSource::Summary] {
         let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
         let is_active = logs.source == src;
         let is_hover = hover == Some(Hit::LogsSource(src));
@@ -5850,6 +5855,7 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
         Align::Left,
     );
     let src_sub = match logs.source {
+        LogSource::Summary => t(T::SummaryDescription),
         LogSource::App => t(T::LogsSubApp),
         LogSource::Bridge => t(T::LogsSubPuente),
     };
@@ -5861,7 +5867,10 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
         (left_x, e(TAB_BAR_H + 34), usable_w, e(16)),
         Align::Left,
     );
-    let path_str = logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo));
+    let path_str = match logs.source {
+        LogSource::Summary => "",
+        _ => logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo)),
+    };
     let count_str = crate::i18n::tf(T::LogsLineas, &[("n", &total)]);
     text(
         dc,
@@ -5880,10 +5889,11 @@ fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hove
         Align::Right,
     );
 
-    for src in [LogSource::App, LogSource::Bridge] {
+    for src in [LogSource::App, LogSource::Bridge, LogSource::Summary] {
         let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
         let is_active = logs.source == src;
         let label = match src {
+            LogSource::Summary => t(T::SummaryLabel),
             LogSource::App => t(T::LogsFuenteApp),
             LogSource::Bridge => t(T::LogsFuentePuente),
         };

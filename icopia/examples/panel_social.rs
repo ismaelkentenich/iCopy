@@ -69,8 +69,17 @@ mod demo {
         let mut v = view(&state, measurements, now);
         v.release = release.as_ref().and_then(|p| release_view(p, now));
         let (w, h) = ((panel_gdi::WIDTH as f32 * scale).round() as i32, (panel_gdi::height(&v) as f32 * scale).round() as i32);
+        let (w, h) = if mode == "summary" { ((1000.0 * scale) as i32, (680.0 * scale) as i32) } else { (w, h) };
         let mut l = Canvas::new(w, h);
-        panel_gdi::paint(&mut l, &v, dark, scale, None, 0.25);
+        if mode == "summary" {
+            let logs = panel_gdi::LogsView {
+                lines: vec!["Inventoried: 120".into(), "Downloaded: 8".into(), "Validated now: 9".into(), "IMG_0001 (original): link refresh unavailable; retry after the next inventory".into()],
+                ..Default::default()
+            };
+            panel_gdi::paint_window(&mut l, panel_gdi::Tab::Logs, &v, &Default::default(), &Default::default(), &Default::default(), &logs, dark, scale, None, 0.0);
+        } else {
+            panel_gdi::paint(&mut l, &v, dark, scale, None, 0.25);
+        }
         let px = l.pixels();
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(px.as_chunks::<4>().0) {

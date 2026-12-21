@@ -116,6 +116,7 @@ fn load_accounts_view() -> AccountsView {
 
 fn active_log_path(source: LogSource) -> Option<PathBuf> {
     match source {
+        LogSource::Summary => None,
         LogSource::App => {
             let cfg = Config::load().ok()?;
             let data_dir = cfg.account_dest()?.join(".icopia");
@@ -130,7 +131,7 @@ fn active_log_path(source: LogSource) -> Option<PathBuf> {
 
 fn active_logs_dir(source: LogSource) -> PathBuf {
     match source {
-        LogSource::App => Config::load()
+        LogSource::App | LogSource::Summary => Config::load()
             .ok()
             .and_then(|c| c.account_dest())
             .map(|d| d.join(".icopia").join("logs"))
@@ -142,10 +143,17 @@ fn active_logs_dir(source: LogSource) -> PathBuf {
 
 fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported: bool) -> LogsView {
     let path = active_log_path(source);
-    let lines = path
+    let mut lines = path
         .as_deref()
         .map(|p| logger::read_tail(p, MAX_LOG_LINES))
         .unwrap_or_default();
+    if source == LogSource::Summary {
+        lines = Config::load().ok().and_then(|c| c.account_dest())
+            .and_then(|d| crate::registry::Registry::open_readonly(&d.join(".icopia").join("registro.db")).ok())
+            .and_then(|r| r.read_meta("last_stage_summary").ok().flatten())
+            .map(|s| s.lines().map(str::to_owned).collect())
+            .unwrap_or_else(|| vec![crate::i18n::t(crate::i18n::T::SummaryEmpty).to_string()]);
+    }
     LogsView {
         source,
         path: path.map(|p| p.display().to_string()),

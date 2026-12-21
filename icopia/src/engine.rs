@@ -28,6 +28,8 @@ pub enum RoundEnd {
 pub struct RoundResult {
     pub end: RoundEnd,
     pub listed: usize,
+    pub downloaded: usize,
+    pub issues: Vec<String>,
     pub verified: usize,
     pub failed: usize,
     /// Not attempted (or cut short) because their URL was expiring: remain pending, unpenalized.
@@ -115,6 +117,7 @@ pub enum PartError {
 /// Copied and verified part. `atypical`: non-standard structure in iCloud, confirmed by double download.
 #[derive(Debug)]
 struct Verified {
+    downloaded: bool,
     sha: String,
     atypical: bool,
 }
@@ -141,6 +144,8 @@ fn result(end: RoundEnd, listed: usize) -> RoundResult {
     RoundResult {
         end,
         listed,
+        downloaded: 0,
+        issues: Vec::new(),
         verified: 0,
         failed: 0,
         deferred: 0,
@@ -439,6 +444,8 @@ pub fn run_round_with(
     }
     let queue = Mutex::new(initial_batcher);
     let done = AtomicUsize::new(0);
+    let issues = Mutex::new(Vec::new());
+    let downloaded = AtomicUsize::new(0);
     let verified = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let deferred = AtomicUsize::new(0);
@@ -461,6 +468,9 @@ pub fn run_round_with(
             total,
         })
     };
+    let report_deferred = |job: &PartJob, reason: &str| {
+        issues.lock().unwrap().push(format!("{} ({}): {reason}; retry after the next inventory", job.base_name, job.kind.as_str()));
+    };
     let refresh = |t: &PartJob| {
         refresh_links(
             &refresher,
@@ -471,6 +481,7 @@ pub fn run_round_with(
             cancel,
             &deferred,
             &on_refresh,
+            &report_deferred,
         )
     };
 
@@ -490,6 +501,9 @@ pub fn run_round_with(
                             if matches!(other, Refreshed::Unavailable) {
                                 relist.store(true, Ordering::Relaxed);
                             }
+                            report_deferred(&t, if matches!(other, Refreshed::Unavailable) {
+                                "link refresh unavailable"
+                            } else { "no usable refreshed link" });
                             deferred.fetch_add(1, Ordering::Relaxed);
                             done.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -522,7 +536,9 @@ pub fn run_round_with(
                 drop(tracker);
                 match part_res {
                     Ok(v) => {
+                        downloaded.fetch_add(usize::from(v.downloaded), Ordering::Relaxed);
                         if let Err(e) = registry.lock().unwrap().mark_verified_with(&t.asset_id, t.kind, &v.sha, v.atypical) {
+                            issues.lock().unwrap().push(format!("{}: {e}", t.base_name));
                             logger::write(&data_dir, &format!("ERROR registry {}: {e:#}", t.asset_id));
                             failed.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -552,9 +568,11 @@ pub fn run_round_with(
                                 continue;
                             }
                             Refreshed::Missing => {
+                                report_deferred(&t, "no usable replacement for the expired link");
                                 deferred.fetch_add(1, Ordering::Relaxed);
                             }
                             Refreshed::Unavailable => {
+                                report_deferred(&t, "refresh unavailable after the link expired");
                                 deferred.fetch_add(1, Ordering::Relaxed);
                                 relist.store(true, Ordering::Relaxed);
                                 stop.store(true, Ordering::Relaxed);
@@ -571,8 +589,13 @@ pub fn run_round_with(
                             }
                             other => other.to_string(),
                         };
+
                         logger::write(&data_dir, &format!("FAIL {} {} ({}): {msg}", t.base_name, t.kind.as_str(), t.asset_id));
-                        let _ = registry.lock().unwrap().record_failure(&t.asset_id, t.kind, &msg, now());
+                        let retry = match registry.lock().unwrap().record_failure(&t.asset_id, t.kind, &msg, now()) {
+                            Ok(at) => chrono::DateTime::from_timestamp(at, 0).map(|dt| dt.with_timezone(&chrono::Local).to_string()).unwrap_or_else(|| at.to_string()),
+                            Err(e) => format!("could not schedule retry: {e}"),
+                        };
+                        issues.lock().unwrap().push(format!("{} ({}): {msg}; retry: {retry}", t.base_name, t.kind.as_str()));
                         failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -589,7 +612,13 @@ pub fn run_round_with(
         let already_accounted = verified.load(Ordering::Relaxed)
             + failed.load(Ordering::Relaxed)
             + deferred.load(Ordering::Relaxed);
-        deferred.fetch_add(total.saturating_sub(already_accounted), Ordering::Relaxed);
+        let remaining = total.saturating_sub(already_accounted);
+        let mut jobs = queue.lock().unwrap();
+        for _ in 0..remaining {
+            let Some(job) = jobs.pop_front(registry) else { break };
+            report_deferred(&job, "queue paused pending fresh links");
+        }
+        deferred.fetch_add(remaining, Ordering::Relaxed);
     }
     let (batches, links) = (
         refresher.batches.load(Ordering::Relaxed),
@@ -625,9 +654,18 @@ pub fn run_round_with(
     } else {
         RoundEnd::Complete
     };
+    let reg = registry.lock().unwrap();
+    let (pending, _) = reg.pending_parts_stats(i64::MAX, opt.month.as_deref(), policy.periods.as_ref(), policy.media_filter)?;
+    let next_retry = reg.next_retry_in(opt.month.as_deref(), policy.periods.as_ref())?;
+    logger::write(&data_dir, &format!(
+        "INFO stage summary: inventoried={listed}, copied_and_validated={}, failed={}, deferred={deferred}, pending={pending}, next_retry_unix={next_retry:?}",
+        verified.load(Ordering::Relaxed), failed.load(Ordering::Relaxed),
+    ));
     Ok(RoundResult {
         end,
         listed,
+        downloaded: downloaded.load(Ordering::Relaxed),
+        issues: issues.into_inner().unwrap(),
         verified: verified.load(Ordering::Relaxed),
         failed: failed.load(Ordering::Relaxed),
         deferred,
@@ -647,6 +685,7 @@ fn refresh_links(
     cancel: &AtomicBool,
     deferred: &AtomicUsize,
     notify: &dyn Fn(usize),
+    report_deferred: &dyn Fn(&PartJob, &str),
 ) -> Refreshed {
     if r.broken.load(Ordering::Relaxed) {
         return Refreshed::Unavailable;
@@ -746,7 +785,12 @@ fn refresh_links(
     {
         let mut c = queue.lock().unwrap();
         let before = c.buf.len();
-        c.buf.retain(|j| !missing.contains(j.asset_id.as_str()));
+        c.buf.retain(|job| {
+            if missing.contains(job.asset_id.as_str()) {
+                report_deferred(job, "asset absent from the link refresh response");
+                false
+            } else { true }
+        });
         deferred.fetch_add(before - c.buf.len(), Ordering::Relaxed);
         for j in c.buf.iter_mut() {
             if let Some(n) = fresh.get(&(j.asset_id.clone(), j.kind)) {
@@ -851,6 +895,7 @@ fn process_part(
             if let Ok(sha) = v {
                 if &sha == expected {
                     return Ok(Verified {
+                        downloaded: false,
                         sha,
                         atypical: t.atypical_structure,
                     });
@@ -892,7 +937,7 @@ fn process_part(
         .map_err(|e| PartError::Registry(e.to_string()))?;
     std::fs::rename(&part, &final_path).map_err(|e| PartError::Disk(e.to_string()))?;
     let _ = std::fs::remove_file(download::meta_path(&part));
-    Ok(Verified { sha, atypical })
+    Ok(Verified { sha, atypical, downloaded: true })
 }
 
 fn download_error(e: DownloadError) -> PartError {

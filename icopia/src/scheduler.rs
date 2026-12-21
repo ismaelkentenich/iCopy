@@ -21,7 +21,7 @@ mod tests {
     use super::*;
 
     fn r(end: RoundEnd, verified: usize) -> RoundResult {
-        RoundResult { end, listed: 0, verified, failed: 0, deferred: 0 }
+        RoundResult { downloaded: 0, issues: Vec::new(), end, listed: 0, verified, failed: 0, deferred: 0 }
     }
 
     #[test]

@@ -27,9 +27,10 @@ Usage:
   icopia login                   Sign in to iCloud (password + 2FA code)
   icopia logout                  Sign out of the active iCloud account
   icopia diagnose                Check session and verify downloads work
-  icopia copy [--month YYYY-MM]  Copy and verify any missing files
+  icopia scan [--all | --periods SPEC] List iCloud and report pending files without downloading
+  icopia copy [--periods SPEC]   Copy and verify any missing files
   icopia status                  Summary of backed-up items
-  icopia verify [--dir <folder>] Re-verify backed-up files on disk (or in another folder/HD)
+  icopia verify [--periods SPEC | --dir <folder>] Validate local copies (all by default)
   icopia free [--days N | --years 2011-2019,2021 | --until-year 2025]
                                  Delete already-copied & verified items from iCloud
                                  (asks confirmation; always keeps at least the last 30 days)
@@ -68,6 +69,7 @@ fn run(args: &[String]) -> Result<()> {
         Some("logout") => cmd_logout(),
         Some("diagnose") | Some("diagnostico") => cmd_diagnose(),
         Some("copy") | Some("copiar") => cmd_copy(args),
+        Some("scan") | Some("varrer") => cmd_copy(args),
         Some("status") | Some("estado") => cmd_status(),
         Some("verify") | Some("verificar") => cmd_verify(&args[1..]),
         Some("free") | Some("liberar") => cmd_free(args),
@@ -278,6 +280,7 @@ fn cmd_status() -> Result<()> {
 }
 
 fn cmd_copy(args: &[String]) -> Result<()> {
+    let scan_only = matches!(args.first().map(String::as_str), Some("scan" | "varrer"));
     let cfg = Config::load()?;
     let dest = dest_of(&cfg)?;
     let month = option(args, "--month", Some("--mes")).map(str::to_string);
@@ -285,6 +288,7 @@ fn cmd_copy(args: &[String]) -> Result<()> {
         Some(spec) => {
             Some(icopia::criteria::parse_periods(spec).map_err(|e| anyhow!("--periods: {e}"))?)
         }
+        None if args.iter().any(|a| a == "--all") => None,
         None => cfg
             .parsed_backup_periods()
             .map_err(|e| anyhow!("backup_periods: {e}"))?,
@@ -294,7 +298,9 @@ fn cmd_copy(args: &[String]) -> Result<()> {
         .context("Another backup is already running (tray icon?). Pause it first.")?;
     let _power = KeepAwake::activate();
     let registry = Mutex::new(open_registry(&dest)?);
-    registry.lock().unwrap().retry_now()?;
+    if !scan_only {
+        registry.lock().unwrap().retry_now()?;
+    }
     let http = download::client();
     let cancel = AtomicBool::new(false);
     let progress = |a: ProgressEvent| match a {
@@ -323,7 +329,7 @@ fn cmd_copy(args: &[String]) -> Result<()> {
         };
         let policy = icopia::engine::RoundPolicy {
             periods: periods.clone(),
-            download: true,
+            download: !scan_only,
             media_filter: cfg.media_filter,
             min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
         };
@@ -343,6 +349,20 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             "Round: {} files copied and verified, {} failed",
             r.verified, r.failed
         );
+        if scan_only && r.end == RoundEnd::Complete {
+            let report = audit::verify_periods(&dest, &registry, &cancel, periods.as_ref(), &|_, _| {})?;
+            println!("Local validation: {} passed, {} failed", report.checked - report.bad.len(), report.bad.len());
+            for (path, reason) in report.bad {
+                println!("  {path}: {reason}");
+            }
+            let (files, bytes) = registry.lock().unwrap().pending_parts_stats(
+                i64::MAX, month.as_deref(), periods.as_ref(), cfg.media_filter,
+            )?;
+            println!("Pending in selected scope: {files} files ({:.1} GB)", bytes as f64 / 1e9);
+        }
+        for issue in &r.issues {
+            println!("  {issue}");
+        }
         if r.deferred > 0 {
             println!(
                 "{} files deferred: their download links are expiring",
@@ -359,6 +379,9 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             RoundEnd::DestMissing => bail!("Cannot find {}", dest.display()),
             RoundEnd::Cancelled => return Ok(()),
             RoundEnd::Complete => {}
+        }
+        if scan_only {
+            break;
         }
         let next = registry
             .lock()
@@ -378,6 +401,8 @@ fn cmd_copy(args: &[String]) -> Result<()> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<()> {
+    let periods = option(args, "--periods", Some("--periodos"))
+        .map(icopia::criteria::parse_periods).transpose().map_err(|e| anyhow!("--periods: {e}"))?;
     let cfg = Config::load()?;
     let custom = option(args, "--dir", Some("--carpeta"))
         .or_else(|| {
@@ -387,6 +412,9 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         })
         .map(PathBuf::from);
     if let Some(folder) = custom {
+        if periods.is_some() {
+            bail!("--periods cannot be combined with a custom folder");
+        }
         if !folder.is_dir() {
             bail!("Folder not found: {}", folder.display());
         }
@@ -433,7 +461,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let _lock =
         lock::try_acquire(&data_dir)?.context("A backup is currently running; try again later.")?;
     let registry = Mutex::new(open_registry(&dest)?);
-    let r = audit::verify_all(&dest, &registry, &AtomicBool::new(false), &|done, total| {
+    let r = audit::verify_periods(&dest, &registry, &AtomicBool::new(false), periods.as_ref(), &|done, total| {
         if done % 100 == 0 || done == total {
             eprint!("\rVerifying {done}/{total}...");
         }

@@ -52,7 +52,17 @@ pub fn verify_all(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, usize),
 ) -> anyhow::Result<AuditResult> {
-    let parts = registry.lock().unwrap().verified_parts()?;
+    verify_periods(dest, registry, cancel, None, progress)
+}
+
+pub fn verify_periods(
+    dest: &Path,
+    registry: &Mutex<Registry>,
+    cancel: &AtomicBool,
+    periods: Option<&std::collections::BTreeSet<(i32, u8)>>,
+    progress: &dyn Fn(usize, usize),
+) -> anyhow::Result<AuditResult> {
+    let parts = registry.lock().unwrap().verified_parts_in(periods)?;
     let total = parts.len();
     let mut r = AuditResult::default();
     for p in &parts {
