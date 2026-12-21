@@ -35,7 +35,7 @@
     -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default;
     display: flex; flex-direction: column;
   }
-  main { flex: 1; display: flex; flex-direction: column; padding: 36px 36px 28px; }
+  main { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 32rem; margin-inline: auto; padding: clamp(16px, 6vw, 36px) clamp(16px, 7vw, 36px) 16px; }
   .cabecera { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; margin-bottom: 26px; }
   .icono { width: 64px; height: 64px; border-radius: 15px; box-shadow: 0 4px 14px rgba(0, 95, 184, .25); }
   h1 { margin: 6px 0 0; font-size: 21px; font-weight: 650; letter-spacing: -.01em; }
@@ -75,10 +75,20 @@
   button.principal { background: var(--acento); border-color: transparent; color: var(--sobre-acento); }
   button.principal:hover:not(:disabled) { background: var(--acento-hover); }
   button:disabled { opacity: .55; }
-  button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--foco); }
+  button:focus-visible { outline: 2px solid var(--acento); outline-offset: 3px; }
   button .rueda { width: 14px; height: 14px; border-width: 2px; border-color: rgba(255,255,255,.35); border-top-color: #fff; }
   .enlace { background: none; border: none; min-width: 0; padding: 4px 6px; color: var(--acento); font-weight: 500; }
   .enlace:hover:not(:disabled) { background: none; text-decoration: underline; }
+  footer { flex-wrap: wrap; width: 100%; max-width: 32rem; margin-inline: auto; }
+  .codigo input { min-width: 0; }
+  @media (max-width: 360px) {
+    .codigo { gap: 4px; }
+    footer { padding-inline: 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    input, button { transition: none; }
+    .rueda { animation: none; }
+  }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -94,13 +104,13 @@
   <form id="f-cred" hidden autocomplete="off">
     <label><span id="l-id"></span><input id="apple-id" type="email" spellcheck="false" autocapitalize="off" autocomplete="username"></label>
     <label><span id="l-pw"></span><input id="password" type="password" autocomplete="current-password"></label>
-    <div class="aviso" id="aviso-cred"></div>
+    <div class="aviso" id="aviso-cred" role="status"></div>
   </form>
 
   <!-- 6-digit code -->
   <form id="f-codigo" hidden autocomplete="off">
     <div class="codigo" id="casillas"></div>
-    <div class="aviso" id="aviso-codigo"></div>
+    <div class="aviso" id="aviso-codigo" role="status"></div>
   </form>
 
   <!-- Checking / already signed in / ready -->
@@ -108,7 +118,7 @@
     <div class="rueda" id="e-rueda"></div>
     <div class="marca" id="e-marca" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
     <p id="e-texto"></p>
-    <div class="aviso error" id="e-error" hidden></div>
+    <div class="aviso error" id="e-error" role="alert" hidden></div>
   </div>
 </main>
 <footer id="pie">

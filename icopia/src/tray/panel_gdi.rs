@@ -110,6 +110,8 @@ pub struct FreeSpaceView {
     pub active_release: Option<crate::tray::panel::ReleaseView>,
     pub release_can_pause: bool,
     pub release_paused: bool,
+    /// True when the quick-goal sort order dropdown (`Largest` / `Oldest`) is open.
+    pub order_dropdown_open: bool,
     /// Vertical scroll offset in 96-dpi pixels for the Free up body.
     pub scroll: i32,
 }
@@ -151,8 +153,243 @@ pub struct SettingsView {
     pub autostart: bool,
     pub auto_update: bool,
     pub saved_flash: bool,
+    /// Currently open select dropdown in Settings, if any.
+    pub open_dropdown: Option<SettingSelect>,
     /// Vertical scroll offset in 96-dpi pixels for the Settings body.
     pub scroll: i32,
+}
+
+/// Multi-option fields in the Settings tab rendered as select dropdowns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingSelect {
+    AutoCheck,
+    Interval,
+    AutoSave,
+    Concurrency,
+    MediaFilter,
+    MinFreeGb,
+    QuietHours,
+    VerifyDays,
+    FreeAlertGb,
+    NotifyMode,
+    Domain,
+    Language,
+}
+
+impl SettingSelect {
+    pub const ALL: [SettingSelect; 12] = [
+        SettingSelect::AutoCheck,
+        SettingSelect::Interval,
+        SettingSelect::AutoSave,
+        SettingSelect::Concurrency,
+        SettingSelect::MediaFilter,
+        SettingSelect::MinFreeGb,
+        SettingSelect::QuietHours,
+        SettingSelect::VerifyDays,
+        SettingSelect::FreeAlertGb,
+        SettingSelect::NotifyMode,
+        SettingSelect::Domain,
+        SettingSelect::Language,
+    ];
+
+    pub fn to_hit(self) -> Hit {
+        match self {
+            SettingSelect::AutoCheck => Hit::SetAutoCheck,
+            SettingSelect::Interval => Hit::SetInterval,
+            SettingSelect::AutoSave => Hit::SetAutoSave,
+            SettingSelect::Concurrency => Hit::SetConcurrency,
+            SettingSelect::MediaFilter => Hit::SetMediaFilter,
+            SettingSelect::MinFreeGb => Hit::SetMinFreeGb,
+            SettingSelect::QuietHours => Hit::SetQuietHours,
+            SettingSelect::VerifyDays => Hit::SetVerifyDays,
+            SettingSelect::FreeAlertGb => Hit::SetFreeAlertGb,
+            SettingSelect::NotifyMode => Hit::SetNotifyMode,
+            SettingSelect::Domain => Hit::SetDomain,
+            SettingSelect::Language => Hit::SetLanguage,
+        }
+    }
+
+    pub fn from_hit(h: Hit) -> Option<SettingSelect> {
+        Some(match h {
+            Hit::SetAutoCheck => SettingSelect::AutoCheck,
+            Hit::SetInterval => SettingSelect::Interval,
+            Hit::SetAutoSave => SettingSelect::AutoSave,
+            Hit::SetConcurrency => SettingSelect::Concurrency,
+            Hit::SetMediaFilter => SettingSelect::MediaFilter,
+            Hit::SetMinFreeGb => SettingSelect::MinFreeGb,
+            Hit::SetQuietHours => SettingSelect::QuietHours,
+            Hit::SetVerifyDays => SettingSelect::VerifyDays,
+            Hit::SetFreeAlertGb => SettingSelect::FreeAlertGb,
+            Hit::SetNotifyMode => SettingSelect::NotifyMode,
+            Hit::SetDomain => SettingSelect::Domain,
+            Hit::SetLanguage => SettingSelect::Language,
+            _ => return None,
+        })
+    }
+
+    pub fn options(self) -> Vec<String> {
+        match self {
+            SettingSelect::AutoCheck => vec![t(T::AjustesAuto).into(), t(T::AjustesManual).into()],
+            SettingSelect::Interval => [1, 2, 4, 6, 12, 24].into_iter().map(|h| format!("{h} h")).collect(),
+            SettingSelect::AutoSave => vec![t(T::AjustesAutoSaveOn).into(), t(T::AjustesAutoSaveOff).into()],
+            SettingSelect::Concurrency => [1, 2, 3, 5, 8].into_iter().map(|n| n.to_string()).collect(),
+            SettingSelect::MediaFilter => vec![
+                t(T::AjustesMediaTodos).into(),
+                t(T::AjustesMediaFotos).into(),
+                t(T::AjustesMediaVideos).into(),
+                t(T::AjustesMediaSinLive).into(),
+            ],
+            SettingSelect::MinFreeGb => [0, 5, 10, 20, 50]
+                .into_iter()
+                .map(|v| if v == 0 { t(T::AjustesNo).into() } else { format!("{v} GB") })
+                .collect(),
+            SettingSelect::QuietHours => vec![
+                t(T::AjustesNo).into(),
+                "09:00-18:00".into(),
+                "22:00-07:00".into(),
+                "08:00-20:00".into(),
+            ],
+            SettingSelect::VerifyDays => [0, 7, 30, 90]
+                .into_iter()
+                .map(|v| if v == 0 { t(T::AjustesNo).into() } else { format!("{v} d") })
+                .collect(),
+            SettingSelect::FreeAlertGb => [0, 5, 10, 25, 50]
+                .into_iter()
+                .map(|v| if v == 0 { t(T::AjustesNo).into() } else { format!("> {v} GB") })
+                .collect(),
+            SettingSelect::NotifyMode => vec![
+                t(T::AjustesNotifTodas).into(),
+                t(T::AjustesNotifErrores).into(),
+                t(T::AjustesNotifNo).into(),
+            ],
+            SettingSelect::Domain => vec!["icloud.com".into(), "icloud.com.cn".into()],
+            SettingSelect::Language => vec![
+                t(T::AjustesIdiomaAuto).into(),
+                "English".into(),
+                "Português".into(),
+                "Español".into(),
+            ],
+        }
+    }
+
+    pub fn selected_index(self, s: &SettingsView) -> usize {
+        match self {
+            SettingSelect::AutoCheck => usize::from(!s.auto_check),
+            SettingSelect::Interval => [1, 2, 4, 6, 12, 24].iter().position(|&h| h == s.interval_hours).unwrap_or(2),
+            SettingSelect::AutoSave => usize::from(!s.auto_save),
+            SettingSelect::Concurrency => [1, 2, 3, 5, 8].iter().position(|&n| n == s.concurrency).unwrap_or(2),
+            SettingSelect::MediaFilter => match s.media_filter {
+                crate::config::MediaFilter::All => 0,
+                crate::config::MediaFilter::PhotosOnly => 1,
+                crate::config::MediaFilter::VideosOnly => 2,
+                crate::config::MediaFilter::SkipLiveMov => 3,
+            },
+            SettingSelect::MinFreeGb => [0, 5, 10, 20, 50].iter().position(|&v| v == s.min_free_gb).unwrap_or(0),
+            SettingSelect::QuietHours => [None, Some("09:00-18:00"), Some("22:00-07:00"), Some("08:00-20:00")]
+                .iter()
+                .position(|&p| p == s.quiet_hours.as_deref())
+                .unwrap_or(0),
+            SettingSelect::VerifyDays => [0, 7, 30, 90].iter().position(|&v| v == s.verify_interval_days).unwrap_or(0),
+            SettingSelect::FreeAlertGb => [0, 5, 10, 25, 50].iter().position(|&v| v == s.free_alert_gb).unwrap_or(0),
+            SettingSelect::NotifyMode => match s.notify_mode {
+                crate::config::NotifyMode::All => 0,
+                crate::config::NotifyMode::ErrorsOnly => 1,
+                crate::config::NotifyMode::Off => 2,
+            },
+            SettingSelect::Domain => match s.domain {
+                crate::config::Domain::Com => 0,
+                crate::config::Domain::Cn => 1,
+            },
+            SettingSelect::Language => match s.language.as_deref() {
+                Some("en") => 1,
+                Some("pt") => 2,
+                Some("es") => 3,
+                _ => 0,
+            },
+        }
+    }
+
+    pub fn apply(self, idx: usize, s: &mut SettingsView) {
+        match self {
+            SettingSelect::AutoCheck => s.auto_check = idx == 0,
+            SettingSelect::Interval => {
+                if let Some(&h) = [1, 2, 4, 6, 12, 24].get(idx) {
+                    s.interval_hours = h;
+                }
+            }
+            SettingSelect::AutoSave => s.auto_save = idx == 0,
+            SettingSelect::Concurrency => {
+                if let Some(&n) = [1, 2, 3, 5, 8].get(idx) {
+                    s.concurrency = n;
+                }
+            }
+            SettingSelect::MediaFilter => {
+                use crate::config::MediaFilter as M;
+                if let Some(&m) = [M::All, M::PhotosOnly, M::VideosOnly, M::SkipLiveMov].get(idx) {
+                    s.media_filter = m;
+                }
+            }
+            SettingSelect::MinFreeGb => {
+                if let Some(&v) = [0, 5, 10, 20, 50].get(idx) {
+                    s.min_free_gb = v;
+                }
+            }
+            SettingSelect::QuietHours => {
+                if let Some(&q) = [None, Some("09:00-18:00"), Some("22:00-07:00"), Some("08:00-20:00")].get(idx) {
+                    s.quiet_hours = q.map(str::to_string);
+                }
+            }
+            SettingSelect::VerifyDays => {
+                if let Some(&v) = [0, 7, 30, 90].get(idx) {
+                    s.verify_interval_days = v;
+                }
+            }
+            SettingSelect::FreeAlertGb => {
+                if let Some(&v) = [0, 5, 10, 25, 50].get(idx) {
+                    s.free_alert_gb = v;
+                }
+            }
+            SettingSelect::NotifyMode => {
+                use crate::config::NotifyMode as N;
+                if let Some(&n) = [N::All, N::ErrorsOnly, N::Off].get(idx) {
+                    s.notify_mode = n;
+                }
+            }
+            SettingSelect::Domain => {
+                use crate::config::Domain as D;
+                if let Some(&d) = [D::Com, D::Cn].get(idx) {
+                    s.domain = d;
+                }
+            }
+            SettingSelect::Language => {
+                if let Some(&l) = [None, Some("en"), Some("pt"), Some("es")].get(idx) {
+                    s.language = l.map(str::to_string);
+                }
+            }
+        }
+    }
+
+    pub fn row_rect(self, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+        match self {
+            SettingSelect::AutoCheck => settings_sync_row_rect(0, canvas_w),
+            SettingSelect::Interval => settings_sync_row_rect(1, canvas_w),
+            SettingSelect::AutoSave => settings_sync_row_rect(2, canvas_w),
+            SettingSelect::Concurrency => settings_sync_row_rect(3, canvas_w),
+            SettingSelect::MediaFilter => settings_storage_row_rect(0, use_periods, canvas_w),
+            SettingSelect::MinFreeGb => settings_storage_row_rect(1, use_periods, canvas_w),
+            SettingSelect::QuietHours => settings_storage_row_rect(2, use_periods, canvas_w),
+            SettingSelect::VerifyDays => settings_storage_row_rect(3, use_periods, canvas_w),
+            SettingSelect::FreeAlertGb => settings_storage_row_rect(4, use_periods, canvas_w),
+            SettingSelect::NotifyMode => settings_app_row_rect(0, use_periods, canvas_w),
+            SettingSelect::Domain => settings_app_row_rect(1, use_periods, canvas_w),
+            SettingSelect::Language => settings_app_row_rect(2, use_periods, canvas_w),
+        }
+    }
+
+    pub fn box_rect(self, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+        let (rx, ry, rw, rh) = self.row_rect(use_periods, canvas_w);
+        (rx + rw - 156, ry + 4, 146, rh - 8)
+    }
 }
 
 impl SettingsView {
@@ -221,6 +458,7 @@ pub enum Hit {
     FreeActiveOpen,
     FreeQuickGoal(u64),
     FreeQuickOrder,
+    FreeOrderOption(usize),
     FreePresetRow(FreePreset),
     FreeRestore(usize),
     FreeOpenIcloud,
@@ -249,6 +487,8 @@ pub enum Hit {
     SetNotifyMode,
     SetDomain,
     SetLanguage,
+    SetDropdownOption(SettingSelect, usize),
+    DismissDropdown,
     SetAutostart,
     SetAutoUpdate,
     SettingsSave,
@@ -365,11 +605,11 @@ pub(crate) struct Palette {
 }
 
 pub(crate) const LIGHT: Palette = Palette {
-    bg: [243, 243, 243],
-    footer: [238, 238, 238],
+    bg: [244, 247, 250],
+    footer: [235, 240, 245],
     line: [224, 224, 224],
-    card: [251, 251, 251],
-    card_border: [229, 229, 229],
+    card: [255, 255, 255],
+    card_border: [209, 218, 227],
     text: [27, 27, 27],
     secondary: [96, 96, 96],
     track: [214, 214, 214],
@@ -378,21 +618,21 @@ pub(crate) const LIGHT: Palette = Palette {
     accent_btn: [0, 95, 184],
     accent_btn_hover: [0, 84, 163],
     btn: [251, 251, 251],
-    btn_hover: [246, 246, 246],
-    btn_border: [216, 216, 216],
+    btn_hover: [227, 239, 251],
+    btn_border: [172, 185, 198],
     green: [15, 123, 15],
     gray: [138, 138, 138],
-    orange: [202, 92, 0],
+    orange: [157, 71, 0],
     red: [196, 43, 28],
     amber: [160, 88, 0],
 };
 
 pub(crate) const DARK: Palette = Palette {
-    bg: [36, 36, 36],
-    footer: [29, 29, 29],
+    bg: [28, 33, 39],
+    footer: [24, 28, 34],
     line: [56, 56, 56],
-    card: [45, 45, 45],
-    card_border: [56, 56, 56],
+    card: [39, 46, 54],
+    card_border: [63, 74, 86],
     text: [255, 255, 255],
     secondary: [200, 200, 200],
     track: [72, 72, 72],
@@ -401,8 +641,8 @@ pub(crate) const DARK: Palette = Palette {
     accent_btn: [0, 95, 184],
     accent_btn_hover: [0, 108, 207],
     btn: [55, 55, 55],
-    btn_hover: [62, 62, 62],
-    btn_border: [70, 70, 70],
+    btn_hover: [55, 73, 91],
+    btn_border: [95, 109, 123],
     green: [108, 203, 95],
     gray: [150, 150, 150],
     orange: [252, 160, 70],
@@ -722,7 +962,65 @@ pub fn free_quick_goal_rect(has_active: bool, idx: usize, canvas_w: i32) -> (i32
 pub fn free_quick_order_rect(has_active: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = content_bounds(canvas_w);
     let gy = free_goal_y(has_active);
-    (ox + cw - P - 94, gy + 8, 82, 24)
+    (ox + cw - P - 108, gy + 8, 96, 24)
+}
+
+const DROPDOWN_ITEM_H: i32 = 28;
+
+/// Screen-space `(x, y, w, h)` of an open dropdown popup in the Free up tab (`Largest` / `Oldest`).
+pub fn free_order_menu_rect(fr: &FreeSpaceView, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (bx, by, bw, bh) = free_quick_order_rect(fr.active_release.is_some(), canvas_w);
+    let sc = fr.scroll.clamp(0, free_max_scroll_for(fr, canvas_h));
+    let by_s = by - sc;
+    let menu_w = bw.max(124);
+    let menu_h = 2 * DROPDOWN_ITEM_H + 8;
+    let menu_x = bx + bw - menu_w;
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+    let menu_y = if by_s + bh + 4 + menu_h <= footer_y - 4 {
+        (by_s + bh + 4).max(TAB_BAR_H + 4)
+    } else {
+        (by_s - menu_h - 4).max(TAB_BAR_H + 4)
+    };
+    (menu_x, menu_y, menu_w, menu_h)
+}
+
+pub fn free_order_option_rect(idx: usize, fr: &FreeSpaceView, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (mx, my, mw, _) = free_order_menu_rect(fr, canvas_w, canvas_h);
+    (mx + 4, my + 4 + idx as i32 * DROPDOWN_ITEM_H, mw - 8, DROPDOWN_ITEM_H)
+}
+
+/// Screen-space `(x, y, w, h)` of an open select dropdown menu in the Settings tab.
+pub fn settings_dropdown_menu_rect(
+    sel: SettingSelect,
+    s: &SettingsView,
+    canvas_w: i32,
+    canvas_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+    let sc = s.scroll.clamp(0, settings_max_scroll(s.use_periods, canvas_h));
+    let by_s = by - sc;
+    let count = sel.options().len() as i32;
+    let menu_w = bw.max(172);
+    let menu_h = count * DROPDOWN_ITEM_H + 8;
+    let menu_x = bx + bw - menu_w;
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+    let menu_y = if by_s + bh + 4 + menu_h <= footer_y - 4 {
+        (by_s + bh + 4).max(TAB_BAR_H + 4)
+    } else {
+        (by_s - menu_h - 4).max(TAB_BAR_H + 4)
+    };
+    (menu_x, menu_y, menu_w, menu_h)
+}
+
+pub fn settings_dropdown_option_rect(
+    sel: SettingSelect,
+    idx: usize,
+    s: &SettingsView,
+    canvas_w: i32,
+    canvas_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (mx, my, mw, _) = settings_dropdown_menu_rect(sel, s, canvas_w, canvas_h);
+    (mx + 4, my + 4 + idx as i32 * DROPDOWN_ITEM_H, mw - 8, DROPDOWN_ITEM_H)
 }
 
 pub fn free_row_rect_with(has_active: bool, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
@@ -944,6 +1242,40 @@ pub fn hit_at(
         if in_rect(x, y, tab_rect(t_item, canvas_w)) {
             return Some(Hit::Tab(t_item));
         }
+    }
+    if tab == Tab::Settings {
+        if let Some(sel) = settings.open_dropdown {
+            let count = sel.options().len();
+            for idx in 0..count {
+                if in_rect(x, y, settings_dropdown_option_rect(sel, idx, settings, canvas_w, canvas_h)) {
+                    return Some(Hit::SetDropdownOption(sel, idx));
+                }
+            }
+            if in_rect(x, y, settings_dropdown_menu_rect(sel, settings, canvas_w, canvas_h)) {
+                return None;
+            }
+            let sy = y + settings.scroll.clamp(0, settings_max_scroll(settings.use_periods, canvas_h)) as f64;
+            if y >= TAB_BAR_H as f64 && y < (canvas_h - FOOTER_HEIGHT) as f64 && in_rect(x, sy, sel.row_rect(settings.use_periods, canvas_w)) {
+                return Some(sel.to_hit());
+            }
+            return Some(Hit::DismissDropdown);
+        }
+    }
+    if tab == Tab::FreeSpace && free.order_dropdown_open {
+        for idx in 0..2 {
+            if in_rect(x, y, free_order_option_rect(idx, free, canvas_w, canvas_h)) {
+                return Some(Hit::FreeOrderOption(idx));
+            }
+        }
+        if in_rect(x, y, free_order_menu_rect(free, canvas_w, canvas_h)) {
+            return None;
+        }
+        let max_sc = free_max_scroll_for(free, canvas_h);
+        let fy = y + free.scroll.clamp(0, max_sc) as f64;
+        if y >= TAB_BAR_H as f64 && y < (canvas_h - FOOTER_HEIGHT) as f64 && in_rect(x, fy, free_quick_order_rect(free.active_release.is_some(), canvas_w)) {
+            return Some(Hit::FreeQuickOrder);
+        }
+        return Some(Hit::DismissDropdown);
     }
     if let Some(track) = scrollbar_track_rect(tab, free, settings, logs, canvas_w, canvas_h) {
         if in_rect(x, y, track) {
@@ -1487,9 +1819,14 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
     {
         let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
         let is_hover = hover == Some(Hit::FreeQuickOrder);
-        let bg = if is_hover { p.btn_hover } else { p.btn };
-        l.box_fill(e(ox_q), fy(oy_q), e(ow_q), e(oh_q), e(5), p.accent, 0.7);
-        l.box_fill(e(ox_q) + 1.0, fy(oy_q) + 1.0, e(ow_q) - 2.0, e(oh_q) - 2.0, e(4), bg, 1.0);
+        paint_select_box(
+            l,
+            p,
+            scale,
+            (e(ox_q), fy(oy_q), e(ow_q), e(oh_q)),
+            fr.order_dropdown_open,
+            is_hover,
+        );
     }
 
     // Preset options card.
@@ -1617,7 +1954,7 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
     {
         let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
         let ord_lbl = if fr.quick_largest_first { t(T::LibTabMetaMayor) } else { t(T::LibTabMetaAntiguo) };
-        text(dc, &f_sm_b, ord_lbl, p.accent, (e(ox_q), fy(oy_q), e(ow_q), e(oh_q)), Align::Center);
+        text(dc, &f_sm_b, ord_lbl, p.text, (e(ox_q + 8), fy(oy_q), e(ow_q - 26), e(oh_q)), Align::Left);
     }
 
     for (idx, preset) in presets.iter().enumerate() {
@@ -1745,6 +2082,142 @@ fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, h
         let font = if primary { &f_bold } else { &f_norm };
         text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
     }
+
+    if fr.order_dropdown_open {
+        let opts = vec![t(T::LibTabMetaMayor).to_string(), t(T::LibTabMetaAntiguo).to_string()];
+        let sel_idx = usize::from(!fr.quick_largest_first);
+        let hov_idx = match hover {
+            Some(Hit::FreeOrderOption(i)) => Some(i),
+            _ => None,
+        };
+        paint_dropdown_popup(
+            l,
+            p,
+            dark,
+            scale,
+            free_order_menu_rect(fr, canvas_w, canvas_h),
+            &opts,
+            sel_idx,
+            hov_idx,
+        );
+    }
+}
+
+/// Paints a rounded select dropdown trigger box (`[ Value   ▾ ]`) with an anti-aliased chevron.
+fn paint_select_box(
+    l: &mut Canvas,
+    p: &Palette,
+    scale: f32,
+    (x, y, w, h): (f32, f32, f32, f32),
+    is_open: bool,
+    is_hover: bool,
+) {
+    let e = |v: i32| v as f32 * scale;
+    let border = if is_open || is_hover { p.accent } else { p.btn_border };
+    let bg = if is_open || is_hover { p.btn_hover } else { p.btn };
+    let inset = if is_open { 1.5 * scale.max(1.0) } else { 1.0 };
+    l.box_fill(x, y, w, h, e(6), border, 1.0);
+    l.box_fill(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, e(5), bg, 1.0);
+    // Subtle separator before chevron + crisp anti-aliased chevron.
+    let sep_x = x + w - e(22);
+    l.box_fill(sep_x, y + e(5), scale.round().max(1.0), h - e(10), 0.0, p.line, 0.7);
+    let chev_color = if is_open || is_hover { p.accent } else { p.secondary };
+    paint_chevron(l, x + w - e(11), y + h / 2.0, 3.6 * scale, is_open, chev_color, scale);
+}
+
+fn paint_chevron(l: &mut Canvas, cx: f32, cy: f32, half_w: f32, up: bool, color: Rgb, scale: f32) {
+    let g = (1.6 * scale).max(1.4);
+    let steps = 8;
+    for i in 0..=steps {
+        let k = i as f32 / steps as f32;
+        let dy = if up { half_w * 0.5 - k * half_w } else { -half_w * 0.5 + k * half_w };
+        let lx = cx - half_w + k * half_w;
+        let rx = cx + half_w - k * half_w;
+        let py = cy + dy;
+        l.box_fill(lx - g / 2.0, py - g / 2.0, g, g, g / 2.0, color, 1.0);
+        l.box_fill(rx - g / 2.0, py - g / 2.0, g, g, g / 2.0, color, 1.0);
+    }
+}
+
+fn paint_checkmark_small(l: &mut Canvas, x: f32, y: f32, side: f32, color: Rgb) {
+    let g = (side / 7.5).max(1.5);
+    let steps = 10;
+    for i in 0..=steps {
+        let k = i as f32 / steps as f32;
+        let (ax, ay) = (x + side * (0.15 + 0.22 * k), y + side * (0.52 + 0.22 * k));
+        l.box_fill(ax - g / 2.0, ay - g / 2.0, g, g, g / 2.0, color, 1.0);
+        let (bx, by) = (x + side * (0.37 + 0.45 * k), y + side * (0.74 - 0.50 * k));
+        l.box_fill(bx - g / 2.0, by - g / 2.0, g, g, g / 2.0, color, 1.0);
+    }
+}
+
+fn paint_toggle_switch(l: &mut Canvas, p: &Palette, scale: f32, x: f32, y: f32, on: bool, is_hover: bool) {
+    let e = |v: i32| v as f32 * scale;
+    let (w, h) = (e(38), e(20));
+    let (track_bg, border) = if on {
+        (if is_hover { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn)
+    } else {
+        (if is_hover { p.btn_hover } else { p.track }, p.btn_border)
+    };
+    l.box_fill(x, y, w, h, h / 2.0, border, 1.0);
+    l.box_fill(x + 1.0, y + 1.0, w - 2.0, h - 2.0, h / 2.0 - 1.0, track_bg, 1.0);
+    let knob = e(14);
+    let kx = if on { x + w - knob - e(3) } else { x + e(3) };
+    let ky = y + (h - knob) / 2.0;
+    let knob_col = if on { [255, 255, 255] } else { p.card };
+    l.box_fill(kx, ky, knob, knob, knob / 2.0, knob_col, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dropdown_popup(
+    l: &mut Canvas,
+    p: &Palette,
+    dark: bool,
+    scale: f32,
+    (mx, my, mw, mh): (i32, i32, i32, i32),
+    options: &[String],
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+) {
+    let e = |v: i32| v as f32 * scale;
+    // Layered drop shadow for clear visual elevation over underlying cards.
+    l.box_fill(e(mx + 1), e(my + 4), e(mw), e(mh), e(8), [0, 0, 0], if dark { 0.45 } else { 0.18 });
+    l.box_fill(e(mx), e(my + 2), e(mw), e(mh), e(8), [0, 0, 0], if dark { 0.28 } else { 0.10 });
+    let surface = if dark { [48, 56, 66] } else { [255, 255, 255] };
+    l.box_fill(e(mx), e(my), e(mw), e(mh), e(7), p.accent, 0.9);
+    l.box_fill(e(mx) + 1.0, e(my) + 1.0, e(mw) - 2.0, e(mh) - 2.0, e(6), surface, 1.0);
+
+    for idx in 0..options.len() {
+        let oy = my + 4 + idx as i32 * DROPDOWN_ITEM_H;
+        let is_sel = idx == selected_idx;
+        let is_hov = hovered_idx == Some(idx);
+        if is_hov {
+            l.box_fill(e(mx + 4), e(oy), e(mw - 8), e(DROPDOWN_ITEM_H), e(5), p.btn_hover, 1.0);
+        } else if is_sel {
+            l.box_fill(e(mx + 4), e(oy), e(mw - 8), e(DROPDOWN_ITEM_H), e(5), p.accent_btn, if dark { 0.24 } else { 0.12 });
+        }
+        if is_sel {
+            paint_checkmark_small(l, e(mx + 10), e(oy + 7), e(14), p.accent);
+        }
+    }
+
+    let f_norm = Font::new(e(13), false);
+    let f_bold = Font::new(e(13), true);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    for (idx, opt) in options.iter().enumerate() {
+        let oy = my + 4 + idx as i32 * DROPDOWN_ITEM_H;
+        let is_sel = idx == selected_idx;
+        let col = if is_sel { p.accent } else { p.text };
+        text(
+            dc,
+            if is_sel { &f_bold } else { &f_norm },
+            opt,
+            col,
+            (e(mx + 28), e(oy), e(mw - 36), e(DROPDOWN_ITEM_H)),
+            Align::Left,
+        );
+    }
 }
 
 fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32, hover: Option<Hit>) {
@@ -1763,19 +2236,28 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
 
     l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
 
-    // Card 1: Sync & Automation (4 rows).
+    // Card 1: Sync & Automation (4 select dropdown rows).
     let c1_y = sy(SET_SYNC_Y);
     let c1_h = e(SET_ROW_H * 4 + 4);
     l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c1_y + 1.0, usable_w - 2.0, c1_h - 2.0, e(7), p.card, 1.0);
-    for (row, hit) in [(0, Hit::SetAutoCheck), (1, Hit::SetInterval), (2, Hit::SetAutoSave), (3, Hit::SetConcurrency)] {
+    for (row, sel) in [
+        (0, SettingSelect::AutoCheck),
+        (1, SettingSelect::Interval),
+        (2, SettingSelect::AutoSave),
+        (3, SettingSelect::Concurrency),
+    ] {
         let (rx, ry, rw, rh) = settings_sync_row_rect(row, canvas_w);
-        if hover == Some(hit) {
-            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        let is_hover = hover == Some(sel.to_hit());
+        let is_open = s.open_dropdown == Some(sel);
+        if is_hover || is_open {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.55);
         }
         if row > 0 {
             l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
         }
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        paint_select_box(l, p, scale, (e(bx), sy(by), e(bw), e(bh)), is_open, is_hover);
     }
 
     // Card 2: Local backup scope (All vs Specific periods).
@@ -1864,46 +2346,61 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
         }
     }
 
-    // Card 3: Filters, Storage & Integrity (5 rows).
+    // Card 3: Filters, Storage & Integrity (5 select dropdown rows).
     let c3_y = sy(settings_storage_card_y(s.use_periods));
     let c3_h = e(SET_ROW_H * 5 + 4);
     l.box_fill(left_x, c3_y, usable_w, c3_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c3_y + 1.0, usable_w - 2.0, c3_h - 2.0, e(7), p.card, 1.0);
-    for (row, hit) in [
-        (0, Hit::SetMediaFilter),
-        (1, Hit::SetMinFreeGb),
-        (2, Hit::SetQuietHours),
-        (3, Hit::SetVerifyDays),
-        (4, Hit::SetFreeAlertGb),
+    for (row, sel) in [
+        (0, SettingSelect::MediaFilter),
+        (1, SettingSelect::MinFreeGb),
+        (2, SettingSelect::QuietHours),
+        (3, SettingSelect::VerifyDays),
+        (4, SettingSelect::FreeAlertGb),
     ] {
         let (rx, ry, rw, rh) = settings_storage_row_rect(row, s.use_periods, canvas_w);
-        if hover == Some(hit) {
-            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        let is_hover = hover == Some(sel.to_hit());
+        let is_open = s.open_dropdown == Some(sel);
+        if is_hover || is_open {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.55);
         }
         if row > 0 {
             l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
         }
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        paint_select_box(l, p, scale, (e(bx), sy(by), e(bw), e(bh)), is_open, is_hover);
     }
 
-    // Card 4: App, Notifications & Language (5 rows).
+    // Card 4: App, Notifications & Language (3 select dropdown rows + 2 toggle switches).
     let c4_y = sy(settings_app_card_y(s.use_periods));
     let c4_h = e(SET_ROW_H * 5 + 4);
     l.box_fill(left_x, c4_y, usable_w, c4_h, e(8), p.card_border, 1.0);
     l.box_fill(left_x + 1.0, c4_y + 1.0, usable_w - 2.0, c4_h - 2.0, e(7), p.card, 1.0);
-    for (row, hit) in [
-        (0, Hit::SetNotifyMode),
-        (1, Hit::SetDomain),
-        (2, Hit::SetLanguage),
-        (3, Hit::SetAutostart),
-        (4, Hit::SetAutoUpdate),
+    for (row, sel) in [
+        (0, SettingSelect::NotifyMode),
+        (1, SettingSelect::Domain),
+        (2, SettingSelect::Language),
     ] {
         let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
-        if hover == Some(hit) {
-            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        let is_hover = hover == Some(sel.to_hit());
+        let is_open = s.open_dropdown == Some(sel);
+        if is_hover || is_open {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.55);
         }
         if row > 0 {
             l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
         }
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        paint_select_box(l, p, scale, (e(bx), sy(by), e(bw), e(bh)), is_open, is_hover);
+    }
+    for (row, hit, on) in [(3, Hit::SetAutostart, s.autostart), (4, Hit::SetAutoUpdate, s.auto_update)] {
+        let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
+        let is_hover = hover == Some(hit);
+        if is_hover {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 0.55);
+        }
+        l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        paint_toggle_switch(l, p, scale, e(rx + rw - 48), sy(ry + 7), on, is_hover);
     }
 
     let f_title = Font::new(e(18), true);
@@ -1920,15 +2417,16 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     let interval_str = format!("{} h", s.interval_hours);
     let conc_str = format!("{}", s.concurrency);
     let sync_rows = [
-        (0, t(T::AjustesAutoCheck), if s.auto_check { t(T::AjustesAuto) } else { t(T::AjustesManual) }, if s.auto_check { p.green } else { p.orange }),
-        (1, t(T::AjustesIntervalo), interval_str.as_str(), if s.auto_check { p.accent } else { p.secondary }),
-        (2, t(T::AjustesAutoSave), if s.auto_save { t(T::AjustesAutoSaveOn) } else { t(T::AjustesAutoSaveOff) }, if s.auto_save { p.green } else { p.orange }),
-        (3, t(T::AjustesConcurrencia), conc_str.as_str(), p.accent),
+        (0, SettingSelect::AutoCheck, t(T::AjustesAutoCheck), if s.auto_check { t(T::AjustesAuto) } else { t(T::AjustesManual) }, if s.auto_check { p.green } else { p.orange }),
+        (1, SettingSelect::Interval, t(T::AjustesIntervalo), interval_str.as_str(), if s.auto_check { p.text } else { p.secondary }),
+        (2, SettingSelect::AutoSave, t(T::AjustesAutoSave), if s.auto_save { t(T::AjustesAutoSaveOn) } else { t(T::AjustesAutoSaveOff) }, if s.auto_save { p.green } else { p.orange }),
+        (3, SettingSelect::Concurrency, t(T::AjustesConcurrencia), conc_str.as_str(), p.text),
     ];
-    for (row, label, val, val_color) in sync_rows {
+    for (row, sel, label, val, val_color) in sync_rows {
         let (rx, ry, rw, rh) = settings_sync_row_rect(row, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
-        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        text(dc, &f_bold, val, val_color, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
     }
 
     text(dc, &f_norm, t(T::AjustesAlcance), p.text, (left_x + e(12), c2_y + e(12), usable_w - e(240), e(22)), Align::Left);
@@ -2018,16 +2516,17 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     let verify_str = if s.verify_interval_days == 0 { t(T::AjustesNo).to_string() } else { format!("{} d", s.verify_interval_days) };
     let alert_str = if s.free_alert_gb == 0 { t(T::AjustesNo).to_string() } else { format!("> {} GB", s.free_alert_gb) };
     let storage_rows = [
-        (0, t(T::AjustesFiltroMedia), media_label, p.accent),
-        (1, t(T::AjustesReservaDisco), reserve_str.as_str(), if s.min_free_gb > 0 { p.green } else { p.secondary }),
-        (2, t(T::AjustesHorasSilencio), quiet_str, if s.quiet_hours.is_some() { p.orange } else { p.secondary }),
-        (3, t(T::AjustesVerifPeriodica), verify_str.as_str(), if s.verify_interval_days > 0 { p.green } else { p.secondary }),
-        (4, t(T::AjustesAlertaLiberar), alert_str.as_str(), if s.free_alert_gb > 0 { p.accent } else { p.secondary }),
+        (0, SettingSelect::MediaFilter, t(T::AjustesFiltroMedia), media_label, p.text),
+        (1, SettingSelect::MinFreeGb, t(T::AjustesReservaDisco), reserve_str.as_str(), if s.min_free_gb > 0 { p.green } else { p.secondary }),
+        (2, SettingSelect::QuietHours, t(T::AjustesHorasSilencio), quiet_str, if s.quiet_hours.is_some() { p.orange } else { p.secondary }),
+        (3, SettingSelect::VerifyDays, t(T::AjustesVerifPeriodica), verify_str.as_str(), if s.verify_interval_days > 0 { p.green } else { p.secondary }),
+        (4, SettingSelect::FreeAlertGb, t(T::AjustesAlertaLiberar), alert_str.as_str(), if s.free_alert_gb > 0 { p.text } else { p.secondary }),
     ];
-    for (row, label, val, val_color) in storage_rows {
+    for (row, sel, label, val, val_color) in storage_rows {
         let (rx, ry, rw, rh) = settings_storage_row_rect(row, s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
-        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        text(dc, &f_bold, val, val_color, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
     }
 
     let notif_label = match s.notify_mode {
@@ -2045,17 +2544,25 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
         Some("pt") => "Português",
         _ => t(T::AjustesIdiomaAuto),
     };
-    let app_rows = [
-        (0, t(T::AjustesNotificaciones), notif_label, p.accent),
-        (1, t(T::AjustesServidor), domain_label, p.accent),
-        (2, t(T::AjustesIdioma), lang_label, p.accent),
-        (3, t(T::AjustesInicioWin), if s.autostart { t(T::AjustesSi) } else { t(T::AjustesNo) }, if s.autostart { p.green } else { p.secondary }),
-        (4, t(T::AjustesActAuto), if s.auto_update { t(T::AjustesSi) } else { t(T::AjustesNo) }, if s.auto_update { p.green } else { p.secondary }),
-    ];
-    for (row, label, val, val_color) in app_rows {
+    for (row, sel, label, val) in [
+        (0, SettingSelect::NotifyMode, t(T::AjustesNotificaciones), notif_label),
+        (1, SettingSelect::Domain, t(T::AjustesServidor), domain_label),
+        (2, SettingSelect::Language, t(T::AjustesIdioma), lang_label),
+    ] {
         let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
-        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
-        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+        let (bx, by, bw, bh) = sel.box_rect(s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 176), e(rh)), Align::Left);
+        text(dc, &f_bold, val, p.text, (e(bx + 10), sy(by), e(bw - 34), e(bh)), Align::Left);
+    }
+    for (row, label, on) in [
+        (3, t(T::AjustesInicioWin), s.autostart),
+        (4, t(T::AjustesActAuto), s.auto_update),
+    ] {
+        let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 156), e(rh)), Align::Left);
+        let st_lbl = if on { t(T::AjustesSi) } else { t(T::AjustesNo) };
+        let st_col = if on { p.green } else { p.secondary };
+        text(dc, &f_sm, st_lbl, st_col, (e(rx + rw - 144), sy(ry), e(88), e(rh)), Align::Right);
     }
 
     // Scrollbar indicator when Settings overflows vertically.
@@ -2087,6 +2594,25 @@ fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32,
     text(dc, &f_bold, save_label, p.accent_text, (e(bx0), e(by0), e(bw0), e(bh0)), Align::Center);
     let (bx1, by1, bw1, bh1) = settings_footer_rect(1, canvas_w, canvas_h);
     text(dc, &f_norm, t(T::BotRestablecer), p.text, (e(bx1), e(by1), e(bw1), e(bh1)), Align::Center);
+
+    if let Some(sel) = s.open_dropdown {
+        let opts = sel.options();
+        let sel_idx = sel.selected_index(s);
+        let hov_idx = match hover {
+            Some(Hit::SetDropdownOption(h_sel, i)) if h_sel == sel => Some(i),
+            _ => None,
+        };
+        paint_dropdown_popup(
+            l,
+            p,
+            dark,
+            scale,
+            settings_dropdown_menu_rect(sel, s, canvas_w, canvas_h),
+            &opts,
+            sel_idx,
+            hov_idx,
+        );
+    }
 }
 
 fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
@@ -2136,10 +2662,16 @@ fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
     wrapped_text(dc, &f_norm, t(T::AyudaDesc), p.secondary, (left_x + pad, c1_y + e(38), inner_w, e(52)));
 
     text(dc, &f_name, t(T::AyudaComoTitulo), p.text, (left_x + pad, c2_y + e(10), inner_w, e(22)), Align::Left);
-    wrapped_text(dc, &f_sm, t(T::AyudaPaso1), p.text, (left_x + pad, c2_y + e(38), inner_w, e(34)));
-    wrapped_text(dc, &f_sm, t(T::AyudaPaso2), p.text, (left_x + pad, c2_y + e(76), inner_w, e(34)));
-    wrapped_text(dc, &f_sm, t(T::AyudaPaso3), p.text, (left_x + pad, c2_y + e(114), inner_w, e(34)));
-    wrapped_text(dc, &f_sm, t(T::AyudaPaso4), p.text, (left_x + pad, c2_y + e(152), inner_w, e(34)));
+    for (index, (tab, action)) in [
+        (T::TabCuentas, T::AyudaPaso1),
+        (T::TabCopia, T::AyudaPaso2),
+        (T::TabAjustes, T::AyudaPaso3),
+        (T::TabLiberar, T::AyudaPaso4),
+    ].into_iter().enumerate() {
+        let y = c2_y + e(38 + 38 * index as i32);
+        text(dc, &f_name, t(tab), p.text, (left_x + pad, y, e(84), e(22)), Align::Left);
+        wrapped_text(dc, &f_sm, t(action), p.secondary, (left_x + pad + e(88), y, inner_w - e(88), e(36)));
+    }
     wrapped_text(dc, &f_sm, t(T::AyudaAdp), p.secondary, (left_x + pad, c2_y + e(192), inner_w, e(36)));
 
     text(dc, &f_norm, t(T::BotCarpeta), p.text, (e(bx), e(by), e(bw), e(bh)), Align::Center);
@@ -2594,5 +3126,30 @@ mod tests {
         assert_eq!(hit_at(lcx as f64 + 5.0, lcy as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsClear));
         let (fx, fy, _, _) = help_footer_rect(DEFAULT_WIDTH, DEFAULT_HEIGHT);
         assert_eq!(hit_at(fx as f64 + 10.0, fy as f64 + 10.0, Tab::Help, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::HelpOpenFolder));
+    }
+
+    #[test]
+    fn settings_select_dropdown_hit_testing_and_apply() {
+        let f = Footer::default();
+        let fr = FreeSpaceView::default();
+        let lg = LogsView::default();
+        let mut s = SettingsView {
+            open_dropdown: Some(SettingSelect::Interval),
+            interval_hours: 6,
+            ..SettingsView::default()
+        };
+        assert_eq!(SettingSelect::Interval.selected_index(&s), 3);
+        let (ox, oy, _, _) = settings_dropdown_option_rect(SettingSelect::Interval, 4, &s, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(
+            hit_at(ox as f64 + 8.0, oy as f64 + 8.0, Tab::Settings, f, 1, true, &fr, &s, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            Some(Hit::SetDropdownOption(SettingSelect::Interval, 4))
+        );
+        // Clicking outside an open dropdown dismisses it instead of activating underlying rows.
+        assert_eq!(
+            hit_at(24.0, 200.0, Tab::Settings, f, 1, true, &fr, &s, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            Some(Hit::DismissDropdown)
+        );
+        SettingSelect::Interval.apply(4, &mut s);
+        assert_eq!(s.interval_hours, 12);
     }
 }

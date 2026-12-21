@@ -9,7 +9,7 @@ use crate::tray::autostart;
 use crate::tray::hover::Rect;
 use crate::tray::icon::{self, APP};
 use crate::tray::panel::{indicator, is_new_round, primary_action, release_view, view, Measurements, PrimaryAction, ReleaseTone, RoundAverage, Speedometer, View};
-use crate::tray::panel_gdi::{self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, SettingsView, Tab};
+use crate::tray::panel_gdi::{self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, SettingSelect, SettingsView, Tab};
 use crate::tray::state::{Phase, UiState};
 use crate::tray::taskbar_progress::{self, TaskbarState};
 use std::path::PathBuf;
@@ -202,6 +202,7 @@ fn load_free_space_view() -> FreeSpaceView {
         active_release: None,
         release_can_pause: false,
         release_paused: false,
+        order_dropdown_open: false,
         scroll: 0,
     }
 }
@@ -244,6 +245,7 @@ fn load_settings_view() -> SettingsView {
         autostart: autostart::is_enabled(),
         auto_update: cfg.auto_update,
         saved_flash: false,
+        open_dropdown: None,
         scroll: 0,
     }
 }
@@ -540,6 +542,8 @@ impl Panel {
         self.hover = None;
         self.pressed = None;
         self.dragging_scroll = false;
+        self.settings.open_dropdown = None;
+        self.free.order_dropdown_open = false;
     }
 
     fn update_min_size(&self) {
@@ -587,8 +591,10 @@ impl Panel {
                     let prev_confirm = self.free.confirm_restore;
                     let prev_scroll = self.free.scroll;
                     let prev_largest = self.free.quick_largest_first;
+                    let prev_order_open = self.free.order_dropdown_open;
                     self.free = load_free_space_view();
                     self.free.quick_largest_first = prev_largest;
+                    self.free.order_dropdown_open = prev_order_open;
                     self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
                     self.sync_free_release_fields();
                     let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
@@ -725,6 +731,7 @@ impl Panel {
         let ratio = ((y - top as f64) / span).clamp(0.0, 1.0);
         match self.tab {
             Tab::Settings => {
+                self.settings.open_dropdown = None;
                 let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
                 let next = (ratio * max_sc as f64).round() as i32;
                 let changed = next != self.settings.scroll;
@@ -732,6 +739,7 @@ impl Panel {
                 changed
             }
             Tab::FreeSpace => {
+                self.free.order_dropdown_open = false;
                 let max_sc = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                 let next = (ratio * max_sc as f64).round() as i32;
                 let changed = next != self.free.scroll;
@@ -829,7 +837,60 @@ impl Panel {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = *m,
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && event.logical_key == Key::Escape => self.hide(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && event.logical_key == Key::Escape => {
+                if self.settings.open_dropdown.take().is_some() || std::mem::replace(&mut self.free.order_dropdown_open, false) {
+                    self.hover = self.hit();
+                    self.paint(state);
+                    self.blit();
+                } else {
+                    self.hide();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::Settings && self.settings.open_dropdown.is_some() && event.state == ElementState::Pressed =>
+            {
+                if let Some(sel) = self.settings.open_dropdown {
+                    let count = sel.options().len();
+                    let cur = sel.selected_index(&self.settings);
+                    match &event.logical_key {
+                        Key::ArrowUp if count > 0 => {
+                            sel.apply((cur + count - 1) % count, &mut self.settings);
+                            self.paint(state);
+                            self.blit();
+                        }
+                        Key::ArrowDown if count > 0 => {
+                            sel.apply((cur + 1) % count, &mut self.settings);
+                            self.paint(state);
+                            self.blit();
+                        }
+                        Key::Enter | Key::Space => {
+                            self.settings.open_dropdown = None;
+                            self.hover = self.hit();
+                            self.paint(state);
+                            self.blit();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::FreeSpace && self.free.order_dropdown_open && event.state == ElementState::Pressed =>
+            {
+                match &event.logical_key {
+                    Key::ArrowUp | Key::ArrowDown => {
+                        self.free.quick_largest_first = !self.free.quick_largest_first;
+                        self.paint(state);
+                        self.blit();
+                    }
+                    Key::Enter | Key::Space => {
+                        self.free.order_dropdown_open = false;
+                        self.hover = self.hit();
+                        self.paint(state);
+                        self.blit();
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if self.tab == Tab::Settings && self.settings.periods_focused && event.state == ElementState::Pressed =>
             {
@@ -923,10 +984,12 @@ impl Panel {
                     _ => 0.0,
                 };
                 if dy != 0.0 {
+                    let closed = self.settings.open_dropdown.take().is_some();
                     let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
                     let next = (self.settings.scroll - dy.round() as i32).clamp(0, max_sc);
-                    if next != self.settings.scroll {
+                    if next != self.settings.scroll || closed {
                         self.settings.scroll = next;
+                        self.hover = self.hit();
                         self.paint(state);
                         self.blit();
                     }
@@ -939,10 +1002,12 @@ impl Panel {
                     _ => 0.0,
                 };
                 if dy != 0.0 {
+                    let closed = std::mem::replace(&mut self.free.order_dropdown_open, false);
                     let max_sc = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                     let next = (self.free.scroll - dy.round() as i32).clamp(0, max_sc);
-                    if next != self.free.scroll {
+                    if next != self.free.scroll || closed {
                         self.free.scroll = next;
+                        self.hover = self.hit();
                         self.paint(state);
                         self.blit();
                     }
@@ -999,7 +1064,25 @@ impl Panel {
                 let clicked = self.pressed.take().filter(|&h| Some(h) == released)?;
                 match clicked {
                     Hit::Scrollbar => return None,
+                    Hit::DismissDropdown => {
+                        self.settings.open_dropdown = None;
+                        self.free.order_dropdown_open = false;
+                        self.hover = self.hit();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetDropdownOption(sel, idx) => {
+                        sel.apply(idx, &mut self.settings);
+                        self.settings.open_dropdown = None;
+                        self.hover = self.hit();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
                     Hit::Tab(tab) => {
+                        self.settings.open_dropdown = None;
+                        self.free.order_dropdown_open = false;
                         if tab != self.tab {
                             self.tab = tab;
                             if tab == Tab::Accounts {
@@ -1017,35 +1100,35 @@ impl Panel {
                             }
                             self.hover = self.hit();
                             self.refresh(state);
+                        } else {
+                            self.hover = self.hit();
+                            self.paint(state);
+                            self.blit();
                         }
                         return None;
                     }
-                    Hit::SetAutoCheck => {
-                        self.settings.auto_check = !self.settings.auto_check;
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetInterval => {
-                        const STEPS: [u64; 6] = [1, 2, 4, 6, 12, 24];
-                        let next = STEPS.iter().position(|&h| h == self.settings.interval_hours).map_or(2, |i| (i + 1) % STEPS.len());
-                        self.settings.interval_hours = STEPS[next];
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetAutoSave => {
-                        self.settings.auto_save = !self.settings.auto_save;
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetConcurrency => {
-                        const STEPS: [usize; 5] = [1, 2, 3, 5, 8];
-                        let next = STEPS.iter().position(|&n| n == self.settings.concurrency).map_or(2, |i| (i + 1) % STEPS.len());
-                        self.settings.concurrency = STEPS[next];
-                        self.paint(state);
-                        self.blit();
+                    Hit::SetAutoCheck
+                    | Hit::SetInterval
+                    | Hit::SetAutoSave
+                    | Hit::SetConcurrency
+                    | Hit::SetMediaFilter
+                    | Hit::SetMinFreeGb
+                    | Hit::SetQuietHours
+                    | Hit::SetVerifyDays
+                    | Hit::SetFreeAlertGb
+                    | Hit::SetNotifyMode
+                    | Hit::SetDomain
+                    | Hit::SetLanguage => {
+                        if let Some(sel) = SettingSelect::from_hit(clicked) {
+                            self.settings.open_dropdown = if self.settings.open_dropdown == Some(sel) {
+                                None
+                            } else {
+                                Some(sel)
+                            };
+                            self.hover = self.hit();
+                            self.paint(state);
+                            self.blit();
+                        }
                         return None;
                     }
                     Hit::SetScopeAll => {
@@ -1132,80 +1215,6 @@ impl Panel {
                         self.blit();
                         return None;
                     }
-                    Hit::SetMediaFilter => {
-                        use crate::config::MediaFilter as M;
-                        self.settings.media_filter = match self.settings.media_filter {
-                            M::All => M::PhotosOnly,
-                            M::PhotosOnly => M::VideosOnly,
-                            M::VideosOnly => M::SkipLiveMov,
-                            M::SkipLiveMov => M::All,
-                        };
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetMinFreeGb => {
-                        const STEPS: [u64; 5] = [0, 5, 10, 20, 50];
-                        let next = STEPS.iter().position(|&v| v == self.settings.min_free_gb).map_or(1, |i| (i + 1) % STEPS.len());
-                        self.settings.min_free_gb = STEPS[next];
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetQuietHours => {
-                        const PRESETS: [Option<&str>; 4] = [None, Some("09:00-18:00"), Some("22:00-07:00"), Some("08:00-20:00")];
-                        let cur = self.settings.quiet_hours.as_deref();
-                        let next = PRESETS.iter().position(|&p| p == cur).map_or(1, |i| (i + 1) % PRESETS.len());
-                        self.settings.quiet_hours = PRESETS[next].map(str::to_string);
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetVerifyDays => {
-                        const STEPS: [u32; 4] = [0, 7, 30, 90];
-                        let next = STEPS.iter().position(|&v| v == self.settings.verify_interval_days).map_or(1, |i| (i + 1) % STEPS.len());
-                        self.settings.verify_interval_days = STEPS[next];
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetFreeAlertGb => {
-                        const STEPS: [u64; 5] = [0, 5, 10, 25, 50];
-                        let next = STEPS.iter().position(|&v| v == self.settings.free_alert_gb).map_or(1, |i| (i + 1) % STEPS.len());
-                        self.settings.free_alert_gb = STEPS[next];
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetNotifyMode => {
-                        use crate::config::NotifyMode as N;
-                        self.settings.notify_mode = match self.settings.notify_mode {
-                            N::All => N::ErrorsOnly,
-                            N::ErrorsOnly => N::Off,
-                            N::Off => N::All,
-                        };
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetDomain => {
-                        self.settings.domain = match self.settings.domain {
-                            crate::config::Domain::Com => crate::config::Domain::Cn,
-                            crate::config::Domain::Cn => crate::config::Domain::Com,
-                        };
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
-                    Hit::SetLanguage => {
-                        const LANGS: [Option<&str>; 4] = [None, Some("en"), Some("pt"), Some("es")];
-                        let cur = self.settings.language.as_deref();
-                        let next = LANGS.iter().position(|&l| l == cur).map_or(1, |i| (i + 1) % LANGS.len());
-                        self.settings.language = LANGS[next].map(str::to_string);
-                        self.paint(state);
-                        self.blit();
-                        return None;
-                    }
                     Hit::SetAutostart => {
                         self.settings.autostart = !self.settings.autostart;
                         self.paint(state);
@@ -1219,6 +1228,7 @@ impl Panel {
                         return None;
                     }
                     Hit::SettingsSave => {
+                        self.settings.open_dropdown = None;
                         if self.save_settings() {
                             self.paint(state);
                             self.blit();
@@ -1246,6 +1256,7 @@ impl Panel {
                         self.settings.domain = def.domain;
                         self.settings.language = def.language;
                         self.settings.auto_update = def.auto_update;
+                        self.settings.open_dropdown = None;
                         self.settings.scroll = 0;
                         self.paint(state);
                         self.blit();
@@ -1271,7 +1282,16 @@ impl Panel {
                         }));
                     }
                     Hit::FreeQuickOrder => {
-                        self.free.quick_largest_first = !self.free.quick_largest_first;
+                        self.free.order_dropdown_open = !self.free.order_dropdown_open;
+                        self.hover = self.hit();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::FreeOrderOption(idx) => {
+                        self.free.quick_largest_first = idx == 0;
+                        self.free.order_dropdown_open = false;
+                        self.hover = self.hit();
                         self.paint(state);
                         self.blit();
                         return None;
