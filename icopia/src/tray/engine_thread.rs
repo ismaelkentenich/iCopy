@@ -343,11 +343,20 @@ fn one_round(
             f
         }
         Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                emit_summary(cfg, Phase::Paused, emit);
+                return None;
+            }
             logger::write(&data_dir, &format!("ERROR opening bridge: {e:#}"));
             emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
             return Some(Duration::from_secs(900));
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        drop(source);
+        emit_summary(cfg, Phase::Paused, emit);
+        return None;
+    }
     // At most 4 UI updates per second and one registry query per second.
     let start = Instant::now() - Duration::from_secs(10);
     let throttle = Mutex::new((start, start, registry.lock().unwrap().progress().unwrap_or_default(), None::<Round>));
@@ -433,6 +442,10 @@ fn one_round(
         UiEvent::State(e)
     };
     let out = match r {
+        Err(_) if cancel.load(Ordering::Relaxed) => {
+            emit(state(Phase::Paused, None));
+            None
+        }
         Err(e) => {
             logger::write(&data_dir, &format!("ERROR in round: {e:#}"));
             let wait = Some(Duration::from_secs(900));

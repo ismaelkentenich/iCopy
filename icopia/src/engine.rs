@@ -236,6 +236,9 @@ pub fn run_round_with(
     if !dest.is_dir() {
         return Ok(result(RoundEnd::DestMissing, 0));
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(result(RoundEnd::Cancelled, 0));
+    }
     let data_dir = dest.join(".icopia");
     let t_list = std::time::Instant::now();
     logger::write(&data_dir, "INFO listing iCloud library...");

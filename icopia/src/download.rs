@@ -117,6 +117,9 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
     if have == size && size > 0 {
         return Ok(());
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
     let seconds = 120 + size.saturating_sub(have) / (256 * 1024);
     let mut req = client.get(url).timeout(Duration::from_secs(seconds));
     if have > 0 {
@@ -157,7 +160,7 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
     .map_err(disk)?;
     let mut written = if append { have } else { 0 };
     let mut unsynced = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = sync_file(&file, part, identity, written);
@@ -177,6 +180,10 @@ pub fn download(client: &Client, url: &str, part: &Path, size: u64, identity: &s
         written += n as u64;
         BYTES_RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
         unsynced += n as u64;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = sync_file(&file, part, identity, written);
+            return Err(DownloadError::Cancelled);
+        }
         if unsynced >= SYNC_EVERY {
             sync_file(&file, part, identity, written)?;
             unsynced = 0;

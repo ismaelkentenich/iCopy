@@ -386,6 +386,10 @@ pub fn main() {
                 menu_owner = Some(owner);
             }
             Event::UserEvent(Ev::Ui(UiEvent::State(e))) => {
+                // Ignore stale in-flight progress updates arriving right after the user clicked Pause.
+                if paused && e.working() {
+                    return;
+                }
                 let txt = e.text();
                 i_state.set_text(&txt);
                 if let Some(tr) = &tray {
@@ -483,12 +487,25 @@ pub fn main() {
             Event::WindowEvent { window_id, event, .. } if panel.as_ref().is_some_and(|p| p.id() == window_id) => {
                 let p = panel.as_mut().expect("panel");
                 match p.event(&event, &state) {
-                    Some(Action::Primary(action @ (PrimaryAction::Pause | PrimaryAction::Resume))) => {
-                        if paused == (action == PrimaryAction::Resume) {
-                            toggle_pause(&mut paused, &i_pause);
-                        } else if action == PrimaryAction::Resume {
-                            let _ = tx.send(Command::Resume);
+                    Some(Action::Primary(PrimaryAction::Pause)) => {
+                        paused = true;
+                        i_pause.set_text(t(T::MenuReanudar));
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Command::Pause);
+                        // Immediate visual feedback so the UI does not appear stuck while active I/O winds down.
+                        state.phase = Phase::Paused;
+                        i_state.set_text(state.text());
+                        if let Some(tr) = &tray {
+                            let _ = tr.set_icon(Some(icon_for(state.color())));
                         }
+                        tooltip = tooltip_text(&state, release.as_ref());
+                        p.refresh(&state);
+                    }
+                    Some(Action::Primary(PrimaryAction::Resume)) => {
+                        paused = false;
+                        i_pause.set_text(t(T::MenuPausar));
+                        cancel.store(false, Ordering::SeqCst);
+                        let _ = tx.send(Command::Resume);
                         p.refresh(&state);
                     }
                     Some(Action::Primary(PrimaryAction::CheckNow)) => {
@@ -687,6 +704,19 @@ pub fn main() {
                 let _ = tx.send(Command::CopyNow);
             } else if id == *i_pause.id() {
                 toggle_pause(&mut paused, &i_pause);
+                if paused {
+                    state.phase = Phase::Paused;
+                    i_state.set_text(state.text());
+                    if let Some(tr) = &tray {
+                        let _ = tr.set_icon(Some(icon_for(state.color())));
+                    }
+                    tooltip = tooltip_text(&state, release.as_ref());
+                } else {
+                    cancel.store(false, Ordering::SeqCst);
+                }
+                if let Some(p) = panel.as_mut() {
+                    p.refresh(&state);
+                }
             } else if id == *i_verify.id() {
                 let _ = tx.send(Command::Verify);
             } else if id == *i_verify_dir.id() {
