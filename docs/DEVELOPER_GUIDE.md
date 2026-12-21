@@ -1,0 +1,50 @@
+# iCopy developer guide
+
+## Architecture
+
+The `icopia` Rust crate provides three binaries: the CLI, tray/menu bar app, and sign-in window. Rust owns scheduling, downloads, verification, the SQLite registry, deletion planning, and UI state. The Python bridge in `puente/` uses a pinned `pyicloud_ipd` version for Apple authentication and library operations. Rust and the bridge exchange JSON lines through standard input and output. Original file bytes download directly over HTTPS from iCloud URLs.
+
+The main flow is: list assets, select parts, download to `.part`, verify, atomically place the final file, and record the result. Expiring download URLs are renewed in batches. Registry state allows later rounds to resume. Deletion has a separate plan and progress tracker and requires local re-verification plus explicit user confirmation.
+
+| Area | Main files |
+| --- | --- |
+| CLI and configuration | `icopia/src/main.rs`, `config.rs`, `platform.rs` |
+| Copy engine | `engine.rs`, `source.rs`, `download.rs`, `verify.rs`, `layout.rs` |
+| Persistence | `registry.rs`, `audit.rs`, `logger.rs` |
+| iCloud release | `criteria.rs`, `release.rs`, `release_progress.rs` |
+| UI | `icopia/src/tray/`, `icopia/src/bin/icopia-bandeja/`, `icopia/src/bin/icopia-login/` |
+| Bridge and updates | `bridge.rs`, `puente/icloud_bridge.py`, `updater.rs` |
+
+## Build
+
+On Windows, install Rust with the MSVC toolchain and Python 3.11. Set up the bridge environment:
+
+```powershell
+py -3.11 -m venv puente\.venv
+puente\.venv\Scripts\pip install -r puente\requirements.txt
+cargo build --manifest-path icopia\Cargo.toml
+```
+
+The installer scripts package the bridge and Rust binaries. `empaquetar.ps1` creates a Windows installer with Inno Setup 6; `empaquetar-mac.sh` creates a Mac app and distribution artifacts. `instalar.ps1` replaces a local installation, so use it only when that is intended. Development builds can use a temporary `ICOPIA_DIR` to isolate configuration from a real installation.
+
+## Source conventions
+
+Code, comments, documentation, and commit messages use English. UI text belongs in `icopia/src/i18n.rs` with both English and Spanish values. Registry relative paths use backslashes on every platform; convert with `layout::en_disco` before filesystem access. Never build a disk path by joining the destination directly with a registry relative path.
+
+Protect the backup's safety properties: verify before marking a part good; re-verify before iCloud removal; keep at least 30 days; exclude the Shared Library; require explicit confirmation; never delete local photos. Changes to deletion, criteria, verification, or bridge deletion require focused tests. Tests use a fake bridge and local HTTP server, with no Apple account.
+
+## Verification and previews
+
+```powershell
+cargo test --manifest-path icopia\Cargo.toml
+cargo clippy --manifest-path icopia\Cargo.toml --all-targets -- -D warnings
+puente\.venv\Scripts\python -m pytest puente\tests
+cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.5
+cargo run --manifest-path icopia\Cargo.toml --example wizard_demo -- wizard.png 1.5 dark years en
+```
+
+Inspect example argument handling if a preview command changes. Do not use a real Apple account for development verification. Never commit configuration, sessions, registry databases, logs, deletion CSV files, photos, credentials, or signing keys.
+
+## Releases
+
+The version is in `icopia/Cargo.toml`; document it in `CHANGELOG.md`. CI runs on pushes. A version tag triggers signed packaging and publication. Publishing a tag affects users and requires the owner's confirmation. See [AGENTS.md](../AGENTS.md) for the complete release and platform rules.

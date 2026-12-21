@@ -1,0 +1,48 @@
+# iCopy user guide
+
+iCopy backs up original iCloud Photos files to a folder you choose. The Windows app runs in the system tray; the macOS beta runs in the menu bar. The command-line program is named `icopia`.
+
+## Install and first run
+
+Download the installer for your platform from the project's Releases page. Windows uses `iCopy-Setup-X.Y.Z.exe`; Apple Silicon macOS uses `iCopy-X.Y.Z-macos-arm64.dmg` and requires macOS 13 or later. On Mac, drag iCopy to Applications. On Windows, installation is per user.
+
+Choose a destination with enough free space for the original library, then sign in with your Apple ID, password, and the code displayed on your trusted device. Enter credentials only in the app. The password is not saved. The app saves a session so it can continue later. If the session expires, sign in again. For accounts with Advanced Data Protection, enable access to iCloud data on the web on your Apple device.
+
+## Daily use
+
+Open the tray or menu bar icon to see status. **Copy now** starts a round; **Pause** stops work so it can resume later. **Verify all** reads backed-up files again. **Open photos folder** opens the destination. **Change destination** selects another folder. The app periodically checks for new items and can start at login.
+
+Files are stored by capture date under `YYYY/YYYY-MM/`. A Live Photo may have both image and video files. Edited versions may have additional files. When names collide, iCopy adds an item identifier. The `.icopia` directory in the destination holds its SQLite registry and operational files; keep it with the backup.
+
+An interrupted download uses a `.part` file. iCopy resumes downloads and verifies size and file structure before marking a file complete. It also reads the finished file to calculate SHA-256. Some unusual formats are checked by comparing two downloads. Do not move or edit files while a copy or verification round is running.
+
+## Command line
+
+Run `icopia` with no arguments to see the installed version's help. English commands are shown below; several Spanish aliases are also accepted.
+
+| Command | Purpose |
+| --- | --- |
+| `icopia dest <folder>` | Set the destination. |
+| `icopia login` / `icopia logout` | Sign in or remove the active account's local session. |
+| `icopia diagnose` | Check the session and download access. |
+| `icopia copy [--month YYYY-MM]` | Copy missing originals, optionally for a month. |
+| `icopia status` | Show backup status. |
+| `icopia verify [--dir <folder>]` | Recheck files, optionally in another folder or drive. |
+| `icopia free [--days N \| --years 2011-2019,2021 \| --until-year 2025]` | Review eligible items and request confirmation before removing them from iCloud. |
+| `icopia restore --last \| --session ID` | Restore a release session from Recently Deleted. |
+
+The CLI and tray app use the same configuration and registry. Avoid running simultaneous operations against the same destination.
+
+## Free up iCloud space
+
+This optional feature is available in the Windows wizard or through `icopia free`. The macOS menu bar beta does not yet expose it. The wizard lets you choose a retention rule, review a plan, confirm, track progress, and review results. The CLI requires typing `BORRAR`. The wizard requires a checkbox and a held confirmation button.
+
+Only items in the personal library whose parts were copied and verified can qualify. iCopy rechecks local files immediately before removal. It always retains at least the most recent 30 days, considering both capture and addition dates. Shared Library items are excluded. Removal affects iCloud, never the local copies. Items move to Apple's Recently Deleted area; use the wizard's restore action or `icopia restore --last` if needed. Review the plan and make sure the destination remains available throughout the operation.
+
+## Settings and recovery
+
+On Windows, settings and the iCloud session are under `%APPDATA%\icopia`; on macOS, under `~/Library/Application Support/icopia/`. The backup registry is under `<destination>/.icopia/`. Keep both the photo files and registry when moving a backup. Use `icopia verify --dir <folder>` to check a copied folder or external drive.
+
+If copying stops, check the destination drive, free disk space, network, and sign-in status. Then select **Copy now**. iCopy retries incomplete files on a later round. If the app reports an expired session, sign in again. For mainland China accounts, set `"domain": "cn"` in the configuration if required by your account.
+
+Updates are checked through GitHub Releases and verified before installation. The tray/menu offers a manual update check and an automatic update setting. Release history is in [CHANGELOG.md](../CHANGELOG.md).

@@ -4,6 +4,8 @@
 
 # iCopy
 
+Documentation: [User guide](docs/USER_GUIDE.md) · [Developer guide](docs/DEVELOPER_GUIDE.md) · [Changelog](CHANGELOG.md).
+
 [![CI](https://github.com/Z1Code/iCopy/actions/workflows/ci.yml/badge.svg)](https://github.com/Z1Code/iCopy/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/Z1Code/iCopy)](https://github.com/Z1Code/iCopy/releases/latest)
 
 **iCloud Photos backup for Windows and Mac: complete, verified, and uninterrupted.**
