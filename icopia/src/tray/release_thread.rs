@@ -132,11 +132,24 @@ pub fn review(
     let list = if plan.ready.is_empty() { None } else { release::write_plan_csv(&dest, &plan).ok() };
     let date = |c: &Candidate| layout::parse_date(&c.date).ok().map(|f| f.timestamp());
     let mut by_year: std::collections::BTreeMap<i32, (u64, u64)> = Default::default();
+    let (mut photos, mut photo_bytes, mut videos, mut video_bytes) = (0u64, 0u64, 0u64, 0u64);
     for c in &plan.ready {
+        let cb: u64 = c.parts.iter().map(|p| p.size).sum();
+        let is_vid = c
+            .parts
+            .iter()
+            .any(|p| p.kind == crate::model::PartKind::Original && crate::criteria::is_video_ext(&p.extension));
+        if is_vid {
+            videos += 1;
+            video_bytes += cb;
+        } else {
+            photos += 1;
+            photo_bytes += cb;
+        }
         if let Some(y) = c.date.get(..4).and_then(|s| s.parse::<i32>().ok()) {
             let e = by_year.entry(y).or_insert((0, 0));
             e.0 += 1;
-            e.1 += c.parts.iter().map(|p| p.size).sum::<u64>();
+            e.1 += cb;
         }
     }
     let mut top_years: Vec<(i32, u64, u64)> = by_year.into_iter().map(|(y, (n, b))| (y, n, b)).collect();
@@ -145,6 +158,10 @@ pub fn review(
     let summary = PlanSummary {
         items: plan.ready.len() as u64,
         bytes: plan.bytes,
+        photos,
+        photo_bytes,
+        videos,
+        video_bytes,
         from: plan.ready.first().and_then(date),
         to: plan.ready.last().and_then(date),
         reverified: (plan.ready.len() + plan.excluded.len()) as u64,

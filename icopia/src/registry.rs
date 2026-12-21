@@ -186,7 +186,11 @@ const IN_YEARS: &str = "(?4 IS NULL OR CAST(substr(a.fecha, 1, 4) AS INTEGER) IN
 /// Capture year-month filter: ?4 is a JSON list of "YYYY-MM" strings.
 const IN_MONTHS: &str = "(substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?4)))";
 const NOT_IN_MONTHS: &str = "(substr(a.fecha, 1, 7) NOT IN (SELECT value FROM json_each(?4)))";
+const VIDEO_PRED_SQL: &str = "EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))";
+const PHOTO_PRED_SQL: &str = "NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))";
+const ALL_ELIGIBLE_SQL: &str = "(?4 IS NULL)";
 const VIDEOS_ONLY_SQL: &str = "(?4 IS NULL AND EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')))";
+const PHOTOS_ONLY_SQL: &str = "(?4 IS NULL AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')))";
 
 const IN_LAST_LIST: &str = "a.visto_en_lista = CAST((SELECT valor FROM meta WHERE clave = 'marca_lista') AS INTEGER)";
 
@@ -523,22 +527,63 @@ impl Registry {
         self.release_candidates_filtered(mark, cutoff_unix, IN_YEARS, years_json)
     }
 
-    /// Like `release_candidates`, applying any `Criteria` (days, years, included months, or excluded/kept months).
+    /// Like `release_candidates`, applying any `Criteria` (days, target size, media filter, years, or months).
     pub fn release_candidates_for(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64) -> Result<ReleaseCandidates> {
+        use crate::criteria::{Criteria as C, ReleaseMedia as M};
         let cutoff = criteria.cutoff(now);
+        let media_pred = |m: M| match m {
+            M::All => "1=1",
+            M::Videos => VIDEO_PRED_SQL,
+            M::Photos => PHOTO_PRED_SQL,
+        };
         match criteria {
-            crate::criteria::Criteria::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None),
-            crate::criteria::Criteria::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None),
-            crate::criteria::Criteria::Years(y) => self.release_candidates_in(mark, cutoff, Some(y)),
-            crate::criteria::Criteria::Months(m) => {
+            C::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None),
+            C::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None),
+            C::PhotosOnly(_) => self.release_candidates_filtered(mark, cutoff, PHOTOS_ONLY_SQL, None),
+            C::TargetBytes { bytes, largest_first, media } => {
+                let sql = match media {
+                    M::All => ALL_ELIGIBLE_SQL,
+                    M::Videos => VIDEOS_ONLY_SQL,
+                    M::Photos => PHOTOS_ONLY_SQL,
+                };
+                let mut rc = self.release_candidates_filtered(mark, cutoff, sql, None)?;
+                if *bytes == 0 {
+                    rc.candidates.clear();
+                    return Ok(rc);
+                }
+                let cand_bytes = |c: &Candidate| -> u64 { c.parts.iter().map(|p| p.size).sum() };
+                if *largest_first {
+                    rc.candidates.sort_by_key(|c| std::cmp::Reverse(cand_bytes(c)));
+                }
+                let mut acc = 0u64;
+                let mut take = 0usize;
+                for c in &rc.candidates {
+                    if acc >= *bytes {
+                        break;
+                    }
+                    acc += cand_bytes(c);
+                    take += 1;
+                }
+                rc.candidates.truncate(take);
+                Ok(rc)
+            }
+            C::Years(y) => self.release_candidates_in(mark, cutoff, Some(y)),
+            C::Months(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
                 self.release_candidates_filtered(mark, cutoff, IN_MONTHS, json)
             }
-            crate::criteria::Criteria::ExcludeMonths(m) => {
+            C::ExcludeMonths(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
                 self.release_candidates_filtered(mark, cutoff, NOT_IN_MONTHS, json)
+            }
+            C::PeriodMedia { months, keep, media } => {
+                let ym: Vec<String> = months.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
+                let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
+                let base_sql = if *keep { NOT_IN_MONTHS } else { IN_MONTHS };
+                let sql = format!("({base_sql} AND {})", media_pred(*media));
+                self.release_candidates_filtered(mark, cutoff, &sql, json)
             }
         }
     }
@@ -1194,5 +1239,36 @@ mod tests {
         assert_eq!(Registry::in_memory().unwrap().last_listing_assets().unwrap(), None);
         assert_eq!(r.last_listing_assets().unwrap(), Some(1));
         assert_eq!(r.errors(10).unwrap(), vec!["IMG_A1 (live): HTTP 503".to_string()]);
+    }
+
+    #[test]
+    fn target_bytes_and_media_candidates_match_selection() {
+        use crate::criteria::{select, Criteria, ReleaseMedia};
+        let mut r = Registry::in_memory().unwrap();
+        let mut mov = asset("V1", "PrimarySync", "2024-02-01T10:00:00-05:00", &[(Original, 800)]);
+        mov.parts[0].extension = "MOV".into();
+        let p_old = asset("P1", "PrimarySync", "2022-05-01T10:00:00-04:00", &[(Original, 100)]);
+        let p_mid = asset("P2", "PrimarySync", "2025-03-01T10:00:00-05:00", &[(Original, 300)]);
+        list_all(&mut r, &[mov, p_old, p_mid], 100);
+        for id in ["V1", "P1", "P2"] {
+            mark_copied(&mut r, id, Original);
+        }
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-07T00:00:00Z").unwrap().timestamp();
+        let inv = r.release_inventory().unwrap();
+
+        let c_largest = Criteria::TargetBytes { bytes: 750, largest_first: true, media: ReleaseMedia::All };
+        let rc = r.release_candidates_for(100, &c_largest, now).unwrap();
+        assert_eq!(rc.candidates.iter().map(|c| c.asset_id.as_str()).collect::<Vec<_>>(), vec!["V1"]);
+        assert_eq!(rc.candidates.len() as u64, select(&inv, &c_largest, now).items);
+
+        let c_oldest = Criteria::TargetBytes { bytes: 750, largest_first: false, media: ReleaseMedia::All };
+        let rc = r.release_candidates_for(100, &c_oldest, now).unwrap();
+        assert_eq!(rc.candidates.iter().map(|c| c.asset_id.as_str()).collect::<Vec<_>>(), vec!["P1", "V1"]);
+        assert_eq!(rc.candidates.len() as u64, select(&inv, &c_oldest, now).items);
+
+        let c_photos = Criteria::PhotosOnly(30);
+        let rc = r.release_candidates_for(100, &c_photos, now).unwrap();
+        assert_eq!(rc.candidates.iter().map(|c| c.asset_id.as_str()).collect::<Vec<_>>(), vec!["P1", "P2"]);
+        assert_eq!(rc.candidates.len() as u64, select(&inv, &c_photos, now).items);
     }
 }

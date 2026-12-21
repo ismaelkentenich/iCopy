@@ -60,6 +60,10 @@ mod demo {
             let plan = PlanSummary {
                 items: 11_029,
                 bytes: 74_700_000_000,
+                photos: 9_820,
+                photo_bytes: 31_200_000_000,
+                videos: 1_209,
+                video_bytes: 43_500_000_000,
                 from: Some(now - 11 * 365 * 86_400),
                 to: Some(now - 32 * 86_400),
                 reverified: 11_031,

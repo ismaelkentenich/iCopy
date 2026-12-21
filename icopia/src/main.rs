@@ -399,19 +399,63 @@ fn cmd_restore(args: &[String]) -> Result<()> {
 fn cmd_free(args: &[String]) -> Result<()> {
     let cfg = Config::load()?;
     let dest = dest_of(&cfg)?;
-    let criteria = match (
-        option(args, "--keep-periods", Some("--mantener")),
-        option(args, "--months", Some("--meses")),
-        option(args, "--years", Some("--anios")),
-        option(args, "--until-year", Some("--hasta-anio")),
-        option(args, "--days", Some("--dias")),
-    ) {
-        (Some(k), _, _, _, _) => Criteria::ExcludeMonths(icopia::criteria::parse_periods(k).map_err(|e| anyhow!("--keep-periods: {e}"))?),
-        (None, Some(m), _, _, _) => Criteria::Months(icopia::criteria::parse_periods(m).map_err(|e| anyhow!("--months: {e}"))?),
-        (None, None, Some(a), _, _) => Criteria::Years(icopia::criteria::parse_years(a).map_err(|e| anyhow!("--years: {e}"))?),
-        (None, None, None, Some(h), _) => Criteria::Years(icopia::criteria::until_year(h.trim().parse().context("--until-year: a year, e.g. 2025")?)),
-        (None, None, None, None, Some(d)) => Criteria::KeepDays(d.parse().context("--days must be a number")?),
-        (None, None, None, None, None) => Criteria::KeepDays(cfg.keep_days),
+    let videos_only = args.iter().any(|a| a == "--videos-only" || a == "--solo-videos");
+    let photos_only = args.iter().any(|a| a == "--photos-only" || a == "--solo-fotos");
+    let largest_first = args.iter().any(|a| a == "--largest-first" || a == "--mayores");
+    let media = if videos_only {
+        icopia::criteria::ReleaseMedia::Videos
+    } else if photos_only {
+        icopia::criteria::ReleaseMedia::Photos
+    } else {
+        icopia::criteria::ReleaseMedia::All
+    };
+    let criteria = if let Some(gb_str) = option(args, "--target-gb", Some("--meta-gb")) {
+        let gb: u64 = gb_str.parse().context("--target-gb must be a positive integer (e.g. 10)")?;
+        Criteria::TargetBytes {
+            bytes: gb.saturating_mul(1_000_000_000),
+            largest_first,
+            media,
+        }
+    } else {
+        match (
+            option(args, "--keep-periods", Some("--mantener")),
+            option(args, "--months", Some("--meses")),
+            option(args, "--years", Some("--anios")),
+            option(args, "--until-year", Some("--hasta-anio")),
+            option(args, "--days", Some("--dias")),
+        ) {
+            (Some(k), _, _, _, _) => {
+                let m = icopia::criteria::parse_periods(k).map_err(|e| anyhow!("--keep-periods: {e}"))?;
+                if media == icopia::criteria::ReleaseMedia::All {
+                    Criteria::ExcludeMonths(m)
+                } else {
+                    Criteria::PeriodMedia { months: m, keep: true, media }
+                }
+            }
+            (None, Some(m), _, _, _) => {
+                let m = icopia::criteria::parse_periods(m).map_err(|e| anyhow!("--months: {e}"))?;
+                if media == icopia::criteria::ReleaseMedia::All {
+                    Criteria::Months(m)
+                } else {
+                    Criteria::PeriodMedia { months: m, keep: false, media }
+                }
+            }
+            (None, None, Some(a), _, _) => Criteria::Years(icopia::criteria::parse_years(a).map_err(|e| anyhow!("--years: {e}"))?),
+            (None, None, None, Some(h), _) => Criteria::Years(icopia::criteria::until_year(h.trim().parse().context("--until-year: a year, e.g. 2025")?)),
+            (None, None, None, None, Some(d)) => {
+                let days = d.parse().context("--days must be a number")?;
+                match media {
+                    icopia::criteria::ReleaseMedia::Videos => Criteria::VideosOnly(days),
+                    icopia::criteria::ReleaseMedia::Photos => Criteria::PhotosOnly(days),
+                    icopia::criteria::ReleaseMedia::All => Criteria::KeepDays(days),
+                }
+            }
+            (None, None, None, None, None) => match media {
+                icopia::criteria::ReleaseMedia::Videos => Criteria::VideosOnly(cfg.keep_days),
+                icopia::criteria::ReleaseMedia::Photos => Criteria::PhotosOnly(cfg.keep_days),
+                icopia::criteria::ReleaseMedia::All => Criteria::KeepDays(cfg.keep_days),
+            },
+        }
     };
     let data_dir = dest.join(".icopia");
     let _lock = match lock::try_acquire(&data_dir)? {

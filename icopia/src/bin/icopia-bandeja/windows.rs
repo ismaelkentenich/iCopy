@@ -566,19 +566,34 @@ pub fn main() {
                     Some(Action::Release) => {
                         open_wizard(&mut wizard, ev_target, &release);
                     }
+                    Some(Action::ReleaseTogglePause) => {
+                        let next = !control.pause.load(Ordering::SeqCst);
+                        control.pause.store(next, Ordering::SeqCst);
+                        if let Some(a) = wizard.as_mut() {
+                            a.model.paused = next;
+                            a.refresh();
+                        }
+                        if let Some(r) = release.as_mut() {
+                            r.paused = next;
+                            p.set_release(Some(r.clone()));
+                        }
+                        p.refresh(&state);
+                    }
                     Some(Action::ReleasePreset(preset)) => {
+                        use icopia::criteria::ReleaseMedia;
                         open_wizard(&mut wizard, ev_target, &release);
                         if let Some(a) = wizard.as_mut() {
                             match preset {
-                                FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, false),
-                                FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, true),
+                                FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::All),
+                                FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, ReleaseMedia::Videos),
                                 FreePreset::DownloadedPeriods => {
                                     let periods = Config::load().ok().and_then(|c| c.parsed_backup_periods().ok()).flatten();
-                                    a.model.apply_preset(WizardMode::Years, 0, periods, false);
+                                    a.model.apply_preset(WizardMode::Years, 0, periods, ReleaseMedia::All);
                                 }
-                                FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, false),
-                                FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, false),
-                                FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, false),
+                                FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, ReleaseMedia::All),
+                                FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, ReleaseMedia::All),
+                                FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, ReleaseMedia::All),
+                                FreePreset::TargetGb { gb, largest_first } => a.model.apply_target_gb(gb, largest_first),
                             }
                             a.refresh();
                         }

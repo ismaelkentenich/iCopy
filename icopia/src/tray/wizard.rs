@@ -1,15 +1,15 @@
 //! "Free up iCloud space" wizard (no drawing): steps, selection, controls,
 //! screen layout, keyboard navigation, and the press-and-hold button. Drawn by `wizard_gdi`
 //! and hosted by the tray (`wizard_window`), which runs the work on the engine thread.
-use crate::criteria::{self, Criteria, InventoryRow, Selection, YearSummary, DAY_PRESETS};
+use crate::criteria::{self, Criteria, InventoryRow, ReleaseMedia, Selection, YearSummary, DAY_PRESETS, TARGET_GB_PRESETS};
 use crate::i18n::{t, T};
 use crate::release_progress::ReleaseProgress;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Window client area size at 96 dpi.
-pub const WIDTH: i32 = 560;
-pub const HEIGHT: i32 = 640;
+pub const WIDTH: i32 = 580;
+pub const HEIGHT: i32 = 668;
 pub const M: i32 = 28;
 pub const CONTENT_Y: i32 = 116;
 pub const FOOTER_Y: i32 = HEIGHT - 64;
@@ -40,6 +40,7 @@ impl Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Days,
+    Target,
     Years,
 }
 
@@ -57,6 +58,10 @@ pub enum PeriodAction {
 pub struct PlanSummary {
     pub items: u64,
     pub bytes: u64,
+    pub photos: u64,
+    pub photo_bytes: u64,
+    pub videos: u64,
+    pub video_bytes: u64,
     pub from: Option<i64>,
     pub to: Option<i64>,
     /// Candidates re-verified on disk (ready plus excluded).
@@ -132,7 +137,13 @@ pub enum Action {
 pub enum Control {
     DaysMode,
     Preset(usize),
+    TargetMode,
+    TargetPreset(usize),
+    TargetOrderOldest,
+    TargetOrderLargest,
     YearsMode,
+    SelectAllPeriods,
+    ClearPeriods,
     PeriodActionDelete,
     PeriodActionKeep,
     Year(i32),
@@ -140,6 +151,7 @@ pub enum Control {
     BackToYears,
     ToggleWholeYear(i32),
     Month(i32, u8),
+    MediaFilter(ReleaseMedia),
     ViewList,
     OpenFolder,
     Understood,
@@ -222,9 +234,12 @@ impl HoldButton {
 pub struct Wizard {
     pub step: Step,
     pub mode: Mode,
-    pub videos_only: bool,
+    pub media: ReleaseMedia,
     pub period_action: PeriodAction,
     pub preset: usize,
+    pub target_preset: usize,
+    pub target_custom_gb: Option<u64>,
+    pub target_largest_first: bool,
     pub chosen_years: BTreeSet<i32>,
     pub chosen_months: BTreeSet<(i32, u8)>,
     /// When `Some(year)`, shows the 12-month picker for that year.
@@ -244,6 +259,8 @@ pub struct Wizard {
     pub progress: Option<ReleaseProgress>,
     pub focus: Option<Control>,
     pub hover: Option<Control>,
+    /// Hovered completed step circle in the top step bar (`y < CONTENT_Y`).
+    pub hover_step: Option<Step>,
     /// Control pressed by mouse (click counts on release over the same control).
     pub pressed: Option<Control>,
 }
@@ -254,9 +271,12 @@ impl Wizard {
         let mut a = Wizard {
             step: Step::Choose,
             mode: Mode::Days,
-            videos_only: false,
+            media: ReleaseMedia::All,
             period_action: PeriodAction::Delete,
             preset: 0,
+            target_preset: 1, // 10 GB default
+            target_custom_gb: None,
+            target_largest_first: true,
             chosen_years: BTreeSet::new(),
             chosen_months: BTreeSet::new(),
             expanded_year: None,
@@ -274,6 +294,7 @@ impl Wizard {
             progress: None,
             focus: None,
             hover: None,
+            hover_step: None,
             pressed: None,
         };
         a.recalculate();
@@ -282,11 +303,24 @@ impl Wizard {
 
     /// Starts over with a fresh inventory (when reopening the wizard).
     pub fn reset(&mut self, inventory: Vec<InventoryRow>, now: i64) {
-        let (mode, period_action, preset, months) = (self.mode, self.period_action, self.preset, std::mem::take(&mut self.chosen_months));
+        let (mode, media, period_action, preset, target_preset, target_custom_gb, target_largest_first, months) = (
+            self.mode,
+            self.media,
+            self.period_action,
+            self.preset,
+            self.target_preset,
+            self.target_custom_gb,
+            self.target_largest_first,
+            std::mem::take(&mut self.chosen_months),
+        );
         *self = Wizard::new(inventory, now);
         self.mode = mode;
+        self.media = media;
         self.period_action = period_action;
         self.preset = preset;
+        self.target_preset = target_preset;
+        self.target_custom_gb = target_custom_gb;
+        self.target_largest_first = target_largest_first;
         self.chosen_months = months.into_iter().filter(|(y, _)| self.years.iter().any(|x| x.year == *y)).collect();
         self.sync_chosen_years();
         self.recalculate();
@@ -307,12 +341,12 @@ impl Wizard {
     }
 
     /// Pre-selects a mode/criteria before showing the wizard (e.g. from the Free up tab).
-    pub fn apply_preset(&mut self, mode: Mode, preset: usize, months: Option<BTreeSet<(i32, u8)>>, videos_only: bool) {
+    pub fn apply_preset(&mut self, mode: Mode, preset: usize, months: Option<BTreeSet<(i32, u8)>>, media: ReleaseMedia) {
         if self.busy() || self.step != Step::Choose {
             return;
         }
         self.mode = mode;
-        self.videos_only = videos_only;
+        self.media = media;
         self.preset = preset.min(DAY_PRESETS.len() - 1);
         self.expanded_year = None;
         if let Some(m) = months {
@@ -323,21 +357,63 @@ impl Wizard {
         self.recalculate();
     }
 
+    /// Pre-selects the target-GB mode (e.g. from a quick space-goal chip on the Free up tab).
+    pub fn apply_target_gb(&mut self, gb: u64, largest_first: bool) {
+        if self.busy() || self.step != Step::Choose {
+            return;
+        }
+        self.mode = Mode::Target;
+        self.media = ReleaseMedia::All;
+        self.target_largest_first = largest_first;
+        if let Some(idx) = TARGET_GB_PRESETS.iter().position(|&g| g == gb) {
+            self.target_preset = idx;
+            self.target_custom_gb = None;
+        } else {
+            self.target_custom_gb = Some(gb);
+        }
+        self.expanded_year = None;
+        self.recalculate();
+    }
+
+    pub fn active_target_gb(&self) -> u64 {
+        self.target_custom_gb.unwrap_or_else(|| TARGET_GB_PRESETS[self.target_preset.min(TARGET_GB_PRESETS.len() - 1)])
+    }
+
     pub fn criteria(&self) -> Criteria {
         match self.mode {
-            Mode::Days if self.videos_only => Criteria::VideosOnly(DAY_PRESETS[self.preset]),
-            Mode::Days => Criteria::KeepDays(DAY_PRESETS[self.preset]),
-            Mode::Years => match self.period_action {
-                PeriodAction::Keep => Criteria::ExcludeMonths(self.chosen_months.clone()),
-                PeriodAction::Delete => {
-                    let only_full_years = self.chosen_months.iter().all(|(y, _)| self.chosen_years.contains(y));
-                    if only_full_years {
-                        Criteria::Years(self.chosen_years.clone())
-                    } else {
-                        Criteria::Months(self.chosen_months.clone())
+            Mode::Days => {
+                let d = DAY_PRESETS[self.preset];
+                match self.media {
+                    ReleaseMedia::All => Criteria::KeepDays(d),
+                    ReleaseMedia::Videos => Criteria::VideosOnly(d),
+                    ReleaseMedia::Photos => Criteria::PhotosOnly(d),
+                }
+            }
+            Mode::Target => Criteria::TargetBytes {
+                bytes: self.active_target_gb().saturating_mul(1_000_000_000),
+                largest_first: self.target_largest_first,
+                media: self.media,
+            },
+            Mode::Years => {
+                if self.media != ReleaseMedia::All {
+                    return Criteria::PeriodMedia {
+                        months: self.chosen_months.clone(),
+                        keep: self.period_action == PeriodAction::Keep,
+                        media: self.media,
+                    };
+                }
+                match self.period_action {
+                    PeriodAction::Keep => Criteria::ExcludeMonths(self.chosen_months.clone()),
+                    PeriodAction::Delete => {
+                        let only_full_years = self.chosen_months.iter().all(|(y, _)| self.chosen_years.contains(y));
+                        if only_full_years {
+                            Criteria::Years(self.chosen_years.clone())
+                        } else {
+                            Criteria::Months(self.chosen_months.clone())
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -356,9 +432,57 @@ impl Wizard {
 
     // ---- Layout (96 dpi) ----
 
+    /// Completed step circle under `(x, y)` in the top step header (`y` around `64`), if navigable back.
+    pub fn step_nav_at(&self, x: f64, y: f64) -> Option<Step> {
+        if !(58.0..=90.0).contains(&y) || matches!(self.step, Step::Choose | Step::Running | Step::Result) {
+            return None;
+        }
+        if self.step == Step::Review && self.review == ReviewState::InProgress {
+            return None;
+        }
+        let usable = (WIDTH - 2 * M) as f64;
+        let seg = usable / Step::ALL.len() as f64;
+        for (i, &st) in Step::ALL.iter().enumerate() {
+            if st < self.step {
+                let x0 = M as f64 + i as f64 * seg;
+                if x >= x0 && x < x0 + seg {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn navigate_back_to(&mut self, target: Step) -> Option<Action> {
+        match (self.step, target) {
+            (Step::Confirm, Step::Review) => {
+                self.step = Step::Review;
+                self.focus = Some(Control::Primary);
+                None
+            }
+            (Step::Confirm | Step::Review, Step::Choose) if self.review != ReviewState::InProgress => {
+                self.step = Step::Choose;
+                self.focus = Some(Control::Primary);
+                Some(Action::Discard)
+            }
+            _ => None,
+        }
+    }
+
     /// Columns in the year grid: 3, or more if there are many years (at most 5 rows).
     fn year_columns(&self) -> i32 {
         ((self.years.len() as i32 + 4) / 5).clamp(3, 5)
+    }
+
+    pub fn media_filter_rect(&self, media: ReleaseMedia) -> Rect {
+        let i = match media {
+            ReleaseMedia::All => 0,
+            ReleaseMedia::Videos => 1,
+            ReleaseMedia::Photos => 2,
+        };
+        let (w, gap) = (64, 4);
+        let x0 = WIDTH - M - (3 * w + 2 * gap);
+        Rect::new(x0 + i * (w + gap), 118, w, 26)
     }
 
     pub fn year_rect(&self, i: usize) -> Rect {
@@ -366,7 +490,7 @@ impl Wizard {
         let width = WIDTH - 2 * M - 28;
         let w = (width - 8 * (cols - 1)) / cols;
         let (r, c) = (i as i32 / cols, i as i32 % cols);
-        Rect::new(M + 28 + c * (w + 8), 240 + r * 44, w, 40)
+        Rect::new(M + 28 + c * (w + 8), 258 + r * 40, w, 36)
     }
 
     pub fn year_check_rect(&self, i: usize) -> Rect {
@@ -385,12 +509,29 @@ impl Wizard {
         let width = WIDTH - 2 * M - 28;
         let w = (width - 8 * (cols - 1)) / cols;
         let (r, c) = (idx / cols, idx % cols);
-        Rect::new(M + 28 + c * (w + 8), 278 + r * 50, w, 44)
+        Rect::new(M + 28 + c * (w + 8), 292 + r * 48, w, 42)
     }
 
     pub fn preset_rect(&self, i: usize) -> Rect {
-        let w = 72;
-        Rect::new(M + 28 + i as i32 * (w + 8), 204, w, 30)
+        let w = 74;
+        Rect::new(M + 28 + i as i32 * (w + 8), 194, w, 28)
+    }
+
+    pub fn target_mode_rect(&self) -> Rect {
+        let y = if self.mode == Mode::Days { 232 } else { 194 };
+        let w = if self.mode == Mode::Target { WIDTH - 2 * M - 164 } else { WIDTH - 2 * M };
+        Rect::new(M, y, w, 26)
+    }
+
+    pub fn target_order_rect(&self, largest: bool) -> Rect {
+        let y = self.target_mode_rect().y;
+        let x = if largest { WIDTH - M - 76 } else { WIDTH - M - 156 };
+        Rect::new(x, y, 76, 26)
+    }
+
+    pub fn target_preset_rect(&self, i: usize) -> Rect {
+        let w = 84;
+        Rect::new(M + 28 + i as i32 * (w + 8), 226, w, 28)
     }
 
     /// Footer buttons: (secondary, primary).
@@ -402,35 +543,55 @@ impl Wizard {
         }
     }
 
-    /// "By years and months": below the days section if its options are visible; otherwise right underneath.
+    /// "By years and months": positioned cleanly below `DaysMode` and `TargetMode`.
     pub fn years_mode_rect(&self) -> Rect {
-        let w = if self.mode == Mode::Years { WIDTH - 2 * M - 168 } else { WIDTH - 2 * M };
-        Rect::new(M, if self.mode == Mode::Days { 246 } else { 204 }, w, 28)
+        let y = match self.mode {
+            Mode::Days | Mode::Target => 266,
+            Mode::Years => 226,
+        };
+        let w = if self.mode == Mode::Years { WIDTH - 2 * M - 292 } else { WIDTH - 2 * M };
+        Rect::new(M, y, w, 26)
+    }
+
+    pub fn select_all_periods_rect(&self) -> Rect {
+        Rect::new(WIDTH - M - 286, 226, 62, 26)
+    }
+
+    pub fn clear_periods_rect(&self) -> Rect {
+        Rect::new(WIDTH - M - 220, 226, 66, 26)
     }
 
     pub fn period_action_rect(&self, keep: bool) -> Rect {
-        let x = if keep { WIDTH - M - 78 } else { WIDTH - M - 160 };
-        Rect::new(x, 204, 78, 28)
+        let x = if keep { WIDTH - M - 72 } else { WIDTH - M - 148 };
+        Rect::new(x, 226, 72, 26)
     }
 
-    pub const HOLD_RECT: Rect = Rect::new(M, 324, WIDTH - 2 * M, 56);
+    pub const HOLD_RECT: Rect = Rect::new(M, 362, WIDTH - 2 * M, 56);
 
     /// Visible controls for the current step, in tab order, with their rectangles.
     pub fn controls(&self) -> Vec<(Control, Rect)> {
         let mut v = Vec::new();
         match self.step {
             Step::Choose => {
-                v.push((Control::DaysMode, Rect::new(M, 168, WIDTH - 2 * M, 28)));
+                v.push((Control::DaysMode, Rect::new(M, 162, WIDTH - 2 * M, 26)));
                 if self.mode == Mode::Days {
                     for i in 0..DAY_PRESETS.len() {
                         v.push((Control::Preset(i), self.preset_rect(i)));
                     }
                 }
+                v.push((Control::TargetMode, self.target_mode_rect()));
+                if self.mode == Mode::Target {
+                    for i in 0..TARGET_GB_PRESETS.len() {
+                        v.push((Control::TargetPreset(i), self.target_preset_rect(i)));
+                    }
+                    v.push((Control::TargetOrderOldest, self.target_order_rect(false)));
+                    v.push((Control::TargetOrderLargest, self.target_order_rect(true)));
+                }
                 v.push((Control::YearsMode, self.years_mode_rect()));
                 if self.mode == Mode::Years {
                     if let Some(y) = self.expanded_year {
-                        v.push((Control::BackToYears, Rect::new(M + 28, 240, 112, 28)));
-                        v.push((Control::ToggleWholeYear(y), Rect::new(WIDTH - M - 116, 240, 116, 28)));
+                        v.push((Control::BackToYears, Rect::new(M + 28, 258, 112, 28)));
+                        v.push((Control::ToggleWholeYear(y), Rect::new(WIDTH - M - 116, 258, 116, 28)));
                         for m in 1..=12u8 {
                             v.push((Control::Month(y, m), self.month_rect(m)));
                         }
@@ -440,20 +601,25 @@ impl Wizard {
                             v.push((Control::ExpandYear(a.year), self.year_expand_rect(i)));
                         }
                     }
+                    v.push((Control::SelectAllPeriods, self.select_all_periods_rect()));
+                    v.push((Control::ClearPeriods, self.clear_periods_rect()));
                     v.push((Control::PeriodActionDelete, self.period_action_rect(false)));
                     v.push((Control::PeriodActionKeep, self.period_action_rect(true)));
+                }
+                for media in [ReleaseMedia::All, ReleaseMedia::Videos, ReleaseMedia::Photos] {
+                    v.push((Control::MediaFilter(media), self.media_filter_rect(media)));
                 }
             }
             Step::Review => {
                 if let ReviewState::Ready(r) = &self.review {
                     if r.list.is_some() && r.items > 0 {
-                        v.push((Control::ViewList, Rect::new(M, 448, 140, 32)));
-                        v.push((Control::OpenFolder, Rect::new(M + 148, 448, 140, 32)));
+                        v.push((Control::ViewList, Rect::new(M, 476, 140, 32)));
+                        v.push((Control::OpenFolder, Rect::new(M + 148, 476, 140, 32)));
                     }
                 }
             }
             Step::Confirm => {
-                v.push((Control::Understood, Rect::new(M, 244, WIDTH - 2 * M, 44)));
+                v.push((Control::Understood, Rect::new(M, 308, WIDTH - 2 * M, 44)));
                 v.push((Control::Hold, Self::HOLD_RECT));
             }
             Step::Running => {
@@ -526,6 +692,8 @@ impl Wizard {
                     PeriodAction::Keep => slot.in_icloud > 0,
                 }
             }
+            Control::ClearPeriods => !self.chosen_months.is_empty(),
+            Control::SelectAllPeriods => !self.years.is_empty(),
             Control::Restore => !matches!(self.restore, RestoreState::InProgress),
             _ => true,
         }
@@ -535,9 +703,18 @@ impl Wizard {
     pub fn name(&self, c: Control) -> String {
         match c {
             Control::DaysMode => t(T::AsModoDias).into(),
+            Control::TargetMode => t(T::AsModoMeta).into(),
+            Control::TargetPreset(i) => format!("{} GB", TARGET_GB_PRESETS[i.min(TARGET_GB_PRESETS.len() - 1)]),
+            Control::TargetOrderOldest => t(T::AsOrdenAntiguos).into(),
+            Control::TargetOrderLargest => t(T::AsOrdenMayores).into(),
             Control::YearsMode => t(T::AsModoAnios).into(),
+            Control::SelectAllPeriods => t(T::AsMarcarTodos).into(),
+            Control::ClearPeriods => t(T::AsLimpiarSel).into(),
             Control::PeriodActionDelete => t(T::AsAccionBorrar).into(),
             Control::PeriodActionKeep => t(T::AsAccionConservar).into(),
+            Control::MediaFilter(ReleaseMedia::All) => t(T::AsFiltroTodo).into(),
+            Control::MediaFilter(ReleaseMedia::Videos) => t(T::AsFiltroVideos).into(),
+            Control::MediaFilter(ReleaseMedia::Photos) => t(T::AsFiltroFotos).into(),
             Control::Preset(i) => format!("{} {}", t(T::AsUltimos), preset_text(i)),
             Control::Year(a) => a.to_string(),
             Control::ExpandYear(a) => format!("{a} >"),
@@ -578,15 +755,60 @@ impl Wizard {
         }
         self.focus = Some(c);
         match (self.step, c) {
+            (_, Control::MediaFilter(m)) => {
+                self.media = m;
+                self.recalculate();
+            }
             (_, Control::DaysMode) => {
                 self.mode = Mode::Days;
-                self.videos_only = false;
                 self.expanded_year = None;
+                self.recalculate();
+            }
+            (_, Control::TargetMode) => {
+                self.mode = Mode::Target;
+                self.expanded_year = None;
+                self.recalculate();
+            }
+            (_, Control::TargetPreset(i)) => {
+                self.mode = Mode::Target;
+                self.target_preset = i.min(TARGET_GB_PRESETS.len() - 1);
+                self.target_custom_gb = None;
+                self.recalculate();
+            }
+            (_, Control::TargetOrderOldest) => {
+                self.mode = Mode::Target;
+                self.target_largest_first = false;
+                self.recalculate();
+            }
+            (_, Control::TargetOrderLargest) => {
+                self.mode = Mode::Target;
+                self.target_largest_first = true;
                 self.recalculate();
             }
             (_, Control::YearsMode) => {
                 self.mode = Mode::Years;
-                self.videos_only = false;
+                self.recalculate();
+            }
+            (_, Control::SelectAllPeriods) => {
+                self.mode = Mode::Years;
+                for y in &self.years {
+                    let eligible = match self.period_action {
+                        PeriodAction::Delete => y.items > 0,
+                        PeriodAction::Keep => y.in_icloud > 0,
+                    };
+                    if eligible {
+                        for m in 1..=12 {
+                            self.chosen_months.insert((y.year, m));
+                        }
+                    }
+                }
+                self.sync_chosen_years();
+                self.recalculate();
+            }
+            (_, Control::ClearPeriods) => {
+                self.mode = Mode::Years;
+                self.chosen_months.clear();
+                self.chosen_years.clear();
                 self.recalculate();
             }
             (_, Control::PeriodActionDelete) => {
@@ -775,8 +997,14 @@ impl Wizard {
                     self.focus = Some(Control::Year(self.years[j as usize].year));
                 }
             }
-            Some(Control::DaysMode) if dy > 0 => self.focus = Some(Control::YearsMode),
-            Some(Control::YearsMode) if dy < 0 => self.focus = Some(Control::DaysMode),
+            Some(Control::TargetPreset(i)) => {
+                let j = (i as i32 + dx + dy).clamp(0, TARGET_GB_PRESETS.len() as i32 - 1) as usize;
+                self.activate(Control::TargetPreset(j));
+            }
+            Some(Control::DaysMode) if dy > 0 => self.focus = Some(Control::TargetMode),
+            Some(Control::TargetMode) if dy < 0 => self.focus = Some(Control::DaysMode),
+            Some(Control::TargetMode) if dy > 0 => self.focus = Some(Control::YearsMode),
+            Some(Control::YearsMode) if dy < 0 => self.focus = Some(Control::TargetMode),
             _ => {}
         }
     }
@@ -989,5 +1217,40 @@ mod tests {
         }
         let last = a.year_rect(a.years.len() - 1);
         assert!(last.y + last.h <= 460, "year grid fits above summary: {last:?}");
+    }
+
+    #[test]
+    fn target_mode_media_filter_select_all_and_step_nav() {
+        let mut v_big = row_ym(2023, 5, 800);
+        v_big.is_video = true;
+        v_big.bytes = 6_000_000_000;
+        let mut p_old = row_ym(2021, 3, 1500);
+        p_old.bytes = 4_000_000_000;
+        let mut a = Wizard::new(vec![v_big, p_old], NOW);
+
+        a.apply_target_gb(5, true);
+        assert_eq!(a.mode, Mode::Target);
+        assert_eq!(a.selection().items, 1, "largest-first 5 GB picks the 6 GB video");
+
+        a.activate(Control::MediaFilter(ReleaseMedia::Photos));
+        assert_eq!(a.selection().items, 1);
+        assert_eq!(a.selection().photos, 1);
+
+        a.activate(Control::MediaFilter(ReleaseMedia::All));
+        a.activate(Control::YearsMode);
+        a.activate(Control::SelectAllPeriods);
+        assert_eq!(a.selection().items, 2);
+        a.activate(Control::ClearPeriods);
+        assert_eq!(a.selection().items, 0);
+
+        a.activate(Control::SelectAllPeriods);
+        let _ = a.activate(Control::Primary);
+        a.event(ReleaseEvent::Plan(PlanSummary { items: 2, bytes: 10_000_000_000, ..Default::default() }));
+        let _ = a.activate(Control::Primary);
+        assert_eq!(a.step, Step::Confirm);
+        assert_eq!(a.navigate_back_to(Step::Review), None);
+        assert_eq!(a.step, Step::Review);
+        assert_eq!(a.navigate_back_to(Step::Choose), Some(Action::Discard));
+        assert_eq!(a.step, Step::Choose);
     }
 }

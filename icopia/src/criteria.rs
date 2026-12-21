@@ -8,6 +8,32 @@ use std::collections::BTreeSet;
 pub const MIN_DAYS: u32 = 30;
 /// "Keep the last..." presets: 30 days, 3, 6 and 12 months, 2 and 3 years.
 pub const DAY_PRESETS: [u32; 6] = [30, 90, 180, 365, 730, 1095];
+/// Target space presets in gigabytes (`1_000_000_000` bytes each, matching `bytes_dec`).
+pub const TARGET_GB_PRESETS: [u64; 5] = [5, 10, 25, 50, 100];
+
+/// Returns `true` if `ext` is a video container extension.
+pub fn is_video_ext(ext: &str) -> bool {
+    matches!(ext.trim().to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v" | "avi" | "3gp" | "mkv")
+}
+
+/// Optional media-kind filter when freeing space in iCloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReleaseMedia {
+    #[default]
+    All,
+    Videos,
+    Photos,
+}
+
+impl ReleaseMedia {
+    pub fn matches(self, is_video: bool) -> bool {
+        match self {
+            ReleaseMedia::All => true,
+            ReleaseMedia::Videos => is_video,
+            ReleaseMedia::Photos => !is_video,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Criteria {
@@ -15,20 +41,39 @@ pub enum Criteria {
     KeepDays(u32),
     /// Free only verified videos older than N days (at least `MIN_DAYS` is enforced).
     VideosOnly(u32),
+    /// Free only verified photos older than N days (at least `MIN_DAYS` is enforced).
+    PhotosOnly(u32),
+    /// Free up to `bytes` of verified items (still keeping at least `MIN_DAYS`),
+    /// picking largest files first (`largest_first = true`) or oldest items first (`false`).
+    TargetBytes {
+        bytes: u64,
+        largest_first: bool,
+        media: ReleaseMedia,
+    },
     /// Free items captured in these years (never touching the last `MIN_DAYS` days).
     Years(BTreeSet<i32>),
     /// Free items captured in these `(year, month)` periods (never touching the last `MIN_DAYS` days).
     Months(BTreeSet<(i32, u8)>),
     /// Free everything EXCEPT items captured in these `(year, month)` periods (never touching the last `MIN_DAYS` days).
     ExcludeMonths(BTreeSet<(i32, u8)>),
+    /// Free or keep `(year, month)` periods filtered by media kind (never touching the last `MIN_DAYS` days).
+    PeriodMedia {
+        months: BTreeSet<(i32, u8)>,
+        keep: bool,
+        media: ReleaseMedia,
+    },
 }
 
 impl Criteria {
     /// Minimum days kept (never less than `MIN_DAYS`).
     pub fn days(&self) -> u32 {
         match self {
-            Criteria::KeepDays(d) | Criteria::VideosOnly(d) => (*d).max(MIN_DAYS),
-            Criteria::Years(_) | Criteria::Months(_) | Criteria::ExcludeMonths(_) => MIN_DAYS,
+            Criteria::KeepDays(d) | Criteria::VideosOnly(d) | Criteria::PhotosOnly(d) => (*d).max(MIN_DAYS),
+            Criteria::TargetBytes { .. }
+            | Criteria::Years(_)
+            | Criteria::Months(_)
+            | Criteria::ExcludeMonths(_)
+            | Criteria::PeriodMedia { .. } => MIN_DAYS,
         }
     }
 
@@ -41,7 +86,7 @@ impl Criteria {
     pub fn years(&self) -> Option<&BTreeSet<i32>> {
         match self {
             Criteria::Years(a) => Some(a),
-            Criteria::KeepDays(_) | Criteria::VideosOnly(_) | Criteria::Months(_) | Criteria::ExcludeMonths(_) => None,
+            _ => None,
         }
     }
 
@@ -49,7 +94,13 @@ impl Criteria {
         match self {
             Criteria::Years(a) => a.is_empty(),
             Criteria::Months(m) => m.is_empty(),
-            Criteria::KeepDays(_) | Criteria::VideosOnly(_) | Criteria::ExcludeMonths(_) => false,
+            Criteria::PeriodMedia { months, keep: false, .. } => months.is_empty(),
+            Criteria::TargetBytes { bytes, .. } => *bytes == 0,
+            Criteria::KeepDays(_)
+            | Criteria::VideosOnly(_)
+            | Criteria::PhotosOnly(_)
+            | Criteria::ExcludeMonths(_)
+            | Criteria::PeriodMedia { keep: true, .. } => false,
         }
     }
 }
@@ -236,36 +287,69 @@ fn exclusion(f: &InventoryRow, cutoff: i64) -> Option<fn(&mut Selection) -> &mut
 pub fn select(inventory: &[InventoryRow], c: &Criteria, now: i64) -> Selection {
     let cutoff = c.cutoff(now);
     let mut s = Selection::default();
+    let mut eligible: Vec<&InventoryRow> = Vec::new();
     for f in inventory {
         let in_range = match c {
             Criteria::Years(a) => a.contains(&f.year),
             Criteria::Months(m) => m.contains(&(f.year, f.month)),
             Criteria::ExcludeMonths(keep) => f.date_unix < cutoff && !keep.contains(&(f.year, f.month)),
+            Criteria::PeriodMedia { months, keep, media } => {
+                media.matches(f.is_video)
+                    && if *keep {
+                        f.date_unix < cutoff && !months.contains(&(f.year, f.month))
+                    } else {
+                        months.contains(&(f.year, f.month))
+                    }
+            }
             Criteria::VideosOnly(_) => f.date_unix < cutoff && f.is_video,
+            Criteria::PhotosOnly(_) => f.date_unix < cutoff && !f.is_video,
             Criteria::KeepDays(_) => f.date_unix < cutoff,
+            Criteria::TargetBytes { media, .. } => f.date_unix < cutoff && media.matches(f.is_video),
         };
         if !in_range {
             continue;
         }
         match exclusion(f, cutoff) {
             Some(field) => *field(&mut s) += 1,
-            None => {
-                s.items += 1;
-                s.bytes += f.bytes;
-                if f.is_video {
-                    s.videos += 1;
-                    s.video_bytes += f.bytes;
-                } else {
-                    s.photos += 1;
-                    s.photo_bytes += f.bytes;
-                }
-                s.atypical += u64::from(f.atypical);
-                s.from = Some(s.from.map_or(f.date_unix, |d| d.min(f.date_unix)));
-                s.to = Some(s.to.map_or(f.date_unix, |h| h.max(f.date_unix)));
+            None => eligible.push(f),
+        }
+    }
+    if let Criteria::TargetBytes { bytes: target, largest_first, .. } = c {
+        if *target == 0 {
+            return s;
+        }
+        if *largest_first {
+            eligible.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.date_unix.cmp(&b.date_unix)));
+        } else {
+            eligible.sort_by(|a, b| a.date_unix.cmp(&b.date_unix).then_with(|| b.bytes.cmp(&a.bytes)));
+        }
+        for f in eligible {
+            if s.bytes >= *target {
+                break;
             }
+            add_selected(&mut s, f);
+        }
+    } else {
+        for f in eligible {
+            add_selected(&mut s, f);
         }
     }
     s
+}
+
+fn add_selected(s: &mut Selection, f: &InventoryRow) {
+    s.items += 1;
+    s.bytes += f.bytes;
+    if f.is_video {
+        s.videos += 1;
+        s.video_bytes += f.bytes;
+    } else {
+        s.photos += 1;
+        s.photo_bytes += f.bytes;
+    }
+    s.atypical += u64::from(f.atypical);
+    s.from = Some(s.from.map_or(f.date_unix, |d| d.min(f.date_unix)));
+    s.to = Some(s.to.map_or(f.date_unix, |h| h.max(f.date_unix)));
 }
 
 /// Releasable summary per capture year (for "by years" checkboxes), newest to oldest.
@@ -462,5 +546,50 @@ mod tests {
 
         let vids = select(&inv, &Criteria::VideosOnly(0), NOW);
         assert_eq!((vids.items, vids.bytes, vids.videos, vids.photos), (1, 500, 1, 0), "only old video freed; recent video protected");
+
+        let photos = select(&inv, &Criteria::PhotosOnly(0), NOW);
+        assert_eq!((photos.items, photos.bytes, photos.videos, photos.photos), (1, 10, 0, 1), "only old photo freed");
+    }
+
+    #[test]
+    fn target_bytes_oldest_and_largest_first_respect_safety() {
+        let mut old_small = row_ym(2020, 1, 2000);
+        old_small.bytes = 100;
+        let mut mid_huge_video = row_ym(2023, 6, 900);
+        mid_huge_video.bytes = 800;
+        mid_huge_video.is_video = true;
+        let mut newer_med = row_ym(2025, 3, 300);
+        newer_med.bytes = 300;
+        let mut recent_giant = row_ym(2026, 12, 5);
+        recent_giant.bytes = 5_000;
+        recent_giant.is_video = true;
+        let mut old_added_recently = row_ym(2019, 4, 2500);
+        old_added_recently.bytes = 4_000;
+        old_added_recently.added_unix = Some(NOW - 5 * DAY);
+        let inv = [newer_med, old_small, mid_huge_video, recent_giant, old_added_recently];
+
+        // Largest first aiming for 750 bytes -> picks mid_huge_video (800 bytes), never recent_giant or old_added_recently.
+        let s_lg = select(
+            &inv,
+            &Criteria::TargetBytes { bytes: 750, largest_first: true, media: ReleaseMedia::All },
+            NOW,
+        );
+        assert_eq!((s_lg.items, s_lg.bytes, s_lg.videos, s_lg.recent), (1, 800, 1, 1));
+
+        // Oldest first aiming for 750 bytes -> picks old_small (100) + mid_huge_video (800) = 900 bytes.
+        let s_old = select(
+            &inv,
+            &Criteria::TargetBytes { bytes: 750, largest_first: false, media: ReleaseMedia::All },
+            NOW,
+        );
+        assert_eq!((s_old.items, s_old.bytes), (2, 900));
+
+        // Photos only target -> ignores videos completely.
+        let s_ph = select(
+            &inv,
+            &Criteria::TargetBytes { bytes: 1_000, largest_first: true, media: ReleaseMedia::Photos },
+            NOW,
+        );
+        assert_eq!((s_ph.items, s_ph.bytes, s_ph.photos, s_ph.videos), (2, 400, 2, 0));
     }
 }

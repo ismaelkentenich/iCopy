@@ -61,6 +61,8 @@ pub enum Action {
     OpenFolder,
     /// Open the "Free up iCloud space" wizard.
     Release,
+    /// Toggle pause/resume on an active background iCloud deletion directly from the Free up tab.
+    ReleaseTogglePause,
     /// Open the "Free up iCloud space" wizard pre-configured with a preset from the Free up tab.
     ReleasePreset(FreePreset),
     /// Restore a past deletion session from iCloud's "Recently Deleted".
@@ -136,8 +138,13 @@ fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported:
 
 fn load_free_space_view() -> FreeSpaceView {
     let cfg = Config::load().unwrap_or_default();
+    let active_account = cfg.apple_id.clone();
     let Some(dest) = cfg.account_dest() else {
-        return FreeSpaceView::default();
+        return FreeSpaceView {
+            active_account,
+            quick_largest_first: true,
+            ..FreeSpaceView::default()
+        };
     };
     let data_dir = dest.join(".icopia");
     let has_deleted_csv = data_dir.join("borrados.csv").exists();
@@ -145,13 +152,22 @@ fn load_free_space_view() -> FreeSpaceView {
     let (inv, recent_deletions) = if db.exists() {
         crate::registry::Registry::open_readonly(&db)
             .ok()
-            .map(|r| (r.release_inventory().unwrap_or_default(), r.delete_sessions(2).unwrap_or_default()))
+            .map(|r| {
+                (
+                    r.release_inventory().unwrap_or_default(),
+                    r.delete_sessions(panel_gdi::MAX_FREE_HISTORY).unwrap_or_default(),
+                )
+            })
             .unwrap_or_default()
     } else {
         (Vec::new(), Vec::new())
     };
     let now = chrono::Utc::now().timestamp();
+    let total_items = inv.len() as u64;
+    let total_bytes: u64 = inv.iter().map(|r| r.bytes).sum();
     let all = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now);
+    let protected_items = total_items.saturating_sub(all.items);
+    let protected_bytes = total_bytes.saturating_sub(all.bytes);
     let k6m = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(180), now);
     let k1y = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(365), now);
     let (periods_spec, periods_items, periods_bytes) = match cfg.parsed_backup_periods() {
@@ -162,12 +178,15 @@ fn load_free_space_view() -> FreeSpaceView {
         _ => (None, 0, 0),
     };
     FreeSpaceView {
+        active_account,
         all_items: all.items,
         all_bytes: all.bytes,
         photos_count: all.photos,
         photos_bytes: all.photo_bytes,
         videos_count: all.videos,
         videos_bytes: all.video_bytes,
+        protected_items,
+        protected_bytes,
         periods_spec,
         periods_items,
         periods_bytes,
@@ -175,10 +194,14 @@ fn load_free_space_view() -> FreeSpaceView {
         keep_6m_bytes: k6m.bytes,
         keep_1y_items: k1y.items,
         keep_1y_bytes: k1y.bytes,
+        quick_largest_first: true,
         has_deleted_csv,
         recent_deletions,
         confirm_restore: None,
         verifying: None,
+        active_release: None,
+        release_can_pause: false,
+        release_paused: false,
         scroll: 0,
     }
 }
@@ -527,19 +550,32 @@ impl Panel {
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
     /// release bar moves).
     pub fn interval(&self, state: &UiState) -> Duration {
-        if self.tab != Tab::Backup {
-            return Duration::from_secs(1);
-        }
         let animate_release = self
             .release
             .as_ref()
             .and_then(|p| release_view(p, chrono::Utc::now().timestamp()))
             .is_some_and(|v| v.fraction.is_none());
+        if self.tab == Tab::FreeSpace {
+            return if animate_release { Duration::from_millis(50) } else { Duration::from_secs(1) };
+        }
+        if self.tab != Tab::Backup {
+            return Duration::from_secs(1);
+        }
         if indicator(state).pulses() || animate_release {
             Duration::from_millis(50)
         } else {
             Duration::from_secs(1)
         }
+    }
+
+    fn sync_free_release_fields(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.free.active_release = self.release.as_ref().and_then(|p| release_view(p, now));
+        self.free.release_can_pause = self
+            .release
+            .as_ref()
+            .is_some_and(|p| p.phase == crate::release_progress::ReleasePhase::Deleting && !p.cancelled);
+        self.free.release_paused = self.release.as_ref().is_some_and(|p| p.paused);
     }
 
     /// Repaints the content and blits it to the screen.
@@ -550,13 +586,12 @@ impl Panel {
                 Tab::FreeSpace => {
                     let prev_confirm = self.free.confirm_restore;
                     let prev_scroll = self.free.scroll;
+                    let prev_largest = self.free.quick_largest_first;
                     self.free = load_free_space_view();
+                    self.free.quick_largest_first = prev_largest;
                     self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
-                    let max_f = panel_gdi::free_max_scroll(
-                        self.free.presets().len(),
-                        self.free.recent_deletions.len(),
-                        self.logical_h,
-                    );
+                    self.sync_free_release_fields();
+                    let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                     self.free.scroll = prev_scroll.clamp(0, max_f);
                     self.free.verifying = match state.phase {
                         Phase::Verifying { done, total } => Some((done, total)),
@@ -669,11 +704,7 @@ impl Panel {
     fn clamp_scrolls(&mut self) {
         let max_s = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
         self.settings.scroll = self.settings.scroll.clamp(0, max_s);
-        let max_f = panel_gdi::free_max_scroll(
-            self.free.presets().len(),
-            self.free.recent_deletions.len(),
-            self.logical_h,
-        );
+        let max_f = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
         self.free.scroll = self.free.scroll.clamp(0, max_f);
         let max_l = self.logs.lines.len().saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
         self.logs.scroll = self.logs.scroll.min(max_l);
@@ -701,11 +732,7 @@ impl Panel {
                 changed
             }
             Tab::FreeSpace => {
-                let max_sc = panel_gdi::free_max_scroll(
-                    self.free.presets().len(),
-                    self.free.recent_deletions.len(),
-                    self.logical_h,
-                );
+                let max_sc = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                 let next = (ratio * max_sc as f64).round() as i32;
                 let changed = next != self.free.scroll;
                 self.free.scroll = next;
@@ -745,11 +772,7 @@ impl Panel {
                 changed
             }
             Tab::FreeSpace => {
-                let max_sc = panel_gdi::free_max_scroll(
-                    self.free.presets().len(),
-                    self.free.recent_deletions.len(),
-                    self.logical_h,
-                );
+                let max_sc = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                 if max_sc <= 0 {
                     return false;
                 }
@@ -916,11 +939,7 @@ impl Panel {
                     _ => 0.0,
                 };
                 if dy != 0.0 {
-                    let max_sc = panel_gdi::free_max_scroll(
-                        self.free.presets().len(),
-                        self.free.recent_deletions.len(),
-                        self.logical_h,
-                    );
+                    let max_sc = panel_gdi::free_max_scroll_for(&self.free, self.logical_h);
                     let next = (self.free.scroll - dy.round() as i32).clamp(0, max_sc);
                     if next != self.free.scroll {
                         self.free.scroll = next;
@@ -986,7 +1005,10 @@ impl Panel {
                             if tab == Tab::Accounts {
                                 self.reload_accounts();
                             } else if tab == Tab::FreeSpace {
+                                let prev_largest = self.free.quick_largest_first;
                                 self.free = load_free_space_view();
+                                self.free.quick_largest_first = prev_largest;
+                                self.sync_free_release_fields();
                             } else if tab == Tab::Settings {
                                 self.reload_settings();
                             } else if tab == Tab::Logs {
@@ -1240,7 +1262,24 @@ impl Panel {
                     }
                     Hit::BackupButton(Button::Pause) => return Some(Action::Primary(primary_action(state))),
                     Hit::BackupButton(Button::Folder) | Hit::HelpOpenFolder => return Some(Action::OpenFolder),
-                    Hit::BackupButton(Button::Release) => return Some(Action::Release),
+                    Hit::BackupButton(Button::Release) | Hit::BackupReleaseCard | Hit::FreeActiveOpen => return Some(Action::Release),
+                    Hit::FreeActivePause => return Some(Action::ReleaseTogglePause),
+                    Hit::FreeQuickGoal(gb) => {
+                        return Some(Action::ReleasePreset(FreePreset::TargetGb {
+                            gb,
+                            largest_first: self.free.quick_largest_first,
+                        }));
+                    }
+                    Hit::FreeQuickOrder => {
+                        self.free.quick_largest_first = !self.free.quick_largest_first;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::FreeOpenIcloud => {
+                        let _ = std::process::Command::new("explorer").arg("https://www.icloud.com/photos/").spawn();
+                        return None;
+                    }
                     Hit::AddAccount => return Some(Action::AddAccount),
                     Hit::SignInActive => return Some(Action::Primary(PrimaryAction::SignIn)),
                     Hit::LogoutActive => return Some(Action::Logout),

@@ -246,10 +246,12 @@ impl WizardWindow {
                 if h != self.model.hover {
                     self.model.hover = h;
                 }
+                self.model.hover_step = self.model.step_nav_at(self.cursor.0, self.cursor.1);
                 None
             }
             WindowEvent::CursorLeft { .. } => {
                 self.model.hover = None;
+                self.model.hover_step = None;
                 if self.hold_key.is_none() {
                     self.model.release_hold();
                 }
@@ -273,6 +275,18 @@ impl WizardWindow {
                         None
                     }
                     Some(c) if Some(c) == released => self.activate(c),
+                    None => {
+                        if let Some(target_step) = self.model.step_nav_at(self.cursor.0, self.cursor.1) {
+                            let prev = self.model.step;
+                            let act = self.model.navigate_back_to(target_step);
+                            if self.model.step != prev {
+                                self.update_title();
+                            }
+                            act
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 }
             }

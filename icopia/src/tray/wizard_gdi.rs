@@ -1,10 +1,10 @@
 //! Drawing of the "Free up iCloud space" wizard in the same style as the panel:
 //! hand-painted anti-aliased shapes and GDI text. Used by the window and `examples/asistente_demo`.
-use crate::criteria::{self, Selection, DAY_PRESETS};
-use crate::i18n::{idioma, mes_anio, miles, t, tf, Idioma, T};
+use crate::criteria::{self, Selection, DAY_PRESETS, TARGET_GB_PRESETS};
+use crate::i18n::{decimal1, idioma, mes_anio, miles, t, tf, Idioma, T};
 use crate::tray::panel::{bytes_dec, release_view, ReleaseTone, ReleaseView};
 use crate::tray::panel_gdi::{text, text_width, wrapped_text, Align, Canvas, Font, Palette, Rgb, DARK, LIGHT};
-use crate::tray::wizard::{preset_text, Control, Mode, PeriodAction, Rect, RestoreState, ReviewState, Step, Wizard, CONTENT_Y, FOOTER_Y, HEIGHT, M, WIDTH};
+use crate::tray::wizard::{preset_text, Control, HoldButton, Mode, PeriodAction, Rect, RestoreState, ReviewState, Step, Wizard, CONTENT_Y, FOOTER_Y, M, WIDTH};
 
 /// Glyphs from "Segoe MDL2 Assets".
 const CHECK: &str = "\u{E73E}";
@@ -66,8 +66,9 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
         .collect();
     for (i, step) in Step::ALL.iter().enumerate() {
         let cx = xs[i];
+        let step_hov = a.hover_step == Some(*step);
         let (bg, border) = if *step < a.step {
-            (p.green, p.green)
+            (if step_hov { p.accent_btn } else { p.green }, if step_hov { p.accent } else { p.green })
         } else if *step == a.step {
             (p.accent_btn, p.accent_btn)
         } else {
@@ -83,7 +84,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
     if let Some((c, r)) = buttons.iter().find(|(c, _)| a.focus == Some(*c)) {
         let (x, y, ww, hh) = er(*r);
         let radius = match c {
-            Control::Preset(_) => hh / 2.0,
+            Control::Preset(_) | Control::TargetPreset(_) | Control::MediaFilter(_) => hh / 2.0,
             Control::Hold => e(8),
             Control::Primary | Control::Secondary | Control::ViewList | Control::OpenFolder | Control::HideToTray | Control::ViewDeleted | Control::Restore | Control::OpenIcloudPhotos => e(4),
             _ => e(6),
@@ -120,13 +121,15 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
     };
     let summary_rows = plan_rows(a);
     match a.step {
-        Step::Choose => card(l, 470, 98),
+        Step::Choose => card(l, 484, 104),
         Step::Review => match &a.review {
             ReviewState::InProgress => bar(l, 234, progress_view.as_ref().and_then(|v| v.fraction), p.amber),
-            ReviewState::Ready(_) => card(l, 216, 16 + 26 * summary_rows.len() as i32),
+            ReviewState::Ready(_) => card(l, 216, 16 + 25 * summary_rows.len() as i32),
             ReviewState::Error(_) => {}
         },
         Step::Confirm => {
+            // 3-point safety guarantee card.
+            card(l, 210, 86);
             let r = Wizard::HOLD_RECT;
             let active = a.enabled(Control::Hold);
             let (x, y, ww, hh) = er(r);
@@ -178,14 +181,47 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 l.box_fill(x, y, ww, hh, hh / 2.0, border, 1.0);
                 l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, hh / 2.0 - 1.0, bg, 1.0);
             }
-            Control::DaysMode | Control::YearsMode => {
-                let chosen = (*c == Control::DaysMode) == (a.mode == Mode::Days);
+            Control::TargetPreset(i) => {
+                let chosen = a.target_custom_gb.is_none() && a.target_preset == *i;
+                let (bg, border) = if chosen {
+                    (p.accent_btn, p.accent_btn)
+                } else {
+                    (if hover { p.btn_hover } else { p.btn }, p.btn_border)
+                };
+                l.box_fill(x, y, ww, hh, hh / 2.0, border, 1.0);
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, hh / 2.0 - 1.0, bg, 1.0);
+            }
+            Control::MediaFilter(m) => {
+                let chosen = a.media == *m;
+                let (bg, border) = if chosen {
+                    (p.accent_btn, p.accent_btn)
+                } else {
+                    (if hover { p.btn_hover } else { p.btn }, p.btn_border)
+                };
+                l.box_fill(x, y, ww, hh, hh / 2.0, border, 1.0);
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, hh / 2.0 - 1.0, bg, 1.0);
+            }
+            Control::DaysMode | Control::TargetMode | Control::YearsMode => {
+                let chosen = matches!(
+                    (c, a.mode),
+                    (Control::DaysMode, Mode::Days) | (Control::TargetMode, Mode::Target) | (Control::YearsMode, Mode::Years)
+                );
                 let (cx, cy, d) = (x, y + (hh - e(18)) / 2.0, e(18));
                 l.box_fill(cx, cy, d, d, d / 2.0, if chosen { p.accent_btn } else { p.secondary }, 1.0);
                 l.box_fill(cx + e(2), cy + e(2), d - e(4), d - e(4), d / 2.0 - e(2), p.bg, 1.0);
                 if chosen {
                     l.box_fill(cx + e(5), cy + e(5), d - e(10), d - e(10), d / 2.0 - e(5), p.accent_btn, 1.0);
                 }
+            }
+            Control::TargetOrderOldest | Control::TargetOrderLargest => {
+                let chosen = (*c == Control::TargetOrderLargest) == a.target_largest_first;
+                let (bg, border) = if chosen {
+                    (p.accent_btn, p.accent_btn)
+                } else {
+                    (if hover { p.btn_hover } else { p.btn }, p.btn_border)
+                };
+                l.box_fill(x, y, ww, hh, e(5), border, 1.0);
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(4), bg, 1.0);
             }
             Control::PeriodActionDelete | Control::PeriodActionKeep => {
                 let chosen = (*c == Control::PeriodActionKeep) == (a.period_action == PeriodAction::Keep);
@@ -196,6 +232,11 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 };
                 l.box_fill(x, y, ww, hh, e(5), border, 1.0);
                 l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(4), bg, 1.0);
+            }
+            Control::SelectAllPeriods | Control::ClearPeriods => {
+                let bg = if hover && active { p.btn_hover } else { p.btn };
+                l.box_fill(x, y, ww, hh, e(5), p.btn_border, if active { 1.0 } else { 0.5 });
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(4), bg, if active { 1.0 } else { 0.5 });
             }
             Control::Year(year) => {
                 let sel_count = a.selected_months_in_year(*year);
@@ -258,14 +299,22 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
     let s = a.selection();
     match a.step {
         Step::Choose => {
-            wrapped_text(dc, &f.norm, t(T::AsElegirSub), p.secondary, (x0, e(CONTENT_Y), usable_w, e(40)));
-            text(dc, &f.semi, t(T::AsModoDias), p.text, (x0 + e(28), e(168), usable_w, e(28)), Align::Left);
-            text(dc, &f.semi, t(T::AsModoAnios), p.text, (x0 + e(28), e(a.years_mode_rect().y), e(a.years_mode_rect().w - 28), e(28)), Align::Left);
+            wrapped_text(dc, &f.norm, t(T::AsElegirSub), p.secondary, (x0, e(CONTENT_Y), usable_w - e(212), e(42)));
+            text(dc, &f.semi, t(T::AsModoDias), p.text, (x0 + e(28), e(162), usable_w - e(28), e(26)), Align::Left);
+            let tm_r = a.target_mode_rect();
+            let tm_lbl = if let Some(custom) = a.target_custom_gb.filter(|_| a.mode == Mode::Target) {
+                format!("{} ({custom} GB)", t(T::AsModoMeta))
+            } else {
+                t(T::AsModoMeta).to_string()
+            };
+            text(dc, &f.semi, &tm_lbl, p.text, (x0 + e(28), e(tm_r.y), e(tm_r.w - 28), e(26)), Align::Left);
+            let ym_r = a.years_mode_rect();
+            text(dc, &f.semi, t(T::AsModoAnios), p.text, (x0 + e(28), e(ym_r.y), e(ym_r.w - 28), e(26)), Align::Left);
             if let Some(y) = a.expanded_year {
-                text(dc, &f.h, &y.to_string(), p.text, (x0 + e(148), e(240), usable_w - e(272), e(28)), Align::Center);
+                text(dc, &f.h, &y.to_string(), p.text, (x0 + e(148), e(258), usable_w - e(272), e(28)), Align::Center);
             }
             if a.mode == Mode::Years && a.years.is_empty() || a.inventory.is_empty() {
-                wrapped_text(dc, &f.norm, t(T::AsSinInventario), p.secondary, (x0 + e(28), e(a.years_mode_rect().y + 36), usable_w - e(28), e(40)));
+                wrapped_text(dc, &f.norm, t(T::AsSinInventario), p.secondary, (x0 + e(28), e(ym_r.y + 34), usable_w - e(28), e(40)));
             }
             // Summary card.
             let (tx, tw) = (x0 + e(16), usable_w - e(32));
@@ -274,7 +323,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             } else {
                 (t(T::AsNadaSeleccionado).to_string(), p.secondary)
             };
-            text(dc, &f.h, &line1, color1, (tx, e(480), tw, e(24)), Align::Left);
+            text(dc, &f.h, &line1, color1, (tx, e(492), tw, e(24)), Align::Left);
             let mut line2 = if s.items > 0 && (s.photos > 0 || s.videos > 0) {
                 tf(
                     T::LibTabDesglose,
@@ -297,20 +346,20 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 }
                 line2.push_str(&tf(T::AsAtipicos, &[("n", &miles(s.atypical))]));
             }
-            text(dc, &f.sm, &line2, p.secondary, (tx, e(504), tw, e(18)), Align::Left);
+            text(dc, &f.sm, &line2, p.secondary, (tx, e(518), tw, e(18)), Align::Left);
             let excl = exclusions(s);
             if excl.is_empty() && s.items > 0 {
-                text(dc, &f.icon_sm, CHECK, p.green, (tx, e(527), e(16), e(18)), Align::Left);
-                text(dc, &f.sm, t(T::AsTodoCopiado), p.secondary, (tx + e(20), e(526), tw - e(20), e(18)), Align::Left);
+                text(dc, &f.icon_sm, CHECK, p.green, (tx, e(543), e(16), e(18)), Align::Left);
+                text(dc, &f.sm, t(T::AsTodoCopiado), p.secondary, (tx + e(20), e(542), tw - e(20), e(18)), Align::Left);
             }
             if !excl.is_empty() {
                 let label = t(T::AsNoSeTocan);
                 let label_w = text_width(dc, &f.sm, label) + e(8);
-                text(dc, &f.sm, label, p.secondary, (tx, e(526), label_w, e(18)), Align::Left);
+                text(dc, &f.sm, label, p.secondary, (tx, e(542), label_w, e(18)), Align::Left);
                 let col = (tw - label_w) / 2.0;
                 for (i, x) in excl.iter().enumerate() {
                     let (row, column) = (i / 2, i % 2);
-                    text(dc, &f.sm, &format!("• {x}"), p.text, (tx + label_w + col * column as f32, e(526 + 18 * row as i32), col - e(6), e(18)), Align::Left);
+                    text(dc, &f.sm, &format!("• {x}"), p.text, (tx + label_w + col * column as f32, e(542 + 18 * row as i32), col - e(6), e(18)), Align::Left);
                 }
             }
         }
@@ -330,17 +379,17 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                     }
                 }
                 for (i, (icon, row_text, tone)) in summary_rows.iter().enumerate() {
-                    let y = e(224 + 26 * i as i32);
+                    let y = e(224 + 25 * i as i32);
                     let color = match tone {
                         Tone::Good => p.green,
                         Tone::Warn => p.orange,
                         Tone::Normal => p.secondary,
                     };
                     if let Some(ic) = icon {
-                        text(dc, &f.icon, ic, color, (x0 + e(16), y, e(20), e(26)), Align::Left);
+                        text(dc, &f.icon, ic, color, (x0 + e(16), y, e(20), e(25)), Align::Left);
                     }
                     let c = if *tone == Tone::Normal { p.text } else { color };
-                    text(dc, &f.norm, row_text, c, (x0 + e(42), y, usable_w - e(58), e(26)), Align::Left);
+                    text(dc, &f.norm, row_text, c, (x0 + e(42), y, usable_w - e(58), e(25)), Align::Left);
                 }
             }
             ReviewState::Error(m) => {
@@ -354,13 +403,24 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 _ => 0,
             };
             let b = bytes_dec(a.plan_bytes());
-            text(dc, &f.title, &tf(T::AsConfirmarTit, &[("b", &b)]), p.text, (x0, e(124), usable_w, e(30)), Align::Left);
-            wrapped_text(dc, &f.norm, &tf(T::AsConfirmarTexto, &[("n", &miles(n))]), p.secondary, (x0, e(164), usable_w, e(64)));
-            wrapped_text(dc, &f.norm, t(T::AsEntiendo), p.text, (x0 + e(32), e(246), usable_w - e(32), e(44)));
+            text(dc, &f.title, &tf(T::AsConfirmarTit, &[("b", &b)]), p.text, (x0, e(120), usable_w, e(30)), Align::Left);
+            wrapped_text(dc, &f.norm, &tf(T::AsConfirmarTexto, &[("n", &miles(n))]), p.secondary, (x0, e(156), usable_w, e(50)));
+            for (idx, seg_key) in [T::AsSeg1, T::AsSeg2, T::AsSeg3].iter().enumerate() {
+                let sy = e(218 + idx as i32 * 25);
+                text(dc, &f.icon_sm, CHECK, p.green, (x0 + e(14), sy + e(2), e(16), e(20)), Align::Left);
+                text(dc, &f.sm, t(*seg_key), p.text, (x0 + e(34), sy, usable_w - e(46), e(22)), Align::Left);
+            }
+            wrapped_text(dc, &f.norm, t(T::AsEntiendo), p.text, (x0 + e(32), e(310), usable_w - e(32), e(44)));
             let r = Wizard::HOLD_RECT;
             let active = a.enabled(Control::Hold);
             let color = if active { [255, 255, 255] } else { p.secondary };
-            text(dc, &f.h, &tf(T::AsMantener, &[("b", &b)]), color, er(r), Align::Center);
+            let hold_lbl = if a.hold.is_pressed() {
+                let rem = ((1.0 - a.hold.progress(t_sec)) * HoldButton::DURATION).max(0.1);
+                tf(T::AsManteniendo, &[("s", &decimal1(rem))])
+            } else {
+                tf(T::AsMantener, &[("b", &b)])
+            };
+            text(dc, &f.h, &hold_lbl, color, er(r), Align::Center);
             let help = if active { t(T::AsMantenerAyuda) } else { t(T::AsMantenerMarca) };
             text(dc, &f.sm, help, p.secondary, (x0, e(r.y + r.h + 10), usable_w, e(18)), Align::Center);
         }
@@ -444,10 +504,29 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 let color = if a.preset == *i { [255, 255, 255] } else { p.text };
                 text(dc, &f.norm, preset_text(*i), color, (x, y, ww, hh), Align::Center);
             }
+            Control::TargetPreset(i) => {
+                let chosen = a.target_custom_gb.is_none() && a.target_preset == *i;
+                let color = if chosen { [255, 255, 255] } else { p.text };
+                text(dc, &f.norm, &a.name(*c), color, (x, y, ww, hh), Align::Center);
+            }
+            Control::MediaFilter(m) => {
+                let chosen = a.media == *m;
+                let color = if chosen { [255, 255, 255] } else { p.text };
+                text(dc, if chosen { &f.semi_sm } else { &f.sm }, &a.name(*c), color, (x, y, ww, hh), Align::Center);
+            }
+            Control::TargetOrderOldest | Control::TargetOrderLargest => {
+                let chosen = (*c == Control::TargetOrderLargest) == a.target_largest_first;
+                let color = if chosen { p.accent_text } else { p.text };
+                text(dc, if chosen { &f.semi_sm } else { &f.sm }, &a.name(*c), color, (x, y, ww, hh), Align::Center);
+            }
             Control::PeriodActionDelete | Control::PeriodActionKeep => {
                 let chosen = (*c == Control::PeriodActionKeep) == (a.period_action == PeriodAction::Keep);
                 let color = if chosen { p.accent_text } else { p.text };
                 text(dc, if chosen { &f.semi_sm } else { &f.sm }, &a.name(*c), color, (x, y, ww, hh), Align::Center);
+            }
+            Control::SelectAllPeriods | Control::ClearPeriods => {
+                let color = if active { p.text } else { p.secondary };
+                text(dc, &f.sm, &a.name(*c), color, (x, y, ww, hh), Align::Center);
             }
             Control::Year(year) => {
                 let data = a.years.iter().find(|x| x.year == *year);
@@ -497,7 +576,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             _ => {}
         }
     }
-    let _ = DAY_PRESETS;
+    let _ = (DAY_PRESETS, TARGET_GB_PRESETS);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +592,21 @@ fn plan_rows(a: &Wizard) -> Vec<(Option<&'static str>, String, Tone)> {
     let mut v = Vec::new();
     if r.items > 0 {
         v.push((Some(CHECK), tf(T::AsReverificados, &[("n", &miles(r.items))]), Tone::Good));
+        if r.photos > 0 || r.videos > 0 {
+            v.push((
+                None,
+                tf(
+                    T::LibTabDesglose,
+                    &[
+                        ("p", &miles(r.photos)),
+                        ("pb", &bytes_dec(r.photo_bytes)),
+                        ("v", &miles(r.videos)),
+                        ("vb", &bytes_dec(r.video_bytes)),
+                    ],
+                ),
+                Tone::Normal,
+            ));
+        }
     }
     if !r.top_years.is_empty() {
         let parts: Vec<String> = r.top_years.iter().map(|(y, _, b)| format!("{y} ({})", bytes_dec(*b))).collect();
@@ -615,5 +709,5 @@ fn checkbox(l: &mut Canvas, p: &Palette, x: f32, y: f32, side: f32, checked: boo
 
 /// Canvas size in pixels for a given scale.
 pub fn size(scale: f32) -> (i32, i32) {
-    ((WIDTH as f32 * scale).round() as i32, (HEIGHT as f32 * scale).round() as i32)
+    ((WIDTH as f32 * scale).round() as i32, (crate::tray::wizard::HEIGHT as f32 * scale).round() as i32)
 }
