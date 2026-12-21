@@ -1,13 +1,15 @@
-//! Textos de la interfaz en español e inglés, y formato de números y fechas según el idioma.
-//! El idioma sale de `ICOPIA_IDIOMA` (`es`/`en`) o del idioma de Windows; si no es español, inglés.
+//! UI strings in Spanish, English, and Portuguese (PT-BR), plus locale-aware number and date formatting.
+//! Language comes from `ICOPIA_IDIOMA` (`es`/`en`/`pt`), `Config.language`, or the OS UI language.
 use std::cell::Cell;
 use std::fmt::Display;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Idioma {
     Es,
     En,
+    Pt,
 }
 
 impl Idioma {
@@ -15,18 +17,41 @@ impl Idioma {
         match s.trim().to_lowercase().get(..2) {
             Some("es") => Some(Idioma::Es),
             Some("en") => Some(Idioma::En),
+            Some("pt") => Some(Idioma::Pt),
             _ => None,
         }
     }
 
-    /// LANGID de Windows: idioma principal 0x0A = español.
-    pub fn desde_langid(id: u16) -> Idioma {
-        if id & 0x3FF == 0x0A {
-            Idioma::Es
-        } else {
-            Idioma::En
+    pub fn codigo(self) -> &'static str {
+        match self {
+            Idioma::Es => "es",
+            Idioma::En => "en",
+            Idioma::Pt => "pt",
         }
     }
+
+    /// Windows LANGID: primary language 0x0A = Spanish, 0x16 = Portuguese.
+    pub fn desde_langid(id: u16) -> Idioma {
+        match id & 0x3FF {
+            0x0A => Idioma::Es,
+            0x16 => Idioma::Pt,
+            _ => Idioma::En,
+        }
+    }
+}
+
+/// Process-wide language override set from `Config.language` (0=Auto, 1=Es, 2=En, 3=Pt).
+static OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets (or clears) the runtime UI language override so changing Settings applies immediately.
+pub fn set_override(i: Option<Idioma>) {
+    let v = match i {
+        None => 0,
+        Some(Idioma::Es) => 1,
+        Some(Idioma::En) => 2,
+        Some(Idioma::Pt) => 3,
+    };
+    OVERRIDE.store(v, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -39,13 +64,13 @@ extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
 }
 
-/// Idioma de la interfaz del sistema.
+/// System UI language.
 #[cfg(windows)]
 fn idioma_del_sistema() -> Idioma {
     Idioma::desde_langid(unsafe { GetUserDefaultUILanguage() })
 }
 
-/// macOS y otros: el primer idioma preferido (p. ej. "es-ES"); si no se sabe, inglés.
+/// macOS and others: first preferred language (e.g. "es-ES", "pt-BR"); if unknown, English.
 #[cfg(not(windows))]
 fn idioma_del_sistema() -> Idioma {
     sys_locale::get_locale().and_then(|l| Idioma::desde_codigo(&l)).unwrap_or(Idioma::En)
@@ -55,7 +80,7 @@ fn detectar() -> Idioma {
     if let Some(i) = std::env::var("ICOPIA_IDIOMA").ok().and_then(|s| Idioma::desde_codigo(&s)) {
         return i;
     }
-    // Las pruebas de la biblioteca se escriben en español, sea cual sea el idioma de la máquina.
+    // Library unit tests are written in Spanish, regardless of the machine's locale.
     if cfg!(test) {
         return Idioma::Es;
     }
@@ -64,10 +89,18 @@ fn detectar() -> Idioma {
 
 pub fn idioma() -> Idioma {
     static GLOBAL: OnceLock<Idioma> = OnceLock::new();
-    FORZADO.with(|f| f.get()).unwrap_or_else(|| *GLOBAL.get_or_init(detectar))
+    if let Some(i) = FORZADO.with(|f| f.get()) {
+        return i;
+    }
+    match OVERRIDE.load(Ordering::Relaxed) {
+        1 => Idioma::Es,
+        2 => Idioma::En,
+        3 => Idioma::Pt,
+        _ => *GLOBAL.get_or_init(detectar),
+    }
 }
 
-/// Ejecuta `f` con otro idioma en este hilo (para pruebas y capturas).
+/// Runs `f` with another language on this thread (for tests and screenshots).
 pub fn con_idioma<R>(i: Idioma, f: impl FnOnce() -> R) -> R {
     let antes = FORZADO.with(|c| c.replace(Some(i)));
     let r = f();
@@ -77,7 +110,7 @@ pub fn con_idioma<R>(i: Idioma, f: impl FnOnce() -> R) -> R {
 
 macro_rules! textos {
     ($($clave:ident => $es:expr, $en:expr;)*) => {
-        /// Clave de un texto de la interfaz.
+        /// UI string key.
         #[allow(non_camel_case_types)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum T { $($clave),* }
@@ -88,18 +121,172 @@ macro_rules! textos {
             pub fn en(self, i: Idioma) -> &'static str {
                 match (self, i) {
                     $((T::$clave, Idioma::Es) => $es, (T::$clave, Idioma::En) => $en,)*
+                    (k, Idioma::Pt) => pt_text(k).unwrap_or_else(|| k.en(Idioma::En)),
                 }
             }
         }
     };
 }
 
-/// Texto en el idioma actual.
+fn pt_text(k: T) -> Option<&'static str> {
+    Some(match k {
+        T::IndVivo => "Ao vivo",
+        T::IndAlDia => "Em dia",
+        T::IndEspera => "Aguardando",
+        T::IndPausa => "Pausado",
+        T::IndSesion => "Entrar",
+        T::IndAtencion => "Atenção",
+        T::IndError => "Erro",
+        T::BotPausar => "Pausar",
+        T::BotReanudar => "Retomar",
+        T::BotRevisar => "Verificar agora",
+        T::BotSesion => "Entrar",
+        T::BotCarpeta => "Abrir pasta",
+        T::BotLiberar => "Liberar espaço",
+        T::FilaAhora => "Agora",
+        T::FilaListado => "Última leitura do iCloud",
+        T::FilaErrores => "Erros",
+        T::TabCopia => "Backup",
+        T::TabCuentas => "Contas",
+        T::TabLiberar => "Liberar",
+        T::TabAjustes => "Ajustes",
+        T::TabLogs => "Logs",
+        T::TabAyuda => "Ajuda",
+        T::CuentasTitulo => "Contas do iCloud",
+        T::CuentasSub => "Cada conta salva suas fotos e registro em sua própria pasta.",
+        T::CuentasVacio => "Nenhuma conta salva. Clique em “Adicionar conta” para começar.",
+        T::CuentasActiva => "Ativa",
+        T::CuentasUsar => "Usar",
+        T::CuentasDestino => "Pasta base",
+        T::CuentasSinDestino => "Não configurada",
+        T::BotAnadirCuenta => "Adicionar conta",
+        T::BotIniciarSesion => "Entrar",
+        T::BotCerrarSesion => "Sair",
+        T::BotCambiarDestino => "Mudar pasta…",
+        T::CuentasSyncTodas => "Sincronizar todas",
+        T::LibTabTitulo => "Liberar espaço no iCloud",
+        T::LibTabSub => "Libera espaço apagando do iCloud apenas fotos já copiadas e verificadas neste PC.",
+        T::LibTabListo => "Pronto para liberar agora",
+        T::LibTabListoCifras => "{n} itens verificados · {b}",
+        T::LibTabNada => "Nenhum arquivo pronto para liberar ainda (aguarde o backup ou os 30 dias).",
+        T::LibTabOptDescargado => "Tudo que foi baixado",
+        T::LibTabOptDescargadoSub => "Apaga do iCloud tudo já verificado neste PC (mantém últimos 30 dias)",
+        T::LibTabOptVideos => "Vídeos grandes primeiro",
+        T::LibTabOptVideosSub => "Libera somente vídeos já verificados no PC (recupera espaço rápido)",
+        T::LibTabDesglose => "{p} fotos ({pb}) · {v} vídeos ({vb})",
+        T::LibTabDiasRestantes => "Restam {d}d",
+        T::LibTabVerifInline => "Verificando cópia local: {p}% ({d} de {t})",
+        T::AsLote => "Lote",
+        T::AsLoteVal => "{cur} de {tot}",
+        T::AsVelocidad => "Velocidade",
+        T::AsRestante => "Tempo restante",
+        T::AsLiberadoHastaAhora => "Liberado até agora",
+        T::AsApplePausaBanner => "A Apple limitou temporariamente a velocidade — retomando automaticamente em {d}. Você pode continuar em segundo plano.",
+        T::AsSegundoPlano => "Continuar em 2º plano",
+        T::AsAbrirIcloud => "Abrir iCloud Fotos",
+        T::AsTopPeriodos => "Maiores períodos: {s}",
+        T::LibTabOptPeriodos => "Somente períodos baixados",
+        T::LibTabOptPeriodosSub => "Libera apenas os períodos configurados em Ajustes ({p})",
+        T::LibTabOpt6Meses => "Manter últimos 6 meses",
+        T::LibTabOpt6MesesSub => "Libera tudo anterior a 6 meses já verificado no PC",
+        T::LibTabOpt1Anio => "Manter último ano",
+        T::LibTabOpt1AnioSub => "Libera tudo anterior a 1 ano já verificado no PC",
+        T::LibTabOptPersonal => "Escolher anos e meses…",
+        T::LibTabOptPersonalSub => "Escolha manualmente quais anos/meses apagar ou manter no iCloud",
+        T::LibTabSeguridad => "Seguro: re-verifica no disco antes de apagar · nunca apaga do PC · mantém últimos 30 dias e Fototeca Compartilhada.",
+        T::LibTabAbrirAsistente => "Abrir assistente…",
+        T::LibTabVerificar => "Verificar cópia",
+        T::LibTabVerificarOtra => "Verificar pasta…",
+        T::LibTabBorrados => "Ver borrados.csv",
+        T::LibTabHistorial => "Exclusões recentes (restauráveis em 30 dias)",
+        T::LibTabRestaurar => "Restaurar",
+        T::LibTabRestaurarConf => "Confirmar?",
+        T::AjustesTitulo => "Configurações",
+        T::AjustesSub => "Escolha como e o que você quer sincronizar localmente.",
+        T::AjustesAutoCheck => "Verificação automática",
+        T::AjustesAuto => "Automático",
+        T::AjustesManual => "Manual",
+        T::AjustesIntervalo => "Intervalo de verificação",
+        T::AjustesAutoSave => "Download local",
+        T::AjustesAutoSaveOn => "Automático",
+        T::AjustesAutoSaveOff => "Somente manual",
+        T::AjustesConcurrencia => "Downloads paralelos",
+        T::AjustesAlcance => "O que salvar neste PC",
+        T::AjustesTodo => "Salvar tudo",
+        T::AjustesPeriodos => "Períodos",
+        T::AjustesPeriodosPlaceholder => "Ex: 2026, 2025-11, 2025-12 ou 2024-01..2024-06",
+        T::AjustesPeriodosOk => "{n} mês(es) selecionados para salvar localmente",
+        T::AjustesRapidoEsteAnio => "+ Este ano",
+        T::AjustesRapidoAnioAnt => "+ Ano ant.",
+        T::AjustesRapido3Meses => "+ 3 meses",
+        T::AjustesRapidoLimpiar => "Limpar",
+        T::AjustesPeriodosSinCheck => "Verifique a conta para listar os anos e meses disponíveis no iCloud.",
+        T::AjustesBotComprobar => "Verificar iCloud",
+        T::AjustesPeriodosDisponibles => "Períodos detectados (clique no ano para marcar, › para meses):",
+        T::AjustesPeriodosMesesDe => "Meses disponíveis em {y}:",
+        T::AjustesFiltroMedia => "Tipo de mídia",
+        T::AjustesMediaTodos => "Tudo",
+        T::AjustesMediaFotos => "Só fotos",
+        T::AjustesMediaVideos => "Só vídeos",
+        T::AjustesMediaSinLive => "Sem Live MOV",
+        T::AjustesReservaDisco => "Reserva mínima de disco",
+        T::AjustesHorasSilencio => "Horário silencioso",
+        T::AjustesVerifPeriodica => "Verificação periódica",
+        T::AjustesAlertaLiberar => "Alerta de espaço liberável",
+        T::AjustesNotificaciones => "Notificações",
+        T::AjustesNotifTodas => "Todas",
+        T::AjustesNotifErrores => "Só erros",
+        T::AjustesNotifNo => "Desligadas",
+        T::AjustesServidor => "Servidor iCloud",
+        T::AjustesIdioma => "Idioma",
+        T::AjustesIdiomaAuto => "Automático",
+        T::AjustesInicioWin => "Iniciar com o Windows",
+        T::AjustesActAuto => "Atualizações automáticas",
+        T::AjustesSi => "Ativado",
+        T::AjustesNo => "Desativado",
+        T::BotGuardarAjustes => "Salvar e aplicar",
+        T::BotAjustesGuardados => "Salvo!",
+        T::BotRestablecer => "Restaurar padrões",
+        T::LogsTitulo => "Logs de processos",
+        T::LogsFuenteApp => "App",
+        T::LogsFuentePuente => "iCloud",
+        T::LogsVacio => "Ainda não há logs registrados.",
+        T::LogsSinArchivo => "Sem arquivo de log ainda",
+        T::BotActualizar => "Atualizar",
+        T::BotCopiarLogs => "Copiar",
+        T::BotLogsCopiados => "Copiado!",
+        T::BotExportarDiag => "Exportar .zip",
+        T::BotDiagExportado => "Exportado!",
+        T::BotLimpiarLogs => "Limpar",
+        T::AyudaTitulo => "Sobre o iCopy",
+        T::AyudaComoTitulo => "Como usar",
+        T::MenuAbrirApp => "Abrir iCopy",
+        T::MenuCopiar => "Copiar agora",
+        T::MenuPausar => "Pausar",
+        T::MenuReanudar => "Retomar",
+        T::MenuVerificar => "Verificar tudo",
+        T::MenuVerificarCarpeta => "Verificar outra pasta…",
+        T::DlgVerificarCarpeta => "iCopy: escolha a pasta com as cópias para verificar",
+        T::MenuLiberar => "Liberar espaço no iCloud…",
+        T::MenuAbrir => "Abrir pasta de fotos",
+        T::MenuDestino => "Mudar destino…",
+        T::MenuSesion => "Entrar no iCloud…",
+        T::MenuAnadirCuenta => "Adicionar outra conta…",
+        T::MenuCerrarSesion => "Sair do iCloud",
+        T::MenuAuto => "Iniciar com o Windows",
+        T::MenuBuscarAct => "Buscar atualizações",
+        T::MenuActAuto => "Atualizar automaticamente",
+        T::MenuSalir => "Sair",
+        _ => return None,
+    })
+}
+
+/// String in the current language.
 pub fn t(c: T) -> &'static str {
     c.en(idioma())
 }
 
-/// Texto con huecos `{nombre}` rellenados.
+/// String with `{name}` placeholders filled in.
 pub fn tf(c: T, args: &[(&str, &dyn Display)]) -> String {
     let mut s = t(c).to_string();
     for (k, v) in args {
@@ -108,9 +295,9 @@ pub fn tf(c: T, args: &[(&str, &dyn Display)]) -> String {
     s
 }
 
-/// 12430 → "12.430" (español) o "12,430" (inglés).
+/// 12430 -> "12.430" (Spanish/Portuguese) or "12,430" (English).
 pub fn miles(n: u64) -> String {
-    let sep = if idioma() == Idioma::Es { '.' } else { ',' };
+    let sep = if idioma() == Idioma::En { ',' } else { '.' };
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -122,28 +309,34 @@ pub fn miles(n: u64) -> String {
     out
 }
 
-/// Número con un decimal: "16,1" (español) o "16.1" (inglés).
+/// Number with one decimal place: "16,1" (Spanish/Portuguese) or "16.1" (English).
 pub fn decimal1(x: f64) -> String {
     let s = format!("{x:.1}");
-    if idioma() == Idioma::Es {
-        s.replace('.', ",")
-    } else {
+    if idioma() == Idioma::En {
         s
+    } else {
+        s.replace('.', ",")
     }
 }
 
-/// Mes abreviado y año de una fecha unix (hora local): "mar 2019" / "Mar 2019".
+/// Abbreviated month and year of a unix timestamp (local time): "mar 2019" / "Mar 2019".
 pub fn mes_anio(unix: i64) -> String {
     use chrono::Datelike;
     const ES: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"];
     const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const PT: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
     let f = chrono::DateTime::from_timestamp(unix, 0).unwrap_or_default().with_timezone(&chrono::Local);
     let m = f.month0() as usize;
-    format!("{} {}", if idioma() == Idioma::Es { ES[m] } else { EN[m] }, f.year())
+    let name = match idioma() {
+        Idioma::Es => ES[m],
+        Idioma::En => EN[m],
+        Idioma::Pt => PT[m],
+    };
+    format!("{name} {}", f.year())
 }
 
 textos! {
-    // Panel: cabecera y botones
+    // Panel: header and buttons
     IndVivo => "En vivo", "Live";
     IndAlDia => "Al día", "Up to date";
     IndEspera => "En espera", "Waiting";
@@ -160,7 +353,7 @@ textos! {
     FilaAhora => "Ahora", "Now";
     FilaListado => "Último listado de iCloud", "Last iCloud scan";
     FilaErrores => "Errores", "Errors";
-    // Duraciones
+    // Durations
     MenosDeUnMin => "menos de 1 min", "less than 1 min";
     DurMin => "~{m} min", "~{m} min";
     DurH => "~{h} h", "~{h} h";
@@ -175,7 +368,7 @@ textos! {
     HaceDias => "hace {n} días", "{n} days ago";
     ParBytes => "{a} de {b} {u}", "{a} of {b} {u}";
     Ritmo => "~{n} elementos/min", "~{n} items/min";
-    // Panel: títulos
+    // Panel: titles
     TitRenovando => "Renovando enlaces de iCloud…", "Renewing iCloud links…";
     TitRevisando => "Revisando iCloud…", "Checking iCloud…";
     TitRenovandoN => "Renovando enlaces de iCloud… ({n} vistos)", "Renewing iCloud links… ({n} seen)";
@@ -223,7 +416,7 @@ textos! {
     UltimaRonda => "{v} (última ronda)", "{v} (last round)";
     SinDescargas => "sin descargas recientes", "no recent downloads";
     Nunca => "nunca", "never";
-    // Panel: liberar espacio
+    // Panel: free up space
     LibTitulo => "Liberando espacio en iCloud", "Freeing up iCloud space";
     LibTituloHecho => "Espacio liberado en iCloud", "iCloud space freed up";
     LibTituloProblema => "No se terminó de liberar espacio", "Freeing up space didn't finish";
@@ -261,7 +454,7 @@ textos! {
     TipBorrando => "Liberando iCloud: {h} de {t} borrados ({p} %){eta}", "Freeing iCloud: {h} of {t} deleted ({p} %){eta}";
     TipEsperaApple => "Liberando iCloud: Apple pidió esperar ({h} de {t})", "Freeing iCloud: Apple asked to wait ({h} of {t})";
     TipEnPausa => "Liberando iCloud: en pausa ({h} de {t})", "Freeing iCloud: paused ({h} of {t})";
-    // Estado (menú y tooltip)
+    // Status (menu and tooltip)
     EstAlDia => "Al día — {p}", "Up to date — {p}";
     EstEspera => "En espera — {p}", "Waiting — {p}";
     EstCopiando => "Copiando {h} de {t}…{pct}", "Copying {h} of {t}…{pct}";
@@ -275,16 +468,143 @@ textos! {
     EstError => "Error: {m}", "Error: {m}";
     EstNada => "nada copiado aún", "nothing copied yet";
     EstArchivos => "{v} de {t} archivos ({p}%)", "{v} of {t} files ({p}%)";
-    // Menú del icono
+    // Tray icon menu
+    MenuAbrirApp => "Abrir iCopy", "Open iCopy";
     MenuIniciando => "icopia — iniciando…", "icopia — starting…";
     MenuCopiar => "Copiar ahora", "Copy now";
     MenuPausar => "Pausar", "Pause";
     MenuReanudar => "Reanudar", "Resume";
     MenuVerificar => "Verificar todo", "Verify everything";
+    MenuVerificarCarpeta => "Verificar otra carpeta…", "Verify another folder…";
+    DlgVerificarCarpeta => "iCopy: elige la carpeta con las copias a verificar", "iCopy: choose the folder with copies to verify";
     MenuLiberar => "Liberar espacio en iCloud…", "Free up iCloud space…";
     MenuAbrir => "Abrir carpeta de fotos", "Open photos folder";
     MenuDestino => "Cambiar destino…", "Change destination…";
     MenuSesion => "Iniciar sesión en iCloud…", "Sign in to iCloud…";
+    MenuAnadirCuenta => "Añadir otra cuenta de iCloud…", "Add another iCloud account…";
+    MenuCerrarSesion => "Cerrar sesión de iCloud", "Sign out of iCloud";
+    // Main window tabs, Accounts, Free up, Settings, Logs, and Help
+    TabCopia => "Copia", "Backup";
+    TabCuentas => "Cuentas", "Accounts";
+    TabLiberar => "Liberar", "Free up";
+    TabAjustes => "Ajustes", "Settings";
+    TabLogs => "Logs", "Logs";
+    TabAyuda => "Ayuda", "Help";
+    LibTabTitulo => "Liberar espacio en iCloud", "Free up iCloud space";
+    LibTabSub => "Libera espacio borrando de iCloud solo fotos ya copiadas y verificadas en este PC.", "Free up iCloud storage by deleting only photos already copied and verified on this PC.";
+    LibTabListo => "Listo para liberar ahora", "Ready to free up now";
+    LibTabListoCifras => "{n} elementos verificados · {b}", "{n} verified items · {b}";
+    LibTabNada => "No hay archivos listos para liberar todavía (espera al primer backup o a que pasen 30 días).", "No files ready to free up yet (wait for backup to complete or 30 days to pass).";
+    LibTabOptDescargado => "Todo lo descargado", "Everything downloaded";
+    LibTabOptDescargadoSub => "Borra de iCloud todo lo verificado en este PC (conserva últimos 30 días)", "Delete all PC-verified items from iCloud (keeps last 30 days)";
+    LibTabOptVideos => "Vídeos grandes primero", "Videos only (quick space)";
+    LibTabOptVideosSub => "Libera solo vídeos ya verificados en este PC (recupera espacio rápido)", "Free only PC-verified videos from iCloud (reclaims space fast)";
+    LibTabDesglose => "{p} fotos ({pb}) · {v} vídeos ({vb})", "{p} photos ({pb}) · {v} videos ({vb})";
+    LibTabDiasRestantes => "Quedan {d}d", "{d}d left";
+    LibTabVerifInline => "Verificando copia local: {p}% ({d} de {t})", "Verifying local copy: {p}% ({d} of {t})";
+    AsLote => "Lote", "Batch";
+    AsLoteVal => "{cur} de {tot}", "{cur} of {tot}";
+    AsVelocidad => "Velocidad", "Speed";
+    AsRestante => "Tiempo restante", "Time left";
+    AsLiberadoHastaAhora => "Liberado hasta ahora", "Freed so far";
+    AsApplePausaBanner => "Apple pidió una pausa temporal — reanudando automáticamente en {d}. Puedes continuar en segundo plano.", "Apple asked for a brief pause — resuming automatically in {d}. Safe to continue in background.";
+    AsSegundoPlano => "Seguir en 2.º plano", "Continue in background";
+    AsAbrirIcloud => "Abrir iCloud Fotos", "Open iCloud Photos";
+    AsTopPeriodos => "Mayores periodos: {s}", "Largest periods: {s}";
+    LibTabOptPeriodos => "Solo los periodos descargados", "Downloaded periods only";
+    LibTabOptPeriodosSub => "Libera únicamente los periodos configurados en Ajustes ({p})", "Free only the periods configured in Settings ({p})";
+    LibTabOpt6Meses => "Conservar últimos 6 meses", "Keep last 6 months";
+    LibTabOpt6MesesSub => "Libera todo lo anterior a 6 meses que ya está verificado en el PC", "Free everything older than 6 months already verified on PC";
+    LibTabOpt1Anio => "Conservar último año", "Keep last 1 year";
+    LibTabOpt1AnioSub => "Libera todo lo anterior a 1 año que ya está verificado en el PC", "Free everything older than 1 year already verified on PC";
+    LibTabOptPersonal => "Elegir años y meses…", "Choose years & months…";
+    LibTabOptPersonalSub => "Elige manualmente qué años/meses borrar o conservar en iCloud", "Manually pick which years/months to delete or keep in iCloud";
+    LibTabSeguridad => "Seguro: re-verifica en disco antes de borrar · nunca borra del PC · conserva últimos 30 días y Fototeca Compartida.", "Safe: re-verifies on disk first · never deletes from PC · always keeps last 30 days & Shared Library.";
+    LibTabAbrirAsistente => "Abrir asistente…", "Open wizard…";
+    LibTabVerificar => "Verificar copia", "Verify copy";
+    LibTabVerificarOtra => "Verificar carpeta…", "Verify folder…";
+    LibTabBorrados => "Ver borrados.csv", "View deleted CSV";
+    LibTabHistorial => "Borrados recientes (restaurables 30 días)", "Recent deletions (restorable for 30 days)";
+    LibTabRestaurar => "Restaurar", "Restore";
+    LibTabRestaurarConf => "¿Confirmar?", "Confirm?";
+    CuentasSyncTodas => "Sincronizar todas", "Sync all accounts";
+    AjustesFiltroMedia => "Tipo de contenido", "Media filter";
+    AjustesMediaTodos => "Todo", "All media";
+    AjustesMediaFotos => "Solo fotos", "Photos only";
+    AjustesMediaVideos => "Solo vídeos", "Videos only";
+    AjustesMediaSinLive => "Sin Live MOV", "Skip Live MOV";
+    AjustesReservaDisco => "Reserva mínima de disco", "Min free disk space";
+    AjustesHorasSilencio => "Horario silencioso", "Quiet hours";
+    AjustesVerifPeriodica => "Verificación periódica", "Scheduled verify";
+    AjustesAlertaLiberar => "Aviso de espacio liberable", "Freeable space alert";
+    AjustesNotificaciones => "Notificaciones", "Notifications";
+    AjustesNotifTodas => "Todas", "All";
+    AjustesNotifErrores => "Solo errores", "Errors only";
+    AjustesNotifNo => "Desactivadas", "Off";
+    AjustesServidor => "Servidor iCloud", "iCloud server";
+    AjustesIdioma => "Idioma", "Language";
+    AjustesIdiomaAuto => "Automático", "Auto";
+    BotExportarDiag => "Exportar .zip", "Export .zip";
+    BotDiagExportado => "Exportado", "Exported!";
+    AvEspacioLiberable => "Tienes {b} ya verificados listos para liberar en iCloud.", "You have {b} verified and ready to free up in iCloud.";
+    AjustesTitulo => "Configuración", "Settings";
+    AjustesSub => "Elige cómo y qué quieres sincronizar localmente.", "Choose how and what you want to sync locally.";
+    AjustesAutoCheck => "Comprobación automática", "Automatic checks";
+    AjustesAuto => "Automático", "Automatic";
+    AjustesManual => "Manual", "Manual only";
+    AjustesIntervalo => "Intervalo de comprobación", "Check interval";
+    AjustesAutoSave => "Guardado local", "Local download";
+    AjustesAutoSaveOn => "Automático", "Auto-save";
+    AjustesAutoSaveOff => "Solo manual", "Manual copy";
+    AjustesConcurrencia => "Descargas en paralelo", "Parallel downloads";
+    AjustesAlcance => "Qué guardar en este PC", "What to save locally";
+    AjustesTodo => "Todo", "Save all";
+    AjustesPeriodos => "Periodos", "Specific periods";
+    AjustesPeriodosPlaceholder => "Ej: 2026, 2025-11, 2025-12 o 2024-01..2024-06", "e.g. 2026, 2025-11, 2025-12 or 2024-01..2024-06";
+    AjustesPeriodosOk => "{n} mes(es) seleccionados para guardar localmente", "{n} month(s) selected to save locally";
+    AjustesRapidoEsteAnio => "+ Este año", "+ This year";
+    AjustesRapidoAnioAnt => "+ Año ant.", "+ Last year";
+    AjustesRapido3Meses => "+ 3 meses", "+ Last 3 mo";
+    AjustesRapidoLimpiar => "Limpiar", "Clear";
+    AjustesPeriodosSinCheck => "Comprueba la cuenta para ver los años y meses disponibles en iCloud.", "Check your account to load available years and months from iCloud.";
+    AjustesBotComprobar => "Comprobar iCloud", "Check iCloud";
+    AjustesPeriodosDisponibles => "Periodos detectados (clic en el año para marcar, › para meses):", "Detected periods (click year to toggle, › for months):";
+    AjustesPeriodosMesesDe => "Meses disponibles en {y}:", "Available months in {y}:";
+    AjustesInicioWin => "Iniciar con Windows", "Start with Windows";
+    AjustesActAuto => "Actualizaciones automáticas", "Automatic updates";
+    AjustesSi => "Activado", "On";
+    AjustesNo => "Desactivado", "Off";
+    BotGuardarAjustes => "Guardar y aplicar", "Save & apply";
+    BotAjustesGuardados => "Guardado", "Saved!";
+    BotRestablecer => "Restablecer", "Reset defaults";
+    LogsTitulo => "Logs de procesos", "Process logs";
+    LogsFuenteApp => "App", "App";
+    LogsFuentePuente => "iCloud", "iCloud";
+    LogsVacio => "Todavía no hay logs registrados.", "No logs recorded yet.";
+    LogsSinArchivo => "Sin archivo de log todavía", "No log file yet";
+    BotActualizar => "Actualizar", "Refresh";
+    BotCopiarLogs => "Copiar", "Copy";
+    BotLogsCopiados => "Copiado", "Copied!";
+    BotLimpiarLogs => "Limpiar", "Clear";
+    CuentasTitulo => "Cuentas de iCloud", "iCloud accounts";
+    CuentasSub => "Cada cuenta guarda sus fotos y registro en su propia carpeta.", "Each account stores its photos and registry in its own folder.";
+    CuentasVacio => "No hay ninguna cuenta guardada. Pulsa «Añadir cuenta» para empezar.", "No saved accounts yet. Click “Add account” to get started.";
+    CuentasActiva => "Activa", "Active";
+    CuentasUsar => "Cambiar", "Switch";
+    CuentasDestino => "Carpeta base", "Base folder";
+    CuentasSinDestino => "Sin configurar", "Not configured";
+    BotAnadirCuenta => "Añadir cuenta", "Add account";
+    BotIniciarSesion => "Iniciar sesión", "Sign in";
+    BotCerrarSesion => "Cerrar sesión", "Sign out";
+    BotCambiarDestino => "Cambiar destino…", "Change folder…";
+    AyudaTitulo => "Acerca de iCopy", "About iCopy";
+    AyudaDesc => "Copia de seguridad completa y verificada de iCloud Fotos (originales, Live Photos y ediciones), organizada en <destino>\\<email>\\AAAA\\AAAA-MM\\.", "Complete, verified backup of iCloud Photos (originals, Live Photos, and edits), organized in <dest>\\<email>\\YYYY\\YYYY-MM\\.";
+    AyudaComoTitulo => "Cómo usar", "How to use";
+    AyudaPaso1 => "1. Elige una carpeta destino e inicia sesión con tu Apple ID (la contraseña nunca se guarda).", "1. Choose a destination folder and sign in with your Apple ID (passwords are never stored).";
+    AyudaPaso2 => "2. Las copias siguen en segundo plano; al cerrar la ventana (X) queda en la bandeja del sistema.", "2. Backups run in the background; closing the window (X) keeps iCopy running in the system tray.";
+    AyudaPaso3 => "3. En la pestaña «Cuentas» puedes añadir o cambiar entre múltiples cuentas de iCloud.", "3. In the “Accounts” tab you can add or switch between multiple iCloud accounts.";
+    AyudaPaso4 => "4. Con la copia al día, «Liberar espacio…» borra de iCloud conservando siempre los últimos 30 días.", "4. When up to date, “Free up space…” frees iCloud storage while always keeping the last 30 days.";
+    AyudaAdp => "Nota ADP: si usas Protección avanzada de datos, activa «Acceder a datos de iCloud en la web» en tu iPhone.", "ADP note: if Advanced Data Protection is on, enable “Access iCloud Data on the Web” on your iPhone.";
     MenuAuto => "Iniciar con Windows", "Start with Windows";
     MenuAutoMac => "Abrir al iniciar sesión", "Open at login";
     MenuBuscarAct => "Buscar actualizaciones", "Check for updates";
@@ -293,7 +613,7 @@ textos! {
     MenuSalir => "Salir", "Quit";
     DlgDestino => "icopia: elige dónde guardar las fotos", "icopia: choose where to save the photos";
     DlgNuevoDestino => "icopia: nueva carpeta destino", "icopia: new destination folder";
-    // Avisos
+    // Notifications
     AvCopiados => "{n} archivos nuevos copiados y verificados", "{n} new files copied and verified";
     AvSesion => "La sesión de iCloud caducó. Menú del icono → Iniciar sesión en iCloud…", "Your iCloud session expired. Icon menu → Sign in to iCloud…";
     AvSinEspacio => "No queda espacio en {d}", "No space left on {d}";
@@ -312,7 +632,7 @@ textos! {
     AvActFalloInstalar => "No se pudo instalar iCopy {v}. La copia sigue con la versión actual.", "Couldn't install iCopy {v}. Copying continues with the current version.";
     AvActLiberando =>"Se actualizará al terminar de liberar espacio.", "It will update after freeing up space finishes.";
     AvRestaurados =>"Restaurados {n} elementos en iCloud", "Restored {n} items in iCloud";
-    // Inicio de sesión
+    // Sign-in
     LogVentana => "Iniciar sesión · icopia", "Sign in · icopia";
     LogTitulo => "Inicia sesión en iCloud", "Sign in to iCloud";
     LogSubCred => "Usa tu Apple ID. La contraseña solo se envía a Apple; icopia no la guarda.", "Use your Apple ID. The password is only sent to Apple; icopia doesn't store it.";
@@ -346,7 +666,7 @@ textos! {
     LogCodigoMal => "Código incorrecto, prueba otra vez.", "Wrong code, try again.";
     LogNoVerificado => "No pude verificar el código: {e}", "Couldn't verify the code: {e}";
     LogNoValida => "La sesión no quedó válida: {e}", "The session isn't valid: {e}";
-    // Asistente de liberar espacio
+    // Free-up-space wizard
     AsVentana => "Liberar espacio en iCloud", "Free up iCloud space";
     AsPaso1 => "Elegir", "Choose";
     AsPaso2 => "Revisar", "Review";
@@ -355,7 +675,13 @@ textos! {
     AsPaso5 => "Resultado", "Result";
     AsElegirSub => "Elige qué borrar de iCloud. Solo se borra lo que ya está copiado y verificado en tu PC.", "Choose what to delete from iCloud. Only what's already copied and verified on your PC is deleted.";
     AsModoDias => "Conservar en iCloud lo más reciente", "Keep the most recent in iCloud";
-    AsModoAnios => "Por años de captura", "By year taken";
+    AsModoAnios => "Por años y meses", "By years and months";
+    AsAccionBorrar => "Borrar", "Delete";
+    AsAccionConservar => "Conservar", "Keep";
+    AsTodosAnios => "← Años", "← All years";
+    AsTodoElAnio => "Todo el año", "Whole year";
+    AsLimpiarAnio => "Quitar año", "Clear year";
+    AsParcial => "{n} mes(es)", "{n} mo";
     AsUltimos => "Conservar los últimos:", "Keep the last:";
     Preset30 => "30 días", "30 days";
     Preset90 => "3 meses", "3 months";

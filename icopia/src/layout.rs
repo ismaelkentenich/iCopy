@@ -1,82 +1,81 @@
-//! Dónde va cada archivo: <destino>\AAAA\AAAA-MM\<nombre>.
-use crate::modelo::TipoParte;
+//! Where each file goes: <dest>\YYYY\YYYY-MM\<name>.
+use crate::model::PartKind;
 use chrono::{DateTime, Datelike, FixedOffset};
 use std::path::{Path, PathBuf};
 
-pub fn sanear(nombre: &str) -> String {
-    let s: String = nombre
+pub fn sanitize(name: &str) -> String {
+    let s: String = name
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
         .collect();
     let s = s.trim().trim_end_matches('.').trim().to_string();
-    if s.is_empty() { "sin_nombre".to_string() } else { s }
+    if s.is_empty() { "unnamed".to_string() } else { s }
 }
 
-pub fn fecha(texto: &str) -> anyhow::Result<DateTime<FixedOffset>> {
-    Ok(DateTime::parse_from_rfc3339(texto)?)
+pub fn parse_date(text: &str) -> anyhow::Result<DateTime<FixedOffset>> {
+    Ok(DateTime::parse_from_rfc3339(text)?)
 }
 
-/// Ruta en disco de una ruta relativa del registro. En el registro se guardan siempre con `\`
-/// (formato estable, el mismo disco sirve en Windows y en macOS); aquí se parten por componentes para
-/// que en macOS sean carpetas y no un archivo con barras invertidas en el nombre. Los componentes nunca
-/// contienen `\` ni `/` (`sanear` los sustituye).
-pub fn en_disco(destino: &Path, rel: &str) -> PathBuf {
-    rel.split('\\').filter(|c| !c.is_empty()).fold(destino.to_path_buf(), |p, c| p.join(c))
+/// On-disk path from a registry relative path. The registry always stores `\` (stable format,
+/// same disk works on Windows and macOS); here we split by components so macOS creates folders
+/// instead of a file with backslashes in its name. Components never contain `\` or `/` (`sanitize` replaces them).
+pub fn on_disk(dest: &Path, rel: &str) -> PathBuf {
+    rel.split('\\').filter(|c| !c.is_empty()).fold(dest.to_path_buf(), |p, c| p.join(c))
 }
 
-pub fn carpeta_relativa(f: &DateTime<FixedOffset>) -> String {
+pub fn relative_folder(f: &DateTime<FixedOffset>) -> String {
     format!("{:04}\\{:04}-{:02}", f.year(), f.year(), f.month())
 }
 
-pub fn mes_clave(f: &DateTime<FixedOffset>) -> String {
+pub fn month_key(f: &DateTime<FixedOffset>) -> String {
     format!("{:04}-{:02}", f.year(), f.month())
 }
 
-pub fn sufijo_de_id(id: &str) -> String {
+pub fn id_suffix(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect::<String>().to_lowercase()
 }
 
-pub fn nombre_parte(nombre_base: &str, tipo: TipoParte, extension: &str, sufijo: Option<&str>) -> String {
-    let base = sanear(nombre_base);
-    let base = match sufijo {
+pub fn part_filename(base_name: &str, kind: PartKind, extension: &str, suffix: Option<&str>) -> String {
+    let base = sanitize(base_name);
+    let base = match suffix {
         Some(s) => format!("{base} ({s})"),
         None => base,
     };
-    let ext = sanear(extension).to_uppercase();
-    match tipo {
-        TipoParte::Editada => format!("{base} (editada).{ext}"),
-        TipoParte::Alternativa => format!("{base} (alternativa).{ext}"),
+    let ext = sanitize(extension).to_uppercase();
+    match kind {
+        PartKind::Edited => format!("{base} (edited).{ext}"),
+        PartKind::Alternative => format!("{base} (alternative).{ext}"),
         _ => format!("{base}.{ext}"),
     }
 }
 
-/// Ruta relativa libre para una parte. `ocupada(clave_en_minusculas)` dice si ya existe.
-pub fn elegir_ruta(
-    nombre_base: &str,
+/// Free relative path for a part. `taken(lowercase_key)` reports whether it already exists.
+pub fn choose_path(
+    base_name: &str,
     id: &str,
-    fecha_txt: &str,
-    tipo: TipoParte,
+    date_txt: &str,
+    kind: PartKind,
     extension: &str,
-    ocupada: &mut dyn FnMut(&str) -> bool,
+    taken: &mut dyn FnMut(&str) -> bool,
 ) -> anyhow::Result<String> {
-    let carpeta = carpeta_relativa(&fecha(fecha_txt)?);
-    let simple = format!("{carpeta}\\{}", nombre_parte(nombre_base, tipo, extension, None));
-    if !ocupada(&simple.to_lowercase()) {
+    let folder = relative_folder(&parse_date(date_txt)?);
+    let simple = format!("{folder}\\{}", part_filename(base_name, kind, extension, None));
+    if !taken(&simple.to_lowercase()) {
         return Ok(simple);
     }
-    let sufijo = sufijo_de_id(id);
-    let con_sufijo = format!("{carpeta}\\{}", nombre_parte(nombre_base, tipo, extension, Some(&sufijo)));
-    if !ocupada(&con_sufijo.to_lowercase()) {
-        return Ok(con_sufijo);
+    let suffix = id_suffix(id);
+    let with_suffix = format!("{folder}\\{}", part_filename(base_name, kind, extension, Some(&suffix)));
+    if !taken(&with_suffix.to_lowercase()) {
+        return Ok(with_suffix);
     }
     for n in 2..1000 {
-        let s = format!("{sufijo}-{n}");
-        let c = format!("{carpeta}\\{}", nombre_parte(nombre_base, tipo, extension, Some(&s)));
-        if !ocupada(&c.to_lowercase()) {
+        let s = format!("{suffix}-{n}");
+        let c = format!("{folder}\\{}", part_filename(base_name, kind, extension, Some(&s)));
+        if !taken(&c.to_lowercase()) {
             return Ok(c);
         }
     }
-    anyhow::bail!("no encuentro un nombre libre para {nombre_base}")
+    anyhow::bail!("cannot find a free filename for {base_name}")
 }
 
 #[cfg(test)]
@@ -84,50 +83,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ruta_en_disco_separa_por_componentes() {
+    fn on_disk_splits_by_components() {
         let base = Path::new("base");
-        let p = en_disco(base, r"2026\2026-08\IMG_0001.HEIC");
+        let p = on_disk(base, r"2026\2026-08\IMG_0001.HEIC");
         let comps: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
         assert_eq!(comps, ["base", "2026", "2026-08", "IMG_0001.HEIC"]);
         assert_eq!(p, base.join("2026").join("2026-08").join("IMG_0001.HEIC"));
     }
 
     #[test]
-    fn sanea_caracteres_prohibidos() {
-        assert_eq!(sanear(r#"a<b>c:d"e/f\g|h?i*j"#), "a_b_c_d_e_f_g_h_i_j");
-        assert_eq!(sanear("  foto. "), "foto");
-        assert_eq!(sanear(""), "sin_nombre");
+    fn sanitizes_forbidden_characters() {
+        assert_eq!(sanitize(r#"a<b>c:d"e/f\g|h?i*j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize("  photo. "), "photo");
+        assert_eq!(sanitize(""), "unnamed");
     }
 
     #[test]
-    fn carpeta_usa_la_hora_local_del_desfase() {
-        // 2026-09-01 02:00 UTC es 31 de agosto en -04:00
-        let f = fecha("2026-08-31T22:00:00-04:00").unwrap();
-        assert_eq!(carpeta_relativa(&f), r"2026\2026-08");
-        assert_eq!(mes_clave(&f), "2026-08");
+    fn folder_uses_local_offset_time() {
+        // 2026-09-01 02:00 UTC is August 31 in -04:00
+        let f = parse_date("2026-08-31T22:00:00-04:00").unwrap();
+        assert_eq!(relative_folder(&f), r"2026\2026-08");
+        assert_eq!(month_key(&f), "2026-08");
     }
 
     #[test]
-    fn nombres_de_partes() {
-        assert_eq!(nombre_parte("IMG_1", TipoParte::Original, "heic", None), "IMG_1.HEIC");
-        assert_eq!(nombre_parte("IMG_1", TipoParte::Live, "MOV", None), "IMG_1.MOV");
-        assert_eq!(nombre_parte("IMG_1", TipoParte::Editada, "JPG", None), "IMG_1 (editada).JPG");
-        assert_eq!(nombre_parte("IMG_1", TipoParte::Alternativa, "DNG", None), "IMG_1 (alternativa).DNG");
-        assert_eq!(nombre_parte("IMG_1", TipoParte::Original, "JPG", Some("ab12cd")), "IMG_1 (ab12cd).JPG");
+    fn part_filenames() {
+        assert_eq!(part_filename("IMG_1", PartKind::Original, "heic", None), "IMG_1.HEIC");
+        assert_eq!(part_filename("IMG_1", PartKind::Live, "MOV", None), "IMG_1.MOV");
+        assert_eq!(part_filename("IMG_1", PartKind::Edited, "JPG", None), "IMG_1 (edited).JPG");
+        assert_eq!(part_filename("IMG_1", PartKind::Alternative, "DNG", None), "IMG_1 (alternative).DNG");
+        assert_eq!(part_filename("IMG_1", PartKind::Original, "JPG", Some("ab12cd")), "IMG_1 (ab12cd).JPG");
     }
 
     #[test]
-    fn sufijo_solo_alfanumerico() {
-        assert_eq!(sufijo_de_id("Ab+/C-d9xyz"), "abcd9x");
+    fn suffix_alphanumeric_only() {
+        assert_eq!(id_suffix("Ab+/C-d9xyz"), "abcd9x");
     }
 
     #[test]
-    fn elige_ruta_y_evita_colisiones() {
+    fn chooses_path_and_avoids_collisions() {
         let f = "2026-08-10T19:37:18-04:00";
-        let libre = elegir_ruta("IMG_1", "Zq9xyw12", f, TipoParte::Original, "JPG", &mut |_| false).unwrap();
-        assert_eq!(libre, r"2026\2026-08\IMG_1.JPG");
-        let ocupadas = [r"2026\2026-08\img_1.jpg".to_string()];
-        let otra = elegir_ruta("IMG_1", "Zq9xyw12", f, TipoParte::Original, "JPG", &mut |c| ocupadas.contains(&c.to_string())).unwrap();
-        assert_eq!(otra, r"2026\2026-08\IMG_1 (zq9xyw).JPG");
+        let free = choose_path("IMG_1", "Zq9xyw12", f, PartKind::Original, "JPG", &mut |_| false).unwrap();
+        assert_eq!(free, r"2026\2026-08\IMG_1.JPG");
+        let taken = [r"2026\2026-08\img_1.jpg".to_string()];
+        let other = choose_path("IMG_1", "Zq9xyw12", f, PartKind::Original, "JPG", &mut |c| taken.contains(&c.to_string())).unwrap();
+        assert_eq!(other, r"2026\2026-08\IMG_1 (zq9xyw).JPG");
     }
 }

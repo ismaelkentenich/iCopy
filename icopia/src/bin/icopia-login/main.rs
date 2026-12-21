@@ -1,5 +1,5 @@
-//! Ventana para iniciar sesión en iCloud. Sale con código 0 si la sesión quedó iniciada; 1 si se
-//! cierra o cancela. Windows: controles nativos; macOS: webview.
+//! Window to sign in to iCloud. Exits with code 0 if the session is signed in; 1 if
+//! closed or cancelled. Windows: native controls; macOS: webview.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]

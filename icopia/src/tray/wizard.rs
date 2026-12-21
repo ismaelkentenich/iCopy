@@ -1,0 +1,993 @@
+//! "Free up iCloud space" wizard (no drawing): steps, selection, controls,
+//! screen layout, keyboard navigation, and the press-and-hold button. Drawn by `wizard_gdi`
+//! and hosted by the tray (`wizard_window`), which runs the work on the engine thread.
+use crate::criteria::{self, Criteria, InventoryRow, Selection, YearSummary, DAY_PRESETS};
+use crate::i18n::{t, T};
+use crate::release_progress::ReleaseProgress;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// Window client area size at 96 dpi.
+pub const WIDTH: i32 = 560;
+pub const HEIGHT: i32 = 640;
+pub const M: i32 = 28;
+pub const CONTENT_Y: i32 = 116;
+pub const FOOTER_Y: i32 = HEIGHT - 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    Choose,
+    Review,
+    Confirm,
+    Running,
+    Result,
+}
+
+impl Step {
+    pub const ALL: [Step; 5] = [Step::Choose, Step::Review, Step::Confirm, Step::Running, Step::Result];
+
+    pub fn name(self) -> &'static str {
+        t(match self {
+            Step::Choose => T::AsPaso1,
+            Step::Review => T::AsPaso2,
+            Step::Confirm => T::AsPaso3,
+            Step::Running => T::AsPaso4,
+            Step::Result => T::AsPaso5,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Days,
+    Years,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeriodAction {
+    /// Delete only the selected years/months (still keeping the last 30 days).
+    #[default]
+    Delete,
+    /// Keep the selected years/months and delete everything else (still keeping the last 30 days).
+    Keep,
+}
+
+/// Output of the review (listing + re-verification) on the engine.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlanSummary {
+    pub items: u64,
+    pub bytes: u64,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    /// Candidates re-verified on disk (ready plus excluded).
+    pub reverified: u64,
+    pub excluded_reverification: u64,
+    pub unverified: u64,
+    pub non_releasable: u64,
+    pub atypical: u64,
+    /// `.icopia\plan_liberar.csv`
+    pub list: Option<PathBuf>,
+    /// Largest capture years in this plan: `(year, items, bytes)`, sorted by bytes descending.
+    pub top_years: Vec<(i32, u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FinalSummary {
+    pub deleted: u64,
+    pub bytes: u64,
+    pub failed: u64,
+    pub cancelled: bool,
+    pub session: String,
+    /// `.icopia\borrados.csv`
+    pub csv: Option<PathBuf>,
+}
+
+/// Events sent by the engine to the wizard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReleaseEvent {
+    Plan(PlanSummary),
+    ReviewFailed(String),
+    Finished(FinalSummary),
+    Failed(String),
+    Restored { restored: u64, failed: u64 },
+    RestoreFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReviewState {
+    InProgress,
+    Ready(PlanSummary),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestoreState {
+    None,
+    /// First click: asks for a second click to confirm.
+    Confirm,
+    InProgress,
+    Done { restored: u64, failed: u64 },
+    Error(String),
+}
+
+/// Actions requested by the wizard from the tray.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Review(Criteria),
+    CancelReview,
+    /// Go back to choosing or close without deleting: the engine discards the plan.
+    Discard,
+    Execute,
+    Pause(bool),
+    CancelDelete,
+    OpenFile(PathBuf),
+    OpenUrl(String),
+    OpenFolder,
+    HideToTray,
+    Restore(String),
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    DaysMode,
+    Preset(usize),
+    YearsMode,
+    PeriodActionDelete,
+    PeriodActionKeep,
+    Year(i32),
+    ExpandYear(i32),
+    BackToYears,
+    ToggleWholeYear(i32),
+    Month(i32, u8),
+    ViewList,
+    OpenFolder,
+    Understood,
+    Hold,
+    HideToTray,
+    ViewDeleted,
+    Restore,
+    OpenIcloudPhotos,
+    /// Footer buttons.
+    Secondary,
+    Primary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x as f64 && x < (self.x + self.w) as f64 && y >= self.y as f64 && y < (self.y + self.h) as f64
+    }
+}
+
+/// Press-and-hold button: fires after `DURATION` without releasing; releasing early cancels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HoldButton {
+    since: Option<f64>,
+    done: bool,
+}
+
+impl HoldButton {
+    pub const DURATION: f64 = 2.0;
+
+    pub fn press(&mut self, t: f64) {
+        if !self.done && self.since.is_none() {
+            self.since = Some(t);
+        }
+    }
+
+    pub fn release(&mut self) {
+        if !self.done {
+            self.since = None;
+        }
+    }
+
+    pub fn is_pressed(&self) -> bool {
+        self.since.is_some() && !self.done
+    }
+
+    /// 0–1: how full the hold bar is.
+    pub fn progress(&self, t: f64) -> f64 {
+        if self.done {
+            return 1.0;
+        }
+        self.since.map(|d| ((t - d) / Self::DURATION).clamp(0.0, 1.0)).unwrap_or(0.0)
+    }
+
+    /// `true` once, when completed.
+    pub fn tick(&mut self, t: f64) -> bool {
+        if !self.done && self.since.is_some_and(|d| t - d >= Self::DURATION) {
+            self.done = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn reset(&mut self) {
+        *self = HoldButton::default();
+    }
+}
+
+pub struct Wizard {
+    pub step: Step,
+    pub mode: Mode,
+    pub videos_only: bool,
+    pub period_action: PeriodAction,
+    pub preset: usize,
+    pub chosen_years: BTreeSet<i32>,
+    pub chosen_months: BTreeSet<(i32, u8)>,
+    /// When `Some(year)`, shows the 12-month picker for that year.
+    pub expanded_year: Option<i32>,
+    pub inventory: Vec<InventoryRow>,
+    pub years: Vec<YearSummary>,
+    pub now: i64,
+    selection: Selection,
+    pub review: ReviewState,
+    pub understood: bool,
+    pub hold: HoldButton,
+    pub paused: bool,
+    pub cancelling: bool,
+    pub result: Option<FinalSummary>,
+    pub restore: RestoreState,
+    /// Progress read from the registry (written by the engine).
+    pub progress: Option<ReleaseProgress>,
+    pub focus: Option<Control>,
+    pub hover: Option<Control>,
+    /// Control pressed by mouse (click counts on release over the same control).
+    pub pressed: Option<Control>,
+}
+
+impl Wizard {
+    pub fn new(inventory: Vec<InventoryRow>, now: i64) -> Wizard {
+        let years = criteria::by_years(&inventory, now);
+        let mut a = Wizard {
+            step: Step::Choose,
+            mode: Mode::Days,
+            videos_only: false,
+            period_action: PeriodAction::Delete,
+            preset: 0,
+            chosen_years: BTreeSet::new(),
+            chosen_months: BTreeSet::new(),
+            expanded_year: None,
+            inventory,
+            years,
+            now,
+            selection: Selection::default(),
+            review: ReviewState::InProgress,
+            understood: false,
+            hold: HoldButton::default(),
+            paused: false,
+            cancelling: false,
+            result: None,
+            restore: RestoreState::None,
+            progress: None,
+            focus: None,
+            hover: None,
+            pressed: None,
+        };
+        a.recalculate();
+        a
+    }
+
+    /// Starts over with a fresh inventory (when reopening the wizard).
+    pub fn reset(&mut self, inventory: Vec<InventoryRow>, now: i64) {
+        let (mode, period_action, preset, months) = (self.mode, self.period_action, self.preset, std::mem::take(&mut self.chosen_months));
+        *self = Wizard::new(inventory, now);
+        self.mode = mode;
+        self.period_action = period_action;
+        self.preset = preset;
+        self.chosen_months = months.into_iter().filter(|(y, _)| self.years.iter().any(|x| x.year == *y)).collect();
+        self.sync_chosen_years();
+        self.recalculate();
+    }
+
+    fn sync_chosen_years(&mut self) {
+        self.chosen_years.clear();
+        for y in &self.years {
+            if (1..=12).all(|m| self.chosen_months.contains(&(y.year, m))) {
+                self.chosen_years.insert(y.year);
+            }
+        }
+    }
+
+    /// How many months (0..=12) are selected for `year`.
+    pub fn selected_months_in_year(&self, year: i32) -> usize {
+        (1..=12).filter(|&m| self.chosen_months.contains(&(year, m))).count()
+    }
+
+    /// Pre-selects a mode/criteria before showing the wizard (e.g. from the Free up tab).
+    pub fn apply_preset(&mut self, mode: Mode, preset: usize, months: Option<BTreeSet<(i32, u8)>>, videos_only: bool) {
+        if self.busy() || self.step != Step::Choose {
+            return;
+        }
+        self.mode = mode;
+        self.videos_only = videos_only;
+        self.preset = preset.min(DAY_PRESETS.len() - 1);
+        self.expanded_year = None;
+        if let Some(m) = months {
+            self.period_action = PeriodAction::Delete;
+            self.chosen_months = m;
+            self.sync_chosen_years();
+        }
+        self.recalculate();
+    }
+
+    pub fn criteria(&self) -> Criteria {
+        match self.mode {
+            Mode::Days if self.videos_only => Criteria::VideosOnly(DAY_PRESETS[self.preset]),
+            Mode::Days => Criteria::KeepDays(DAY_PRESETS[self.preset]),
+            Mode::Years => match self.period_action {
+                PeriodAction::Keep => Criteria::ExcludeMonths(self.chosen_months.clone()),
+                PeriodAction::Delete => {
+                    let only_full_years = self.chosen_months.iter().all(|(y, _)| self.chosen_years.contains(y));
+                    if only_full_years {
+                        Criteria::Years(self.chosen_years.clone())
+                    } else {
+                        Criteria::Months(self.chosen_months.clone())
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    fn recalculate(&mut self) {
+        self.selection = criteria::select(&self.inventory, &self.criteria(), self.now);
+    }
+
+    /// Is a deletion running (cannot be abandoned)?
+    pub fn busy(&self) -> bool {
+        self.step == Step::Running
+    }
+
+    // ---- Layout (96 dpi) ----
+
+    /// Columns in the year grid: 3, or more if there are many years (at most 5 rows).
+    fn year_columns(&self) -> i32 {
+        ((self.years.len() as i32 + 4) / 5).clamp(3, 5)
+    }
+
+    pub fn year_rect(&self, i: usize) -> Rect {
+        let cols = self.year_columns();
+        let width = WIDTH - 2 * M - 28;
+        let w = (width - 8 * (cols - 1)) / cols;
+        let (r, c) = (i as i32 / cols, i as i32 % cols);
+        Rect::new(M + 28 + c * (w + 8), 240 + r * 44, w, 40)
+    }
+
+    pub fn year_check_rect(&self, i: usize) -> Rect {
+        let r = self.year_rect(i);
+        Rect::new(r.x, r.y, r.w - 22, r.h)
+    }
+
+    pub fn year_expand_rect(&self, i: usize) -> Rect {
+        let r = self.year_rect(i);
+        Rect::new(r.x + r.w - 22, r.y, 22, r.h)
+    }
+
+    pub fn month_rect(&self, month: u8) -> Rect {
+        let idx = (month.saturating_sub(1)) as i32;
+        let cols = 4;
+        let width = WIDTH - 2 * M - 28;
+        let w = (width - 8 * (cols - 1)) / cols;
+        let (r, c) = (idx / cols, idx % cols);
+        Rect::new(M + 28 + c * (w + 8), 278 + r * 50, w, 44)
+    }
+
+    pub fn preset_rect(&self, i: usize) -> Rect {
+        let w = 72;
+        Rect::new(M + 28 + i as i32 * (w + 8), 204, w, 30)
+    }
+
+    /// Footer buttons: (secondary, primary).
+    pub fn footer_rect(&self, c: Control) -> Rect {
+        let (w, h, y) = (128, 32, FOOTER_Y + 16);
+        match c {
+            Control::Primary => Rect::new(WIDTH - M - w, y, w, h),
+            _ => Rect::new(WIDTH - M - 2 * w - 8, y, w, h),
+        }
+    }
+
+    /// "By years and months": below the days section if its options are visible; otherwise right underneath.
+    pub fn years_mode_rect(&self) -> Rect {
+        let w = if self.mode == Mode::Years { WIDTH - 2 * M - 168 } else { WIDTH - 2 * M };
+        Rect::new(M, if self.mode == Mode::Days { 246 } else { 204 }, w, 28)
+    }
+
+    pub fn period_action_rect(&self, keep: bool) -> Rect {
+        let x = if keep { WIDTH - M - 78 } else { WIDTH - M - 160 };
+        Rect::new(x, 204, 78, 28)
+    }
+
+    pub const HOLD_RECT: Rect = Rect::new(M, 324, WIDTH - 2 * M, 56);
+
+    /// Visible controls for the current step, in tab order, with their rectangles.
+    pub fn controls(&self) -> Vec<(Control, Rect)> {
+        let mut v = Vec::new();
+        match self.step {
+            Step::Choose => {
+                v.push((Control::DaysMode, Rect::new(M, 168, WIDTH - 2 * M, 28)));
+                if self.mode == Mode::Days {
+                    for i in 0..DAY_PRESETS.len() {
+                        v.push((Control::Preset(i), self.preset_rect(i)));
+                    }
+                }
+                v.push((Control::YearsMode, self.years_mode_rect()));
+                if self.mode == Mode::Years {
+                    if let Some(y) = self.expanded_year {
+                        v.push((Control::BackToYears, Rect::new(M + 28, 240, 112, 28)));
+                        v.push((Control::ToggleWholeYear(y), Rect::new(WIDTH - M - 116, 240, 116, 28)));
+                        for m in 1..=12u8 {
+                            v.push((Control::Month(y, m), self.month_rect(m)));
+                        }
+                    } else {
+                        for (i, a) in self.years.iter().enumerate() {
+                            v.push((Control::Year(a.year), self.year_check_rect(i)));
+                            v.push((Control::ExpandYear(a.year), self.year_expand_rect(i)));
+                        }
+                    }
+                    v.push((Control::PeriodActionDelete, self.period_action_rect(false)));
+                    v.push((Control::PeriodActionKeep, self.period_action_rect(true)));
+                }
+            }
+            Step::Review => {
+                if let ReviewState::Ready(r) = &self.review {
+                    if r.list.is_some() && r.items > 0 {
+                        v.push((Control::ViewList, Rect::new(M, 448, 140, 32)));
+                        v.push((Control::OpenFolder, Rect::new(M + 148, 448, 140, 32)));
+                    }
+                }
+            }
+            Step::Confirm => {
+                v.push((Control::Understood, Rect::new(M, 244, WIDTH - 2 * M, 44)));
+                v.push((Control::Hold, Self::HOLD_RECT));
+            }
+            Step::Running => {
+                v.push((Control::HideToTray, Rect::new(M, FOOTER_Y + 16, 176, 32)));
+            }
+            Step::Result => {
+                if self.result.as_ref().is_some_and(|r| r.csv.is_some()) {
+                    v.push((Control::ViewDeleted, Rect::new(M, 336, 172, 32)));
+                }
+                if self.result.as_ref().is_some_and(|r| r.deleted > 0) && !matches!(self.restore, RestoreState::Done { .. }) {
+                    v.push((Control::Restore, Rect::new(M + 180, 336, 220, 32)));
+                }
+                if self.result.as_ref().is_some_and(|r| r.deleted > 0) {
+                    v.push((Control::OpenIcloudPhotos, Rect::new(M, 412, 180, 32)));
+                }
+            }
+        }
+        if self.footer_text(Control::Secondary).is_some() {
+            v.push((Control::Secondary, self.footer_rect(Control::Secondary)));
+        }
+        if self.footer_text(Control::Primary).is_some() {
+            v.push((Control::Primary, self.footer_rect(Control::Primary)));
+        }
+        v
+    }
+
+    pub fn control_at(&self, x: f64, y: f64) -> Option<Control> {
+        self.controls().into_iter().find(|(_, r)| r.contains(x, y)).map(|(c, _)| c)
+    }
+
+    /// Label of the footer buttons (`None` = not shown).
+    pub fn footer_text(&self, c: Control) -> Option<&'static str> {
+        let (sec, pri) = match self.step {
+            Step::Choose => (Some(T::AsCancelar), Some(T::AsRevisarBtn)),
+            Step::Review => match self.review {
+                ReviewState::InProgress => (None, Some(T::AsCancelar)),
+                ReviewState::Ready(ref r) if r.items > 0 => (Some(T::AsAtras), Some(T::AsContinuar)),
+                _ => (None, Some(T::AsAtras)),
+            },
+            Step::Confirm => (None, Some(T::AsAtras)),
+            Step::Running => (Some(if self.paused { T::AsReanudar } else { T::AsPausar }), Some(T::AsCancelarBorrado)),
+            Step::Result => (None, Some(T::AsCerrar)),
+        };
+        match c {
+            Control::Secondary => sec.map(t),
+            Control::Primary => pri.map(t),
+            _ => None,
+        }
+    }
+
+    /// Can it be used? (disabled controls are dimmed and do not receive focus).
+    pub fn enabled(&self, c: Control) -> bool {
+        match c {
+            Control::Primary => match self.step {
+                Step::Choose => self.selection.items > 0,
+                Step::Running => !self.cancelling,
+                _ => true,
+            },
+            Control::Secondary if self.step == Step::Running => !self.cancelling,
+            Control::Hold => self.understood,
+            Control::Year(a) | Control::ExpandYear(a) => match self.period_action {
+                PeriodAction::Delete => self.years.iter().any(|x| x.year == a && x.items > 0),
+                PeriodAction::Keep => self.years.iter().any(|x| x.year == a && x.in_icloud > 0),
+            },
+            Control::Month(y, m) => {
+                let months = criteria::by_months_for_year(&self.inventory, y, self.now);
+                let slot = &months[(m - 1) as usize];
+                match self.period_action {
+                    PeriodAction::Delete => slot.items > 0,
+                    PeriodAction::Keep => slot.in_icloud > 0,
+                }
+            }
+            Control::Restore => !matches!(self.restore, RestoreState::InProgress),
+            _ => true,
+        }
+    }
+
+    /// Name for accessibility (and the focused window title).
+    pub fn name(&self, c: Control) -> String {
+        match c {
+            Control::DaysMode => t(T::AsModoDias).into(),
+            Control::YearsMode => t(T::AsModoAnios).into(),
+            Control::PeriodActionDelete => t(T::AsAccionBorrar).into(),
+            Control::PeriodActionKeep => t(T::AsAccionConservar).into(),
+            Control::Preset(i) => format!("{} {}", t(T::AsUltimos), preset_text(i)),
+            Control::Year(a) => a.to_string(),
+            Control::ExpandYear(a) => format!("{a} >"),
+            Control::BackToYears => t(T::AsTodosAnios).into(),
+            Control::ToggleWholeYear(y) => {
+                if self.selected_months_in_year(y) == 12 {
+                    t(T::AsLimpiarAnio).into()
+                } else {
+                    t(T::AsTodoElAnio).into()
+                }
+            }
+            Control::Month(y, m) => format!("{y:04}-{m:02}"),
+            Control::ViewList => t(T::AsVerLista).into(),
+            Control::OpenFolder => t(T::AsAbrirCarpetas).into(),
+            Control::Understood => t(T::AsEntiendo).into(),
+            Control::Hold => crate::i18n::tf(T::AsMantener, &[("b", &crate::tray::panel::bytes_dec(self.plan_bytes()))]),
+            Control::HideToTray => t(T::AsSegundoPlano).into(),
+            Control::ViewDeleted => t(T::AsVerBorrados).into(),
+            Control::Restore => t(T::AsRestaurar).into(),
+            Control::OpenIcloudPhotos => t(T::AsAbrirIcloud).into(),
+            Control::Secondary | Control::Primary => self.footer_text(c).unwrap_or_default().into(),
+        }
+    }
+
+    pub fn plan_bytes(&self) -> u64 {
+        match &self.review {
+            ReviewState::Ready(r) => r.bytes,
+            _ => 0,
+        }
+    }
+
+    // ---- Interaction ----
+
+    /// Activates a control (click, Space, or Enter). Returns what to request from the tray.
+    pub fn activate(&mut self, c: Control) -> Option<Action> {
+        if !self.enabled(c) {
+            return None;
+        }
+        self.focus = Some(c);
+        match (self.step, c) {
+            (_, Control::DaysMode) => {
+                self.mode = Mode::Days;
+                self.videos_only = false;
+                self.expanded_year = None;
+                self.recalculate();
+            }
+            (_, Control::YearsMode) => {
+                self.mode = Mode::Years;
+                self.videos_only = false;
+                self.recalculate();
+            }
+            (_, Control::PeriodActionDelete) => {
+                self.mode = Mode::Years;
+                self.period_action = PeriodAction::Delete;
+                self.recalculate();
+            }
+            (_, Control::PeriodActionKeep) => {
+                self.mode = Mode::Years;
+                self.period_action = PeriodAction::Keep;
+                self.recalculate();
+            }
+            (_, Control::Preset(i)) => {
+                self.mode = Mode::Days;
+                self.preset = i.min(DAY_PRESETS.len() - 1);
+                self.recalculate();
+            }
+            (_, Control::Year(a)) | (_, Control::ToggleWholeYear(a)) => {
+                self.mode = Mode::Years;
+                let all_selected = self.selected_months_in_year(a) == 12;
+                if all_selected {
+                    for m in 1..=12 {
+                        self.chosen_months.remove(&(a, m));
+                    }
+                } else {
+                    for m in 1..=12 {
+                        self.chosen_months.insert((a, m));
+                    }
+                }
+                self.sync_chosen_years();
+                self.recalculate();
+            }
+            (_, Control::ExpandYear(a)) => {
+                self.mode = Mode::Years;
+                self.expanded_year = Some(a);
+            }
+            (_, Control::BackToYears) => {
+                self.expanded_year = None;
+            }
+            (_, Control::Month(y, m)) => {
+                self.mode = Mode::Years;
+                if !self.chosen_months.remove(&(y, m)) {
+                    self.chosen_months.insert((y, m));
+                }
+                self.sync_chosen_years();
+                self.recalculate();
+            }
+            (Step::Choose, Control::Secondary) => return Some(Action::Close),
+            (Step::Choose, Control::Primary) => {
+                self.step = Step::Review;
+                self.review = ReviewState::InProgress;
+                self.progress = None;
+                self.focus = Some(Control::Primary);
+                return Some(Action::Review(self.criteria()));
+            }
+            (Step::Review, Control::Primary) if self.review == ReviewState::InProgress => {
+                self.step = Step::Choose;
+                self.focus = Some(Control::Primary);
+                return Some(Action::CancelReview);
+            }
+            (Step::Review, Control::Primary) if matches!(&self.review, ReviewState::Ready(r) if r.items > 0) => {
+                self.step = Step::Confirm;
+                self.understood = false;
+                self.hold.reset();
+                self.focus = Some(Control::Understood);
+            }
+            (Step::Review, Control::Primary | Control::Secondary) => {
+                self.step = Step::Choose;
+                self.focus = Some(Control::Primary);
+                return Some(Action::Discard);
+            }
+            (_, Control::ViewList) => {
+                if let ReviewState::Ready(r) = &self.review {
+                    return r.list.clone().map(Action::OpenFile);
+                }
+            }
+            (_, Control::OpenFolder) => return Some(Action::OpenFolder),
+            (_, Control::Understood) => {
+                self.understood = !self.understood;
+                self.hold.reset();
+            }
+            (Step::Confirm, Control::Primary) => {
+                self.step = Step::Review;
+                self.focus = Some(Control::Primary);
+            }
+            (Step::Running, Control::Secondary) => {
+                self.paused = !self.paused;
+                return Some(Action::Pause(self.paused));
+            }
+            (Step::Running, Control::Primary) => {
+                self.cancelling = true;
+                return Some(Action::CancelDelete);
+            }
+            (Step::Running, Control::HideToTray) => return Some(Action::HideToTray),
+            (_, Control::ViewDeleted) => return self.result.as_ref().and_then(|r| r.csv.clone()).map(Action::OpenFile),
+            (_, Control::OpenIcloudPhotos) => return Some(Action::OpenUrl("https://www.icloud.com/photos/".into())),
+            (_, Control::Restore) => match self.restore {
+                RestoreState::Confirm => {
+                    self.restore = RestoreState::InProgress;
+                    return self.result.as_ref().map(|r| Action::Restore(r.session.clone()));
+                }
+                _ => self.restore = RestoreState::Confirm,
+            },
+            (Step::Result, Control::Primary) => return Some(Action::Close),
+            _ => {}
+        }
+        None
+    }
+
+    /// Starts holding down the free-up button (mouse or keyboard).
+    pub fn press_hold(&mut self, t: f64) {
+        if self.step == Step::Confirm && self.understood {
+            self.hold.press(t);
+        }
+    }
+
+    pub fn release_hold(&mut self) {
+        self.hold.release();
+    }
+
+    /// Advances time: when the hold completes, deletion starts.
+    pub fn tick(&mut self, t: f64) -> Option<Action> {
+        if self.step == Step::Confirm && self.hold.tick(t) {
+            self.step = Step::Running;
+            self.paused = false;
+            self.cancelling = false;
+            let (total, total_bytes) = match &self.review {
+                ReviewState::Ready(r) => (r.items, r.bytes),
+                _ => (0, 0),
+            };
+            let now = chrono::Utc::now().timestamp();
+            self.progress = Some(ReleaseProgress {
+                phase: crate::release_progress::ReleasePhase::Deleting,
+                done: 0,
+                total,
+                bytes_done: 0,
+                bytes_total: total_bytes,
+                started_unix: now,
+                updated_unix: now,
+                deleted: 0,
+                failed: 0,
+                days: self.criteria().days(),
+                per_sec: None,
+                error: None,
+                paused: false,
+                cancelled: false,
+                session: None,
+                wait_until: None,
+            });
+            self.focus = Some(Control::Secondary);
+            return Some(Action::Execute);
+        }
+        None
+    }
+
+    /// Tab / Shift+Tab: next enabled control.
+    pub fn move_focus(&mut self, back: bool) {
+        let list: Vec<Control> = self.controls().into_iter().map(|(c, _)| c).filter(|&c| self.enabled(c)).collect();
+        if list.is_empty() {
+            self.focus = None;
+            return;
+        }
+        let i = self.focus.and_then(|f| list.iter().position(|&c| c == f));
+        let n = list.len();
+        let j = match (i, back) {
+            (None, false) => 0,
+            (None, true) => n - 1,
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+        };
+        self.focus = Some(list[j]);
+    }
+
+    /// Arrow keys: within days or years, moves to (and selects, for days) the neighbor.
+    pub fn arrow(&mut self, dx: i32, dy: i32) {
+        match self.focus {
+            Some(Control::Preset(i)) => {
+                let j = (i as i32 + dx + dy).clamp(0, DAY_PRESETS.len() as i32 - 1) as usize;
+                self.activate(Control::Preset(j));
+            }
+            Some(Control::Year(a)) => {
+                let cols = self.year_columns();
+                let Some(i) = self.years.iter().position(|x| x.year == a) else { return };
+                let j = i as i32 + dx + dy * cols;
+                if (0..self.years.len() as i32).contains(&j) {
+                    self.focus = Some(Control::Year(self.years[j as usize].year));
+                }
+            }
+            Some(Control::DaysMode) if dy > 0 => self.focus = Some(Control::YearsMode),
+            Some(Control::YearsMode) if dy < 0 => self.focus = Some(Control::DaysMode),
+            _ => {}
+        }
+    }
+
+    pub fn event(&mut self, e: ReleaseEvent) {
+        match e {
+            ReleaseEvent::Plan(r) => {
+                if self.step == Step::Review {
+                    self.review = ReviewState::Ready(r);
+                }
+            }
+            ReleaseEvent::ReviewFailed(m) => {
+                if self.step == Step::Review {
+                    self.review = ReviewState::Error(m);
+                }
+            }
+            ReleaseEvent::Finished(r) => {
+                self.step = Step::Result;
+                self.result = Some(r);
+                self.restore = RestoreState::None;
+                self.focus = Some(Control::Primary);
+            }
+            ReleaseEvent::Failed(m) => {
+                self.step = Step::Review;
+                self.review = ReviewState::Error(m);
+            }
+            ReleaseEvent::Restored { restored, failed } => self.restore = RestoreState::Done { restored, failed },
+            ReleaseEvent::RestoreFailed(m) => self.restore = RestoreState::Error(m),
+        }
+    }
+}
+
+pub fn preset_text(i: usize) -> &'static str {
+    t([T::Preset30, T::Preset90, T::Preset180, T::Preset365, T::Preset730, T::Preset1095][i.min(5)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{con_idioma, Idioma};
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 2_000_000_000;
+
+    fn row(year: i32, days_ago: i64) -> InventoryRow {
+        row_ym(year, 6, days_ago)
+    }
+
+    fn row_ym(year: i32, month: u8, days_ago: i64) -> InventoryRow {
+        InventoryRow { year, month, date_unix: NOW - days_ago * DAY, added_unix: None, personal: true, releasable: true, complete: true, bytes: 1_000, atypical: false, is_video: false }
+    }
+
+    fn wizard() -> Wizard {
+        Wizard::new(vec![row(2026, 5), row(2025, 200), row(2024, 600), row(2024, 650), row(2019, 2500)], NOW)
+    }
+
+    #[test]
+    fn hold_button_two_seconds() {
+        let mut m = HoldButton::default();
+        m.press(10.0);
+        assert!(!m.tick(11.0));
+        assert!((m.progress(11.0) - 0.5).abs() < 1e-9);
+        m.release();
+        assert_eq!(m.progress(11.5), 0.0, "releasing early cancels");
+        m.press(20.0);
+        m.press(21.0); // key repeat: does not reset
+        assert!(m.is_pressed());
+        assert!(m.tick(22.0));
+        assert!(!m.tick(23.0), "only once");
+        m.release();
+        assert_eq!(m.progress(30.0), 1.0, "done stays done");
+    }
+
+    #[test]
+    fn choosing_days_and_years_updates_selection_immediately() {
+        let mut a = wizard();
+        assert_eq!(a.selection().items, 4, "30 days: everything except 5 days ago");
+        a.activate(Control::Preset(3)); // 1 year
+        assert_eq!((a.criteria(), a.selection().items), (Criteria::KeepDays(365), 3));
+        a.activate(Control::YearsMode);
+        assert_eq!(a.selection().items, 0);
+        assert!(!a.enabled(Control::Primary), "cannot continue without chosen years");
+        assert!(!a.enabled(Control::Year(2026)), "2026 has nothing releasable yet");
+        a.activate(Control::Year(2024));
+        assert_eq!((a.selection().items, a.selection().bytes), (2, 2_000));
+        a.activate(Control::Year(2024));
+        assert!(a.chosen_years.is_empty(), "second click unchecks");
+        assert_eq!(a.years.iter().map(|x| x.year).collect::<Vec<_>>(), vec![2026, 2025, 2024, 2019]);
+    }
+
+    #[test]
+    fn keep_mode_with_whole_year_and_specific_months() {
+        // Keep all of 2026 + Nov & Dec 2025 -> delete Oct 2025 and 2024.
+        let inv = vec![
+            row_ym(2026, 12, 5),   // last 30 days
+            row_ym(2026, 4, 240),  // kept by 2026
+            row_ym(2025, 12, 370), // kept by Dec 2025
+            row_ym(2025, 11, 400), // kept by Nov 2025
+            row_ym(2025, 10, 430), // freed
+            row_ym(2024, 6, 900),  // freed
+        ];
+        let mut a = Wizard::new(inv, NOW);
+        a.activate(Control::YearsMode);
+        a.activate(Control::PeriodActionKeep);
+        assert!(a.enabled(Control::Year(2026)), "in Keep mode, 2026 can be checked to keep it");
+        a.activate(Control::Year(2026));
+        a.activate(Control::ExpandYear(2025));
+        a.activate(Control::Month(2025, 11));
+        a.activate(Control::Month(2025, 12));
+        a.activate(Control::BackToYears);
+        assert_eq!(a.selected_months_in_year(2026), 12);
+        assert_eq!(a.selected_months_in_year(2025), 2);
+        assert_eq!((a.selection().items, a.selection().bytes), (2, 2_000));
+        assert!(matches!(a.criteria(), Criteria::ExcludeMonths(_)));
+    }
+
+    #[test]
+    fn full_flow_with_actions() {
+        con_idioma(Idioma::Es, || {
+            let mut a = wizard();
+            let Some(Action::Review(c)) = a.activate(Control::Primary) else { panic!() };
+            assert_eq!(c, Criteria::KeepDays(30));
+            assert_eq!((a.step, a.footer_text(Control::Primary)), (Step::Review, Some("Cancelar")));
+            a.event(ReleaseEvent::Plan(PlanSummary { items: 4, bytes: 4_000, list: Some("plan.csv".into()), ..Default::default() }));
+            assert!(a.controls().iter().any(|(c, _)| *c == Control::ViewList));
+            assert_eq!(a.activate(Control::ViewList), Some(Action::OpenFile("plan.csv".into())));
+            a.activate(Control::Primary);
+            assert_eq!(a.step, Step::Confirm);
+            // Without the checkbox, holding does nothing.
+            a.press_hold(0.0);
+            assert_eq!(a.tick(5.0), None);
+            a.activate(Control::Understood);
+            a.press_hold(10.0);
+            assert_eq!(a.tick(11.0), None);
+            assert_eq!(a.tick(12.0), Some(Action::Execute));
+            assert_eq!(a.step, Step::Running);
+            assert_eq!(a.activate(Control::Secondary), Some(Action::Pause(true)));
+            assert_eq!(a.footer_text(Control::Secondary), Some("Reanudar"));
+            assert_eq!(a.activate(Control::Primary), Some(Action::CancelDelete));
+            assert!(!a.enabled(Control::Primary));
+            a.event(ReleaseEvent::Finished(FinalSummary { deleted: 3, bytes: 3_000, session: "s1".into(), cancelled: true, ..Default::default() }));
+            assert_eq!(a.step, Step::Result);
+            assert_eq!(a.activate(Control::Restore), None, "first asks to confirm");
+            assert_eq!(a.activate(Control::Restore), Some(Action::Restore("s1".into())));
+            a.event(ReleaseEvent::Restored { restored: 3, failed: 0 });
+            assert!(!a.controls().iter().any(|(c, _)| *c == Control::Restore));
+            assert_eq!(a.activate(Control::Primary), Some(Action::Close));
+        });
+    }
+
+    #[test]
+    fn going_back_discards_plan_and_errors() {
+        con_idioma(Idioma::Es, || {
+            let mut a = wizard();
+            a.activate(Control::Primary);
+            a.event(ReleaseEvent::Plan(PlanSummary::default()));
+            assert_eq!(a.footer_text(Control::Primary), Some("Atrás"), "nothing to free: only back");
+            assert_eq!(a.activate(Control::Primary), Some(Action::Discard));
+            assert_eq!(a.step, Step::Choose);
+            a.activate(Control::Primary);
+            assert_eq!(a.activate(Control::Primary), Some(Action::CancelReview));
+            a.activate(Control::Primary);
+            a.event(ReleaseEvent::ReviewFailed("sin red".into()));
+            assert_eq!(a.review, ReviewState::Error("sin red".into()));
+        });
+    }
+
+    #[test]
+    fn keyboard_tab_and_arrows() {
+        let mut a = wizard();
+        a.move_focus(false);
+        assert_eq!(a.focus, Some(Control::DaysMode));
+        a.move_focus(false);
+        assert_eq!(a.focus, Some(Control::Preset(0)));
+        a.arrow(1, 0);
+        assert_eq!((a.focus, a.preset), (Some(Control::Preset(1)), 1));
+        a.move_focus(true);
+        a.move_focus(true);
+        a.move_focus(true);
+        assert_eq!(a.focus, Some(Control::Primary), "Shift+Tab wraps around");
+        a.activate(Control::YearsMode);
+        a.move_focus(false);
+        // Years with nothing releasable do not receive focus.
+        assert_eq!(a.focus, Some(Control::Year(2025)));
+        a.arrow(1, 0);
+        assert_eq!(a.focus, Some(Control::Year(2024)));
+        assert!(!a.name(Control::Preset(2)).is_empty());
+    }
+
+    #[test]
+    fn controls_inside_window_and_non_overlapping() {
+        let mut inv = Vec::new();
+        for year in 2004..2027 {
+            inv.push(row(year, (2027 - year as i64) * 365));
+        }
+        let mut a = Wizard::new(inv, NOW);
+        a.activate(Control::YearsMode);
+        for step in Step::ALL {
+            a.step = step;
+            a.review = ReviewState::Ready(PlanSummary { items: 1, list: Some("x".into()), ..Default::default() });
+            a.result = Some(FinalSummary { deleted: 1, csv: Some("y".into()), ..Default::default() });
+            let cs = a.controls();
+            for (i, (c, r)) in cs.iter().enumerate() {
+                assert!(r.x >= M && r.x + r.w <= WIDTH - M + 1 && r.y >= CONTENT_Y && r.y + r.h <= HEIGHT, "{step:?} {c:?} {r:?}");
+                for (c2, r2) in &cs[i + 1..] {
+                    let overlaps = r.x < r2.x + r2.w && r2.x < r.x + r.w && r.y < r2.y + r2.h && r2.y < r.y + r.h;
+                    assert!(!overlaps, "{step:?}: {c:?} and {c2:?}");
+                }
+            }
+        }
+        let last = a.year_rect(a.years.len() - 1);
+        assert!(last.y + last.h <= 460, "year grid fits above summary: {last:?}");
+    }
+}

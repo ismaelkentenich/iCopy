@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
@@ -90,20 +90,20 @@
     <p class="sub" id="sub"></p>
   </div>
 
-  <!-- Apple ID y contraseña -->
+  <!-- Apple ID and password -->
   <form id="f-cred" hidden autocomplete="off">
     <label><span id="l-id"></span><input id="apple-id" type="email" spellcheck="false" autocapitalize="off" autocomplete="username"></label>
     <label><span id="l-pw"></span><input id="password" type="password" autocomplete="current-password"></label>
     <div class="aviso" id="aviso-cred"></div>
   </form>
 
-  <!-- Código de 6 dígitos -->
+  <!-- 6-digit code -->
   <form id="f-codigo" hidden autocomplete="off">
     <div class="codigo" id="casillas"></div>
     <div class="aviso" id="aviso-codigo"></div>
   </form>
 
-  <!-- Comprobando / ya con sesión / listo -->
+  <!-- Checking / already signed in / ready -->
   <div class="estado" id="estado" hidden>
     <div class="rueda" id="e-rueda"></div>
     <div class="marca" id="e-marca" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
@@ -123,11 +123,11 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const ipc = window.ipc;
-  // Textos de botones y etiquetas: los pone Rust (i18n.rs) con window.icopy.textos antes de cargar.
+  // Button and label strings: injected by Rust (i18n.rs) via window.icopy.textos before loading.
   const T = Object.assign({
-    LogAppleId: "Apple ID", LogContrasena: "Contraseña", LogCodigo: "Código de verificación",
-    LogCancelar: "Cancelar", LogEntrar: "Entrar", LogVerificar: "Verificar",
-    LogCambiar: "Cambiar de cuenta", LogCerrar: "Cerrar",
+    LogAppleId: "Apple ID", LogContrasena: "Password", LogCodigo: "Verification code",
+    LogCancelar: "Cancel", LogEntrar: "Sign in", LogVerificar: "Verify",
+    LogCambiar: "Switch account", LogCerrar: "Close",
   }, (window.icopy && window.icopy.textos) || {});
 
   let paso = "";
@@ -135,7 +135,7 @@
 
   const enviar = (msg) => { if (ipc) ipc.postMessage(JSON.stringify(msg)); };
 
-  // Seis casillas con avance automático, retroceso, flechas y pegado.
+  // Six boxes with auto-advance, backspace, arrow keys, and paste.
   const casillas = [];
   for (let i = 0; i < 6; i++) {
     if (i === 3) { const h = document.createElement("span"); h.className = "hueco"; $("casillas").appendChild(h); }
@@ -166,7 +166,7 @@
   function revisarCodigo() {
     const listo = codigo().length === 6;
     $("b-principal").disabled = !listo || ocupado;
-    if (listo && !ocupado) principal(); // al completar el código se envía solo
+    if (listo && !ocupado) principal(); // auto-submit once the code is complete
   }
 
   function revisarCred() {
@@ -179,7 +179,7 @@
     if (ocupado || $("b-principal").disabled) return;
     if (paso === "credenciales") {
       enviar({ accion: "entrar", apple_id: $("apple-id").value.trim(), password: $("password").value });
-      $("password").value = ""; // la contraseña no se queda en la página
+      $("password").value = ""; // password is never kept in the page
     } else if (paso === "codigo") {
       enviar({ accion: "codigo", codigo: codigo() });
     } else {
@@ -201,7 +201,7 @@
     b.textContent = texto || "";
   }
 
-  // Estado que manda Rust: {paso, titulo, sub, error, info, apple_id, ocupado}
+  // State sent by Rust: {paso, titulo, sub, error, info, apple_id, ocupado}
   function estado(s) {
     const cambia = s.paso !== paso;
     paso = s.paso; ocupado = !!s.ocupado;
@@ -240,7 +240,7 @@
       pie.className = "centro"; boton(bs, "", false); boton(bp, T.LogCerrar); bp.disabled = false; bp.focus();
     } else if (paso === "fallo") {
       pie.className = "centro"; boton(bs, "", false); boton(bp, T.LogCerrar); bp.disabled = false;
-    } else { // comprobando
+    } else { // checking
       pie.className = "centro"; boton(bs, T.LogCancelar); boton(bp, "", false);
     }
     if (ocupado && !bp.hidden) { bp.disabled = true; bp.insertAdjacentHTML("afterbegin", '<span class="rueda"></span>'); }
@@ -254,25 +254,25 @@
   $("icono").hidden = !$("icono").src;
   document.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  // Con Rust: avisar de que la página está lista para recibir el primer estado.
+  // With Rust: notify that the page is ready to receive the initial state.
   if (ipc) enviar({ accion: "lista" });
 
-  // Demostración en un navegador (sin Rust): login.html?paso=codigo&tema=oscuro&ocupado=1&error=1
+  // Browser demo (without Rust): login.html?paso=codigo&tema=oscuro&ocupado=1&error=1
   if (!ipc) {
     const q = new URLSearchParams(location.search);
     if (q.get("tema")) document.documentElement.dataset.tema = q.get("tema");
     const p = q.get("paso") || "credenciales";
     const ejemplos = {
-      comprobando: { titulo: "Inicia sesión en iCloud", sub: "", info: "Mirando si la sesión de yo@ejemplo.com sigue activa…" },
-      ya: { titulo: "Ya tienes sesión iniciada", sub: "", info: "Sesión activa como yo@ejemplo.com. iCopy te avisará cuando caduque." },
-      credenciales: { titulo: "Inicia sesión en iCloud", sub: "Usa tu Apple ID. La contraseña solo se envía a Apple; iCopy no la guarda.", apple_id: "yo@ejemplo.com" },
-      codigo: { titulo: "Código de verificación", sub: "Escribe el código de 6 dígitos que apareció en tu iPhone.", info: "Apple ha enviado un código a tu iPhone." },
-      listo: { titulo: "Sesión iniciada", sub: "", info: "Dura unos 2 meses; iCopy te avisará cuando caduque." },
-      fallo: { titulo: "Inicia sesión en iCloud", sub: "", info: "", error: "No pude comprobar la sesión: sin conexión" },
+      comprobando: { titulo: "Sign in to iCloud", sub: "", info: "Checking whether the session for yo@ejemplo.com is still active…" },
+      ya: { titulo: "Already signed in", sub: "", info: "Active session as yo@ejemplo.com. iCopy will notify you when it expires." },
+      credenciales: { titulo: "Sign in to iCloud", sub: "Use your Apple ID. Your password is only sent to Apple; iCopy never saves it.", apple_id: "yo@ejemplo.com" },
+      codigo: { titulo: "Verification code", sub: "Enter the 6-digit code that appeared on your iPhone.", info: "Apple sent a code to your iPhone." },
+      listo: { titulo: "Signed in", sub: "", info: "Lasts about 2 months; iCopy will notify you when it expires." },
+      fallo: { titulo: "Sign in to iCloud", sub: "", info: "", error: "Could not check session: offline" },
     };
     const s = Object.assign({ paso: p }, ejemplos[p] || ejemplos.credenciales);
-    if (q.get("error")) s.error = p === "codigo" ? "Código incorrecto, prueba otra vez." : "Apple ID o contraseña incorrectos";
-    if (q.get("ocupado")) { s.ocupado = true; s.info = p === "codigo" ? "Verificando el código…" : "Conectando con Apple…"; }
+    if (q.get("error")) s.error = p === "codigo" ? "Incorrect code, please try again." : "Incorrect Apple ID or password";
+    if (q.get("ocupado")) { s.ocupado = true; s.info = p === "codigo" ? "Verifying code…" : "Connecting to Apple…"; }
     estado(s);
     if (q.get("ocupado") && p === "codigo") repartir("482", 0);
   }

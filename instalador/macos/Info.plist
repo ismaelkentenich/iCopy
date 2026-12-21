@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Plantilla: empaquetar-mac.sh sustituye __VERSION__ por la de icopia/Cargo.toml. -->
+<!-- Template: empaquetar-mac.sh replaces __VERSION__ with the version from icopia/Cargo.toml. -->
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
@@ -22,13 +22,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleDevelopmentRegion</key>
-    <string>es</string>
+    <string>en</string>
     <key>CFBundleLocalizations</key>
     <array>
         <string>es</string>
         <string>en</string>
     </array>
-    <!-- App de la barra de menús: sin icono en el Dock. -->
+    <!-- Menu bar app: no Dock icon. -->
     <key>LSUIElement</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -38,6 +38,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>iCopy · Código abierto (MIT)</string>
+    <string>iCopy · Open source (MIT)</string>
 </dict>
 </plist>

@@ -1,107 +1,107 @@
-//! Flujo de inicio de sesión (contraseña + código 2FA), común a `icopia login` y a `icopia-login`.
+//! Sign-in flow (password + 2FA code), shared by `icopia login` and `icopia-login`.
+use crate::bridge::Bridge;
 use crate::i18n::{t, tf, T};
-use crate::fuente::ErrorFuente;
-use crate::puente::Puente;
+use crate::source::SourceError;
 
-/// Códigos incorrectos que se toleran antes de pedir que se empiece de nuevo.
-pub const MAX_FALLOS_CODIGO: u32 = 3;
+/// Incorrect codes tolerated before asking to start over.
+pub const MAX_CODE_FAILURES: u32 = 3;
 
-/// Lo que el flujo necesita del puente (permite probarlo con un falso).
-pub trait PuenteLogin {
-    /// `true` si además hace falta el código 2FA.
-    fn login(&mut self, password: &str) -> Result<bool, ErrorFuente>;
-    fn codigo_2fa(&mut self, codigo: &str) -> Result<(), ErrorFuente>;
-    fn sesion(&mut self) -> Result<(), ErrorFuente>;
+/// What the flow needs from the bridge (allows testing with a fake).
+pub trait LoginBridge {
+    /// `true` if a 2FA code is also needed.
+    fn login(&mut self, password: &str) -> Result<bool, SourceError>;
+    fn code_2fa(&mut self, code: &str) -> Result<(), SourceError>;
+    fn session(&mut self) -> Result<(), SourceError>;
 }
 
-impl PuenteLogin for Puente {
-    fn login(&mut self, password: &str) -> Result<bool, ErrorFuente> {
-        Puente::login(self, password)
+impl LoginBridge for Bridge {
+    fn login(&mut self, password: &str) -> Result<bool, SourceError> {
+        Bridge::login(self, password)
     }
-    fn codigo_2fa(&mut self, codigo: &str) -> Result<(), ErrorFuente> {
-        Puente::codigo_2fa(self, codigo)
+    fn code_2fa(&mut self, code: &str) -> Result<(), SourceError> {
+        Bridge::code_2fa(self, code)
     }
-    fn sesion(&mut self) -> Result<(), ErrorFuente> {
-        Puente::sesion(self)
+    fn session(&mut self) -> Result<(), SourceError> {
+        Bridge::session(self)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Paso {
-    /// Hace falta el código de 6 dígitos.
-    PideCodigo,
-    /// Sesión iniciada y comprobada.
-    Hecho,
-    /// Error en el paso actual; se puede volver a intentar.
-    Reintentar(String),
-    /// Error que obliga a empezar de nuevo (contraseña).
-    Fallo(String),
+pub enum Step {
+    /// 6-digit code needed.
+    AskCode,
+    /// Session signed in and verified.
+    Done,
+    /// Error in current step; can retry.
+    Retry(String),
+    /// Error requiring starting over (password).
+    Failed(String),
 }
 
-/// "123 456" → Some("123456"); cualquier otra cosa que no sean 6 dígitos → None.
-pub fn normalizar_codigo(texto: &str) -> Option<String> {
-    let c: String = texto.chars().filter(|c| !c.is_whitespace()).collect();
+/// "123 456" -> Some("123456"); anything other than 6 ASCII digits -> None.
+pub fn normalize_code(text: &str) -> Option<String> {
+    let c: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     (c.len() == 6 && c.chars().all(|c| c.is_ascii_digit())).then_some(c)
 }
 
-/// Resultado de comprobar la sesión guardada antes de pedir la contraseña.
+/// Result of checking saved session before asking for password.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EstadoSesion {
-    Valida,
-    Caducada,
-    /// No se pudo comprobar (red, puente…): se ofrece iniciar sesión igualmente.
-    Desconocida(String),
+pub enum SessionState {
+    Valid,
+    Expired,
+    /// Could not verify (network, bridge...): still offer sign-in.
+    Unknown(String),
 }
 
-pub fn comprobar_sesion<P: PuenteLogin>(puente: &mut P) -> EstadoSesion {
-    match puente.sesion() {
-        Ok(()) => EstadoSesion::Valida,
-        Err(ErrorFuente::SesionCaducada) => EstadoSesion::Caducada,
-        Err(e) => EstadoSesion::Desconocida(e.to_string()),
+pub fn check_session<P: LoginBridge>(bridge: &mut P) -> SessionState {
+    match bridge.session() {
+        Ok(()) => SessionState::Valid,
+        Err(SourceError::SessionExpired) => SessionState::Expired,
+        Err(e) => SessionState::Unknown(e.to_string()),
     }
 }
 
-pub struct FlujoLogin<P> {
-    puente: P,
-    fallos: u32,
+pub struct LoginFlow<P> {
+    bridge: P,
+    failures: u32,
 }
 
-impl<P: PuenteLogin> FlujoLogin<P> {
-    pub fn new(puente: P) -> Self {
-        FlujoLogin { puente, fallos: 0 }
+impl<P: LoginBridge> LoginFlow<P> {
+    pub fn new(bridge: P) -> Self {
+        LoginFlow { bridge, failures: 0 }
     }
 
-    pub fn entrar(&mut self, password: &str) -> Paso {
-        match self.puente.login(password) {
-            Ok(true) => Paso::PideCodigo,
-            Ok(false) => self.comprobar(),
-            Err(ErrorFuente::Credenciales(_)) => Paso::Reintentar(t(T::LogIncorrectos).into()),
-            Err(e) => Paso::Reintentar(tf(T::LogSinConexion, &[("e", &e)])),
+    pub fn sign_in(&mut self, password: &str) -> Step {
+        match self.bridge.login(password) {
+            Ok(true) => Step::AskCode,
+            Ok(false) => self.verify_session(),
+            Err(SourceError::Credentials(_)) => Step::Retry(t(T::LogIncorrectos).into()),
+            Err(e) => Step::Retry(tf(T::LogSinConexion, &[("e", &e)])),
         }
     }
 
-    pub fn verificar(&mut self, codigo: &str) -> Paso {
-        let Some(codigo) = normalizar_codigo(codigo) else {
-            return Paso::Reintentar(t(T::LogSeisDigitos).trim_end_matches('.').into());
+    pub fn verify(&mut self, code: &str) -> Step {
+        let Some(code) = normalize_code(code) else {
+            return Step::Retry(t(T::LogSeisDigitos).trim_end_matches('.').into());
         };
-        match self.puente.codigo_2fa(&codigo) {
-            Ok(()) => self.comprobar(),
-            Err(ErrorFuente::Credenciales(_)) => {
-                self.fallos += 1;
-                if self.fallos >= MAX_FALLOS_CODIGO {
-                    Paso::Fallo(t(T::LogDemasiados).into())
+        match self.bridge.code_2fa(&code) {
+            Ok(()) => self.verify_session(),
+            Err(SourceError::Credentials(_)) => {
+                self.failures += 1;
+                if self.failures >= MAX_CODE_FAILURES {
+                    Step::Failed(t(T::LogDemasiados).into())
                 } else {
-                    Paso::Reintentar(t(T::LogCodigoMal).into())
+                    Step::Retry(t(T::LogCodigoMal).into())
                 }
             }
-            Err(e) => Paso::Fallo(tf(T::LogNoVerificado, &[("e", &e)])),
+            Err(e) => Step::Failed(tf(T::LogNoVerificado, &[("e", &e)])),
         }
     }
 
-    fn comprobar(&mut self) -> Paso {
-        match self.puente.sesion() {
-            Ok(()) => Paso::Hecho,
-            Err(e) => Paso::Fallo(tf(T::LogNoValida, &[("e", &e)])),
+    fn verify_session(&mut self) -> Step {
+        match self.bridge.session() {
+            Ok(()) => Step::Done,
+            Err(e) => Step::Failed(tf(T::LogNoValida, &[("e", &e)])),
         }
     }
 }
@@ -112,117 +112,117 @@ mod tests {
     use std::collections::VecDeque;
 
     #[derive(Default)]
-    struct Falso {
-        login: VecDeque<Result<bool, ErrorFuente>>,
-        codigos: VecDeque<Result<(), ErrorFuente>>,
-        sesion: VecDeque<Result<(), ErrorFuente>>,
-        enviados: Vec<String>,
+    struct Fake {
+        login: VecDeque<Result<bool, SourceError>>,
+        codes: VecDeque<Result<(), SourceError>>,
+        session: VecDeque<Result<(), SourceError>>,
+        sent: Vec<String>,
     }
 
-    impl PuenteLogin for Falso {
-        fn login(&mut self, _password: &str) -> Result<bool, ErrorFuente> {
-            self.login.pop_front().expect("login inesperado")
+    impl LoginBridge for Fake {
+        fn login(&mut self, _password: &str) -> Result<bool, SourceError> {
+            self.login.pop_front().expect("unexpected login")
         }
-        fn codigo_2fa(&mut self, codigo: &str) -> Result<(), ErrorFuente> {
-            self.enviados.push(codigo.to_string());
-            self.codigos.pop_front().expect("código inesperado")
+        fn code_2fa(&mut self, code: &str) -> Result<(), SourceError> {
+            self.sent.push(code.to_string());
+            self.codes.pop_front().expect("unexpected code")
         }
-        fn sesion(&mut self) -> Result<(), ErrorFuente> {
-            self.sesion.pop_front().expect("sesión inesperada")
+        fn session(&mut self) -> Result<(), SourceError> {
+            self.session.pop_front().expect("unexpected session")
         }
     }
 
-    fn mal() -> ErrorFuente {
-        ErrorFuente::Credenciales("x".into())
+    fn bad() -> SourceError {
+        SourceError::Credentials("x".into())
     }
 
     #[test]
-    fn normaliza_codigo() {
-        assert_eq!(normalizar_codigo("123456").as_deref(), Some("123456"));
-        assert_eq!(normalizar_codigo(" 123 456 ").as_deref(), Some("123456"));
-        assert_eq!(normalizar_codigo("12345"), None);
-        assert_eq!(normalizar_codigo("1234567"), None);
-        assert_eq!(normalizar_codigo("12a456"), None);
-        assert_eq!(normalizar_codigo("١٢٣٤٥٦"), None);
-        assert_eq!(normalizar_codigo(""), None);
+    fn normalizes_code() {
+        assert_eq!(normalize_code("123456").as_deref(), Some("123456"));
+        assert_eq!(normalize_code(" 123 456 ").as_deref(), Some("123456"));
+        assert_eq!(normalize_code("12345"), None);
+        assert_eq!(normalize_code("1234567"), None);
+        assert_eq!(normalize_code("12a456"), None);
+        assert_eq!(normalize_code("١٢٣٤٥٦"), None);
+        assert_eq!(normalize_code(""), None);
     }
 
     #[test]
-    fn sin_2fa_comprueba_sesion() {
-        let f = Falso { login: [Ok(false)].into(), sesion: [Ok(())].into(), ..Default::default() };
-        assert_eq!(FlujoLogin::new(f).entrar("pw"), Paso::Hecho);
+    fn without_2fa_checks_session() {
+        let f = Fake { login: [Ok(false)].into(), session: [Ok(())].into(), ..Default::default() };
+        assert_eq!(LoginFlow::new(f).sign_in("pw"), Step::Done);
     }
 
     #[test]
-    fn contrasena_incorrecta() {
-        let f = Falso { login: [Err(mal())].into(), ..Default::default() };
-        assert_eq!(FlujoLogin::new(f).entrar("pw"), Paso::Reintentar("Apple ID o contraseña incorrectos".into()));
+    fn wrong_password() {
+        let f = Fake { login: [Err(bad())].into(), ..Default::default() };
+        assert!(matches!(LoginFlow::new(f).sign_in("pw"), Step::Retry(_)));
     }
 
     #[test]
-    fn con_2fa_y_codigo_bueno() {
-        let f = Falso { login: [Ok(true)].into(), codigos: [Ok(())].into(), sesion: [Ok(())].into(), ..Default::default() };
-        let mut fl = FlujoLogin::new(f);
-        assert_eq!(fl.entrar("pw"), Paso::PideCodigo);
-        assert_eq!(fl.verificar("123 456"), Paso::Hecho);
-        assert_eq!(fl.puente.enviados, vec!["123456"]);
+    fn with_2fa_and_good_code() {
+        let f = Fake { login: [Ok(true)].into(), codes: [Ok(())].into(), session: [Ok(())].into(), ..Default::default() };
+        let mut fl = LoginFlow::new(f);
+        assert_eq!(fl.sign_in("pw"), Step::AskCode);
+        assert_eq!(fl.verify("123 456"), Step::Done);
+        assert_eq!(fl.bridge.sent, vec!["123456"]);
     }
 
     #[test]
-    fn codigo_mal_formado_no_llega_al_puente_ni_cuenta() {
-        let f = Falso { login: [Ok(true)].into(), codigos: [Ok(())].into(), sesion: [Ok(())].into(), ..Default::default() };
-        let mut fl = FlujoLogin::new(f);
-        fl.entrar("pw");
+    fn malformed_code_does_not_reach_bridge_or_count() {
+        let f = Fake { login: [Ok(true)].into(), codes: [Ok(())].into(), session: [Ok(())].into(), ..Default::default() };
+        let mut fl = LoginFlow::new(f);
+        fl.sign_in("pw");
         for _ in 0..5 {
-            assert!(matches!(fl.verificar("12"), Paso::Reintentar(_)));
+            assert!(matches!(fl.verify("12"), Step::Retry(_)));
         }
-        assert!(fl.puente.enviados.is_empty());
-        assert_eq!(fl.verificar("123456"), Paso::Hecho);
+        assert!(fl.bridge.sent.is_empty());
+        assert_eq!(fl.verify("123456"), Step::Done);
     }
 
     #[test]
-    fn reintenta_codigo_y_al_final_falla() {
-        let f = Falso { login: [Ok(true)].into(), codigos: [Err(mal()), Err(mal()), Err(mal())].into(), ..Default::default() };
-        let mut fl = FlujoLogin::new(f);
-        fl.entrar("pw");
-        assert!(matches!(fl.verificar("111111"), Paso::Reintentar(_)));
-        assert!(matches!(fl.verificar("222222"), Paso::Reintentar(_)));
-        assert!(matches!(fl.verificar("333333"), Paso::Fallo(_)));
+    fn retries_code_and_eventually_fails() {
+        let f = Fake { login: [Ok(true)].into(), codes: [Err(bad()), Err(bad()), Err(bad())].into(), ..Default::default() };
+        let mut fl = LoginFlow::new(f);
+        fl.sign_in("pw");
+        assert!(matches!(fl.verify("111111"), Step::Retry(_)));
+        assert!(matches!(fl.verify("222222"), Step::Retry(_)));
+        assert!(matches!(fl.verify("333333"), Step::Failed(_)));
     }
 
     #[test]
-    fn codigo_bueno_tras_un_fallo() {
-        let f = Falso {
+    fn good_code_after_one_failure() {
+        let f = Fake {
             login: [Ok(true)].into(),
-            codigos: [Err(mal()), Ok(())].into(),
-            sesion: [Ok(())].into(),
+            codes: [Err(bad()), Ok(())].into(),
+            session: [Ok(())].into(),
             ..Default::default()
         };
-        let mut fl = FlujoLogin::new(f);
-        fl.entrar("pw");
-        assert!(matches!(fl.verificar("111111"), Paso::Reintentar(_)));
-        assert_eq!(fl.verificar("222222"), Paso::Hecho);
+        let mut fl = LoginFlow::new(f);
+        fl.sign_in("pw");
+        assert!(matches!(fl.verify("111111"), Step::Retry(_)));
+        assert_eq!(fl.verify("222222"), Step::Done);
     }
 
     #[test]
-    fn comprobar_sesion_guardada() {
-        let mut f = Falso { sesion: [Ok(()), Err(ErrorFuente::SesionCaducada), Err(ErrorFuente::Otro("sin red".into()))].into(), ..Default::default() };
-        assert_eq!(comprobar_sesion(&mut f), EstadoSesion::Valida);
-        assert_eq!(comprobar_sesion(&mut f), EstadoSesion::Caducada);
-        assert!(matches!(comprobar_sesion(&mut f), EstadoSesion::Desconocida(m) if m.contains("sin red")));
+    fn checks_saved_session() {
+        let mut f = Fake { session: [Ok(()), Err(SourceError::SessionExpired), Err(SourceError::Other("no net".into()))].into(), ..Default::default() };
+        assert_eq!(check_session(&mut f), SessionState::Valid);
+        assert_eq!(check_session(&mut f), SessionState::Expired);
+        assert!(matches!(check_session(&mut f), SessionState::Unknown(m) if m.contains("no net")));
     }
 
     #[test]
-    fn sesion_invalida_al_final_es_fallo() {
-        let f = Falso { login: [Ok(false)].into(), sesion: [Err(ErrorFuente::SesionCaducada)].into(), ..Default::default() };
-        assert!(matches!(FlujoLogin::new(f).entrar("pw"), Paso::Fallo(_)));
+    fn invalid_session_at_end_is_failure() {
+        let f = Fake { login: [Ok(false)].into(), session: [Err(SourceError::SessionExpired)].into(), ..Default::default() };
+        assert!(matches!(LoginFlow::new(f).sign_in("pw"), Step::Failed(_)));
     }
 
     #[test]
-    fn error_de_red_en_codigo_es_fallo() {
-        let f = Falso { login: [Ok(true)].into(), codigos: [Err(ErrorFuente::Otro("red".into()))].into(), ..Default::default() };
-        let mut fl = FlujoLogin::new(f);
-        fl.entrar("pw");
-        assert!(matches!(fl.verificar("123456"), Paso::Fallo(_)));
+    fn network_error_on_code_is_failure() {
+        let f = Fake { login: [Ok(true)].into(), codes: [Err(SourceError::Other("net".into()))].into(), ..Default::default() };
+        let mut fl = LoginFlow::new(f);
+        fl.sign_in("pw");
+        assert!(matches!(fl.verify("123456"), Step::Failed(_)));
     }
 }

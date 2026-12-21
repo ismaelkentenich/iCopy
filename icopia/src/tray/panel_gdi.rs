@@ -1,0 +1,2314 @@
+//! Progress panel drawing onto an in-memory bitmap: hand-painted anti-aliased shapes
+//! and GDI text (ClearType, Segoe UI). Used by the tray and `examples/panel_demo`.
+use crate::i18n::{t, T};
+use crate::tray::icon::{self, APP};
+use crate::tray::panel::{Indicator, ReleaseTone, View};
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi as gdi;
+
+/// Minimum panel size in pixels at 96 dpi (without the free-up-space section).
+pub const WIDTH: i32 = 360;
+pub const HEIGHT: i32 = 372;
+/// Comfortable default window size in logical pixels at 96 dpi.
+pub const DEFAULT_WIDTH: i32 = 660;
+pub const DEFAULT_HEIGHT: i32 = 624;
+/// Top tab bar height in pixels at 96 dpi (used by the main desktop window).
+pub const TAB_BAR_H: i32 = 44;
+/// Maximum content column width when the window is wide or maximized (divisible cleanly for 2 & 3 buttons).
+const MAX_CONTENT_WIDTH: i32 = 762;
+const P: i32 = 16;
+/// Height of the footer with buttons.
+const FOOTER_HEIGHT: i32 = 64;
+/// Free-up-space card: where it starts, its height, and how much the panel grows with it.
+const RELEASE_Y: i32 = 300;
+const RELEASE_HEIGHT: i32 = 110;
+const EXTRA_RELEASE: i32 = RELEASE_HEIGHT + 8;
+
+/// Panel height (96 dpi) for this view: grows if the free-up-space section is present.
+pub fn height(v: &View) -> i32 {
+    if v.release.is_some() {
+        HEIGHT + EXTRA_RELEASE
+    } else {
+        HEIGHT
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Pause,
+    /// "Free up space…" (only when backup is up to date).
+    Release,
+    Folder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Backup,
+    Accounts,
+    FreeSpace,
+    Settings,
+    Logs,
+    Help,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [Tab::Backup, Tab::Accounts, Tab::FreeSpace, Tab::Settings, Tab::Logs, Tab::Help];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Backup => t(T::TabCopia),
+            Tab::Accounts => t(T::TabCuentas),
+            Tab::FreeSpace => t(T::TabLiberar),
+            Tab::Settings => t(T::TabAjustes),
+            Tab::Logs => t(T::TabLogs),
+            Tab::Help => t(T::TabAyuda),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreePreset {
+    AllDownloaded,
+    VideosOnly,
+    DownloadedPeriods,
+    Keep6Months,
+    Keep1Year,
+    CustomPeriods,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FreeSpaceView {
+    pub all_items: u64,
+    pub all_bytes: u64,
+    pub photos_count: u64,
+    pub photos_bytes: u64,
+    pub videos_count: u64,
+    pub videos_bytes: u64,
+    pub periods_spec: Option<String>,
+    pub periods_items: u64,
+    pub periods_bytes: u64,
+    pub keep_6m_items: u64,
+    pub keep_6m_bytes: u64,
+    pub keep_1y_items: u64,
+    pub keep_1y_bytes: u64,
+    pub has_deleted_csv: bool,
+    pub recent_deletions: Vec<crate::registry::DeleteSession>,
+    /// Index of session waiting for second click to confirm restore.
+    pub confirm_restore: Option<usize>,
+    /// Inline local verification progress `(done, total)` when active.
+    pub verifying: Option<(usize, usize)>,
+    /// Vertical scroll offset in 96-dpi pixels for the Free up body.
+    pub scroll: i32,
+}
+
+impl FreeSpaceView {
+    pub fn presets(&self) -> Vec<FreePreset> {
+        let mut v = vec![FreePreset::AllDownloaded, FreePreset::VideosOnly];
+        if self.periods_spec.is_some() {
+            v.push(FreePreset::DownloadedPeriods);
+        }
+        v.push(FreePreset::Keep6Months);
+        v.push(FreePreset::Keep1Year);
+        v.push(FreePreset::CustomPeriods);
+        v
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsView {
+    pub auto_check: bool,
+    pub interval_hours: u64,
+    pub auto_save: bool,
+    pub concurrency: usize,
+    pub use_periods: bool,
+    pub periods_input: String,
+    pub periods_focused: bool,
+    /// Periods (`YYYY-MM`) discovered in the active account's latest iCloud scan.
+    pub available_periods: Vec<crate::registry::PeriodAvailability>,
+    /// When `Some(year)`, shows only the discovered months of `year` for toggling.
+    pub expanded_year: Option<i32>,
+    pub media_filter: crate::config::MediaFilter,
+    pub min_free_gb: u64,
+    pub quiet_hours: Option<String>,
+    pub verify_interval_days: u32,
+    pub free_alert_gb: u64,
+    pub notify_mode: crate::config::NotifyMode,
+    pub domain: crate::config::Domain,
+    pub language: Option<String>,
+    pub autostart: bool,
+    pub auto_update: bool,
+    pub saved_flash: bool,
+    /// Vertical scroll offset in 96-dpi pixels for the Settings body.
+    pub scroll: i32,
+}
+
+impl SettingsView {
+    /// Distinct years discovered from iCloud: `(year, total_items, pending_items)`, newest to oldest (max 8).
+    pub fn available_years(&self) -> Vec<(i32, u64, u64)> {
+        let mut map: std::collections::BTreeMap<i32, (u64, u64)> = Default::default();
+        for p in &self.available_periods {
+            let e = map.entry(p.year).or_insert((0, 0));
+            e.0 += p.total;
+            e.1 += p.pending;
+        }
+        map.into_iter().rev().take(8).map(|(y, (t, pend))| (y, t, pend)).collect()
+    }
+
+    /// Discovered months present in `year`: `(month, total_items, pending_items)`, newest to oldest.
+    pub fn available_months_in(&self, year: i32) -> Vec<(u8, u64, u64)> {
+        self.available_periods
+            .iter()
+            .filter(|p| p.year == year)
+            .map(|p| (p.month, p.total, p.pending))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogSource {
+    #[default]
+    App,
+    Bridge,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LogsView {
+    pub source: LogSource,
+    pub path: Option<String>,
+    pub lines: Vec<String>,
+    /// Scroll offset in lines from the bottom (0 = pinned to latest).
+    pub scroll: usize,
+    /// Brief "Copied!" feedback flag after clicking Copy or pressing Ctrl+C.
+    pub copied: bool,
+    /// Brief "Exported!" feedback flag after exporting diagnostic `.zip`.
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountsView {
+    pub active: Option<String>,
+    pub accounts: Vec<String>,
+    pub base_dest: Option<String>,
+    pub sync_all: bool,
+}
+
+/// Interactive element under the cursor in the tabbed main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Tab(Tab),
+    BackupButton(Button),
+    AccountRow(usize),
+    AccountsSyncAll,
+    AddAccount,
+    SignInActive,
+    LogoutActive,
+    ChangeDest,
+    FreePresetRow(FreePreset),
+    FreeRestore(usize),
+    FreeOpenWizard,
+    FreeVerifyAll,
+    FreeVerifyFolder,
+    FreeViewDeleted,
+    SetAutoCheck,
+    SetInterval,
+    SetAutoSave,
+    SetConcurrency,
+    SetScopeAll,
+    SetScopePeriods,
+    SetPeriodsInput,
+    SetPeriodQuick(usize),
+    SetCheckNow,
+    SetToggleYear(i32),
+    SetExpandYear(i32),
+    SetBackToYears,
+    SetToggleMonth(i32, u8),
+    SetMediaFilter,
+    SetMinFreeGb,
+    SetQuietHours,
+    SetVerifyDays,
+    SetFreeAlertGb,
+    SetNotifyMode,
+    SetDomain,
+    SetLanguage,
+    SetAutostart,
+    SetAutoUpdate,
+    SettingsSave,
+    SettingsReset,
+    LogsSource(LogSource),
+    LogsRefresh,
+    LogsCopy,
+    LogsExportZip,
+    LogsOpenFolder,
+    LogsClear,
+    Scrollbar,
+    HelpOpenFolder,
+}
+
+/// Footer layout: panel height (96 dpi) and whether it includes the free-up-space button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footer {
+    pub height: i32,
+    pub release: bool,
+}
+
+impl Default for Footer {
+    fn default() -> Self {
+        Footer { height: HEIGHT, release: false }
+    }
+}
+
+pub fn footer(v: &View) -> Footer {
+    Footer { height: height(v), release: v.release_button }
+}
+
+impl Footer {
+    pub fn buttons(self) -> Vec<Button> {
+        if self.release {
+            vec![Button::Pause, Button::Release, Button::Folder]
+        } else {
+            vec![Button::Pause, Button::Folder]
+        }
+    }
+}
+
+/// Horizontal content bounds `(offset_x, content_width)` at 96 dpi.
+/// Centers the content cleanly when the window is wider than `MAX_CONTENT_WIDTH`.
+pub fn content_bounds(canvas_w: i32) -> (i32, i32) {
+    let cw = canvas_w.clamp(WIDTH, MAX_CONTENT_WIDTH);
+    let ox = ((canvas_w - cw) / 2).max(0);
+    (ox, cw)
+}
+
+/// Rectangle `(x, y, width, height)` of a button, in pixels at 96 dpi for the default `WIDTH`.
+pub fn button_rect(b: Button, footer: Footer) -> (i32, i32, i32, i32) {
+    button_rect_in(b, footer, WIDTH, footer.height)
+}
+
+/// Rectangle `(x, y, width, height)` of a button inside a window of `(canvas_w, canvas_h)` at 96 dpi.
+pub fn button_rect_in(b: Button, footer: Footer, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let buttons = footer.buttons();
+    let n = buttons.len() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = (cw - 2 * P - 8 * (n - 1)) / n;
+    let h = canvas_h.max(footer.height);
+    let y = h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    let i = buttons.iter().position(|&x| x == b).unwrap_or(0) as i32;
+    (ox + P + i * (w + 8), y, w, 32)
+}
+
+/// Button under a point in pixels at 96 dpi (default `WIDTH`).
+pub fn button_at(x: f64, y: f64, footer: Footer) -> Option<Button> {
+    button_at_in(x, y, footer, WIDTH, footer.height)
+}
+
+/// Button under a point in pixels at 96 dpi inside a window of `(canvas_w, canvas_h)`.
+pub fn button_at_in(x: f64, y: f64, footer: Footer, canvas_w: i32, canvas_h: i32) -> Option<Button> {
+    footer.buttons().into_iter().find(|&b| {
+        let (bx, by, bw, bh) = button_rect_in(b, footer, canvas_w, canvas_h);
+        x >= bx as f64 && x < (bx + bw) as f64 && y >= by as f64 && y < (by + bh) as f64
+    })
+}
+
+/// Does Windows use dark theme for apps?
+pub fn dark_theme() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|v| v == 0)
+        .unwrap_or(false)
+}
+
+pub(crate) type Rgb = [u8; 3];
+
+pub(crate) struct Palette {
+    pub(crate) bg: Rgb,
+    pub(crate) footer: Rgb,
+    pub(crate) line: Rgb,
+    pub(crate) card: Rgb,
+    pub(crate) card_border: Rgb,
+    pub(crate) text: Rgb,
+    pub(crate) secondary: Rgb,
+    pub(crate) track: Rgb,
+    pub(crate) accent: Rgb,
+    pub(crate) accent_text: Rgb,
+    /// Primary button fill: deep blue so white text has sufficient contrast (>= 4.5:1).
+    pub(crate) accent_btn: Rgb,
+    pub(crate) accent_btn_hover: Rgb,
+    pub(crate) btn: Rgb,
+    pub(crate) btn_hover: Rgb,
+    pub(crate) btn_border: Rgb,
+    pub(crate) green: Rgb,
+    pub(crate) gray: Rgb,
+    pub(crate) orange: Rgb,
+    pub(crate) red: Rgb,
+    /// "Free up space" accent (deleting in iCloud): amber.
+    pub(crate) amber: Rgb,
+}
+
+pub(crate) const LIGHT: Palette = Palette {
+    bg: [243, 243, 243],
+    footer: [238, 238, 238],
+    line: [224, 224, 224],
+    card: [251, 251, 251],
+    card_border: [229, 229, 229],
+    text: [27, 27, 27],
+    secondary: [96, 96, 96],
+    track: [214, 214, 214],
+    accent: [0, 95, 184],
+    accent_text: [255, 255, 255],
+    accent_btn: [0, 95, 184],
+    accent_btn_hover: [0, 84, 163],
+    btn: [251, 251, 251],
+    btn_hover: [246, 246, 246],
+    btn_border: [216, 216, 216],
+    green: [15, 123, 15],
+    gray: [138, 138, 138],
+    orange: [202, 92, 0],
+    red: [196, 43, 28],
+    amber: [160, 88, 0],
+};
+
+pub(crate) const DARK: Palette = Palette {
+    bg: [36, 36, 36],
+    footer: [29, 29, 29],
+    line: [56, 56, 56],
+    card: [45, 45, 45],
+    card_border: [56, 56, 56],
+    text: [255, 255, 255],
+    secondary: [200, 200, 200],
+    track: [72, 72, 72],
+    accent: [96, 205, 255],
+    accent_text: [255, 255, 255],
+    accent_btn: [0, 95, 184],
+    accent_btn_hover: [0, 108, 207],
+    btn: [55, 55, 55],
+    btn_hover: [62, 62, 62],
+    btn_border: [70, 70, 70],
+    green: [108, 203, 95],
+    gray: [150, 150, 150],
+    orange: [252, 160, 70],
+    red: [255, 153, 164],
+    amber: [255, 189, 66],
+};
+
+fn colorref(c: Rgb) -> u32 {
+    c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16
+}
+
+/// In-memory bitmap (BGRA, top-down) with its DC.
+pub struct Canvas {
+    dc: gdi::HDC,
+    bmp: gdi::HBITMAP,
+    old: gdi::HGDIOBJ,
+    bits: *mut u8,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Canvas {
+    pub fn new(width: i32, height: i32) -> Canvas {
+        unsafe {
+            let dc = gdi::CreateCompatibleDC(std::ptr::null_mut());
+            let mut info: gdi::BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<gdi::BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let bmp = gdi::CreateDIBSection(dc, &info, gdi::DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let old = gdi::SelectObject(dc, bmp);
+            Canvas { dc, bmp, old, bits: bits as *mut u8, width, height }
+        }
+    }
+
+    pub fn dc(&self) -> gdi::HDC {
+        self.dc
+    }
+
+    /// BGRA pixels.
+    pub fn pixels(&self) -> &[u8] {
+        unsafe {
+            gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, (self.width * self.height * 4) as usize)
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            gdi::GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize)
+        }
+    }
+
+    /// Anti-aliased rounded rectangle (coordinates in physical pixels).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn box_fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, alpha: f32) {
+        let (width, height) = (self.width, self.height);
+        let px = self.pixels_mut();
+        let r = r.min(w / 2.0).min(h / 2.0);
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+        let x0 = (x.floor() as i32).max(0);
+        let x1 = ((x + w).ceil() as i32).min(width);
+        let y0 = (y.floor() as i32).max(0);
+        let y1 = ((y + h).ceil() as i32).min(height);
+        for py in y0..y1 {
+            for pxl in x0..x1 {
+                let qx = (pxl as f32 + 0.5 - cx).abs() - hx;
+                let qy = (py as f32 + 0.5 - cy).abs() - hy;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let d = outside + qx.max(qy).min(0.0) - r;
+                // For straight shapes, exact per-pixel coverage at edges.
+                let cov = (0.5 - d).clamp(0.0, 1.0)
+                    * ((pxl as f32 + 1.0).min(x + w) - (pxl as f32).max(x)).clamp(0.0, 1.0)
+                    * ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).clamp(0.0, 1.0);
+                let a = cov * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let i = ((py * width + pxl) * 4) as usize;
+                for (k, channel) in [2usize, 1, 0].into_iter().enumerate() {
+                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[channel] as f32 * a).round() as u8;
+                }
+                px[i + 3] = 255;
+            }
+        }
+    }
+
+    /// Unpremultiplied RGBA image.
+    pub(crate) fn image(&mut self, rgba: &[u8], n: i32, x: i32, y: i32) {
+        let width = self.width;
+        let px = self.pixels_mut();
+        for j in 0..n {
+            for i in 0..n {
+                let s = ((j * n + i) * 4) as usize;
+                let a = rgba[s + 3] as f32 / 255.0;
+                let d = (((y + j) * width + x + i) * 4) as usize;
+                for (k, channel) in [2usize, 1, 0].into_iter().enumerate() {
+                    px[d + k] = (px[d + k] as f32 * (1.0 - a) + rgba[s + channel] as f32 * a).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            gdi::SelectObject(self.dc, self.old);
+            gdi::DeleteObject(self.bmp);
+            gdi::DeleteDC(self.dc);
+        }
+    }
+}
+
+pub(crate) struct Font(gdi::HFONT);
+
+impl Font {
+    pub(crate) fn new(em: f32, semibold: bool) -> Font {
+        Self::family(em, semibold, "Segoe UI")
+    }
+
+    /// Another font family (e.g. "Segoe MDL2 Assets" for icons).
+    pub(crate) fn family(em: f32, semibold: bool, family: &str) -> Font {
+        let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+        let weight = if semibold { 600 } else { 400 };
+        Font(unsafe {
+            gdi::CreateFontW(-(em.round() as i32), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, gdi::CLEARTYPE_QUALITY as u32, 0, name.as_ptr())
+        })
+    }
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe { gdi::DeleteObject(self.0) };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Align {
+    Left,
+    Right,
+    Center,
+}
+
+pub(crate) fn text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f32), al: Align) {
+    if s.is_empty() {
+        return; // DrawTextW with a dangling empty string pointer fails
+    }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut rc = RECT { left: r.0.round() as i32, top: r.1.round() as i32, right: (r.0 + r.2).round() as i32, bottom: (r.1 + r.3).round() as i32 };
+    let al = match al {
+        Align::Left => gdi::DT_LEFT,
+        Align::Right => gdi::DT_RIGHT,
+        Align::Center => gdi::DT_CENTER,
+    };
+    unsafe {
+        let old = gdi::SelectObject(dc, f.0);
+        gdi::SetTextColor(dc, colorref(c));
+        gdi::SetBkMode(dc, gdi::TRANSPARENT as i32);
+        gdi::DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut rc, al | gdi::DT_SINGLELINE | gdi::DT_VCENTER | gdi::DT_END_ELLIPSIS | gdi::DT_NOPREFIX);
+        gdi::SelectObject(dc, old);
+    }
+}
+
+pub(crate) fn text_width(dc: gdi::HDC, f: &Font, s: &str) -> f32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        let old = gdi::SelectObject(dc, f.0);
+        gdi::DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut rc, gdi::DT_CALCRECT | gdi::DT_SINGLELINE | gdi::DT_NOPREFIX);
+        gdi::SelectObject(dc, old);
+    }
+    rc.right as f32
+}
+
+/// Multi-line text (word-wrapped), aligned top-left.
+pub(crate) fn wrapped_text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f32)) {
+    if s.is_empty() {
+        return;
+    }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut rc = RECT { left: r.0.round() as i32, top: r.1.round() as i32, right: (r.0 + r.2).round() as i32, bottom: (r.1 + r.3).round() as i32 };
+    unsafe {
+        let old = gdi::SelectObject(dc, f.0);
+        gdi::SetTextColor(dc, colorref(c));
+        gdi::SetBkMode(dc, gdi::TRANSPARENT as i32);
+        gdi::DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut rc, gdi::DT_LEFT | gdi::DT_WORDBREAK | gdi::DT_END_ELLIPSIS | gdi::DT_NOPREFIX);
+        gdi::SelectObject(dc, old);
+    }
+}
+
+/// Paints the full panel (classic single-view layout, used by examples and tests).
+pub fn paint(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Option<Button>, pulse: f32) {
+    paint_backup_body(l, v, dark, scale, hover, pulse, 0, None);
+}
+
+/// Rectangle `(x, y, w, h)` of a tab pill in the top bar at 96 dpi.
+pub fn tab_rect(tab: Tab, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let tab_w = if cw >= 640 { 72 } else { 64 };
+    let gap = 4;
+    let total = tab_w * 6 + gap * 5;
+    let start_x = ox + cw - P - total;
+    let i = match tab {
+        Tab::Backup => 0,
+        Tab::Accounts => 1,
+        Tab::FreeSpace => 2,
+        Tab::Settings => 3,
+        Tab::Logs => 4,
+        Tab::Help => 5,
+    };
+    (start_x + i * (tab_w + gap), 8, tab_w, 28)
+}
+
+const FREE_LIST_Y: i32 = TAB_BAR_H + 148;
+const FREE_ROW_H: i32 = 46;
+
+pub fn free_content_bottom(presets_len: usize, hist_count: usize) -> i32 {
+    let list_bottom = FREE_LIST_Y + presets_len as i32 * FREE_ROW_H + 14;
+    if hist_count > 0 {
+        list_bottom + 26 + hist_count.min(2) as i32 * 30 + 16
+    } else {
+        list_bottom + 42
+    }
+}
+
+pub fn free_max_scroll(presets_len: usize, hist_count: usize, canvas_h: i32) -> i32 {
+    let view_bottom = canvas_h - FOOTER_HEIGHT;
+    (free_content_bottom(presets_len, hist_count) - view_bottom).max(0)
+}
+
+/// Interactive scrollbar track rectangle `(x, y, w, h)` in 96-dpi pixels, when the active tab overflows.
+pub fn scrollbar_track_rect(
+    tab: Tab,
+    free: &FreeSpaceView,
+    settings: &SettingsView,
+    logs: &LogsView,
+    canvas_w: i32,
+    canvas_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let (ox, cw) = content_bounds(canvas_w);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+    match tab {
+        Tab::Settings if settings_max_scroll(settings.use_periods, canvas_h) > 0 => {
+            Some((ox + cw - P + 2, TAB_BAR_H + 8, 12, (footer_y - TAB_BAR_H - 16).max(24)))
+        }
+        Tab::FreeSpace if free_max_scroll(free.presets().len(), free.recent_deletions.len(), canvas_h) > 0 => {
+            Some((ox + cw - P + 2, TAB_BAR_H + 8, 12, (footer_y - TAB_BAR_H - 16).max(24)))
+        }
+        Tab::Logs if logs.lines.len() > logs_visible_lines(canvas_h) => {
+            let card_h = (footer_y - 12 - LOGS_CARD_TOP).max(40);
+            Some((ox + cw - P - 14, LOGS_CARD_TOP + 8, 12, (card_h - 16).max(24)))
+        }
+        _ => None,
+    }
+}
+
+pub fn free_row_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P, FREE_LIST_Y + 2 + idx as i32 * FREE_ROW_H, cw - 2 * P, FREE_ROW_H)
+}
+
+pub fn free_restore_btn_rect(presets_len: usize, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let card_y = FREE_LIST_Y + presets_len as i32 * FREE_ROW_H + 14;
+    let row_y = card_y + 24 + idx as i32 * 30;
+    (ox + cw - P - 102, row_y + 2, 90, 24)
+}
+
+pub fn free_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = (cw - 2 * P - 24) / 4;
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    (ox + P + idx * (w + 8), y, w, 32)
+}
+
+pub fn accounts_sync_all_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = 144;
+    (ox + cw - P - w, TAB_BAR_H + 14, w, 26)
+}
+
+const SET_SYNC_Y: i32 = TAB_BAR_H + 62;
+const SET_ROW_H: i32 = 34;
+const SET_SCOPE_Y: i32 = SET_SYNC_Y + SET_ROW_H * 4 + 12;
+
+fn settings_storage_card_y(use_periods: bool) -> i32 {
+    SET_SCOPE_Y + if use_periods { 184 } else { 48 } + 10
+}
+
+fn settings_app_card_y(use_periods: bool) -> i32 {
+    settings_storage_card_y(use_periods) + SET_ROW_H * 5 + 14
+}
+
+/// Total scrollable content height of Settings tab at 96 dpi.
+pub fn settings_content_bottom(use_periods: bool) -> i32 {
+    settings_app_card_y(use_periods) + SET_ROW_H * 5 + 20
+}
+
+pub fn settings_max_scroll(use_periods: bool, canvas_h: i32) -> i32 {
+    let view_bottom = canvas_h - FOOTER_HEIGHT;
+    (settings_content_bottom(use_periods) - view_bottom).max(0)
+}
+
+pub fn settings_sync_row_rect(row: i32, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P, SET_SYNC_Y + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
+}
+
+pub fn settings_storage_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P, settings_storage_card_y(use_periods) + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
+}
+
+pub fn settings_scope_pill_rect(periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let pill_w = 104;
+    let gap = 6;
+    let total = pill_w * 2 + gap;
+    let start_x = ox + cw - P - 12 - total;
+    let i = i32::from(periods);
+    (start_x + i * (pill_w + gap), SET_SCOPE_Y + 10, pill_w, 26)
+}
+
+pub fn settings_periods_input_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P + 12, SET_SCOPE_Y + 44, cw - 2 * P - 24, 28)
+}
+
+pub fn settings_period_quick_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let inner_w = cw - 2 * P - 24;
+    let w = (inner_w - 18) / 4;
+    (ox + P + 12 + idx as i32 * (w + 6), SET_SCOPE_Y + 148, w, 24)
+}
+
+pub fn settings_check_now_rect(has_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    if has_periods {
+        let w = 112;
+        (ox + cw - P - 12 - w, SET_SCOPE_Y + 93, w, 20)
+    } else {
+        let w = 136;
+        (ox + cw - P - 12 - w, SET_SCOPE_Y + 100, w, 28)
+    }
+}
+
+pub fn settings_back_years_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, _) = content_bounds(canvas_w);
+    (ox + P + 12, SET_SCOPE_Y + 93, 86, 20)
+}
+
+pub fn settings_year_chip_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let inner_w = cw - 2 * P - 24;
+    let cols = 4;
+    let w = (inner_w - 6 * (cols - 1)) / cols;
+    let (r, c) = (idx as i32 / cols, idx as i32 % cols);
+    (ox + P + 12 + c * (w + 6), SET_SCOPE_Y + 118 + r * 30, w, 26)
+}
+
+pub fn settings_month_chip_rect(idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let inner_w = cw - 2 * P - 24;
+    let cols = 6;
+    let w = (inner_w - 5 * (cols - 1)) / cols;
+    let (r, c) = (idx as i32 / cols, idx as i32 % cols);
+    (ox + P + 12 + c * (w + 5), SET_SCOPE_Y + 118 + r * 30, w, 26)
+}
+
+pub fn settings_app_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P, settings_app_card_y(use_periods) + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
+}
+
+pub fn settings_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = (cw - 2 * P - 8) / 2;
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    (ox + P + idx * (w + 8), y, w, 32)
+}
+
+const LOGS_CARD_TOP: i32 = TAB_BAR_H + 66;
+const LOGS_LINE_H: i32 = 17;
+
+/// Number of log lines that fit vertically in the Logs card at 96 dpi.
+pub fn logs_visible_lines(canvas_h: i32) -> usize {
+    let card_h = (canvas_h - FOOTER_HEIGHT - 12 - LOGS_CARD_TOP).max(40);
+    ((card_h - 20) / LOGS_LINE_H).max(1) as usize
+}
+
+/// Rectangle `(x, y, w, h)` of a log source pill (`App` / `iCloud`) at 96 dpi.
+pub fn logs_source_rect(source: LogSource, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let pill_w = 68;
+    let gap = 6;
+    let total = pill_w * 2 + gap;
+    let start_x = ox + cw - P - total;
+    let i = match source {
+        LogSource::App => 0,
+        LogSource::Bridge => 1,
+    };
+    (start_x + i * (pill_w + gap), TAB_BAR_H + 14, pill_w, 26)
+}
+
+/// Rectangle `(x, y, w, h)` of a footer button in the Logs tab (5 buttons) at 96 dpi.
+pub fn logs_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = (cw - 2 * P - 32) / 5;
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    (ox + P + idx * (w + 8), y, w, 32)
+}
+
+const MAX_ACCOUNT_ROWS: usize = 6;
+const ACCOUNT_ROW_H: i32 = 40;
+const ACCOUNTS_LIST_Y: i32 = TAB_BAR_H + 132;
+
+/// Rectangle `(x, y, w, h)` of an account row in the Accounts tab at 96 dpi.
+pub fn account_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    (ox + P, ACCOUNTS_LIST_Y + 2 + index as i32 * ACCOUNT_ROW_H, cw - 2 * P, ACCOUNT_ROW_H)
+}
+
+/// Rectangle `(x, y, w, h)` of a footer button in the Accounts tab at 96 dpi.
+pub fn accounts_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = (cw - 2 * P - 16) / 3;
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    (ox + P + idx * (w + 8), y, w, 32)
+}
+
+/// Rectangle `(x, y, w, h)` of the footer button in the Help tab at 96 dpi.
+pub fn help_footer_rect(canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = content_bounds(canvas_w);
+    let w = 180.min(cw - 2 * P);
+    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 32) / 2;
+    (ox + cw - P - w, y, w, 32)
+}
+
+fn in_rect(x: f64, y: f64, (rx, ry, rw, rh): (i32, i32, i32, i32)) -> bool {
+    x >= rx as f64 && x < (rx + rw) as f64 && y >= ry as f64 && y < (ry + rh) as f64
+}
+
+/// Hit-tests interactive elements in the tabbed main window at 96 dpi.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_at(
+    x: f64,
+    y: f64,
+    tab: Tab,
+    footer: Footer,
+    accounts_count: usize,
+    has_active: bool,
+    free: &FreeSpaceView,
+    settings: &SettingsView,
+    logs: &LogsView,
+    canvas_w: i32,
+    canvas_h: i32,
+) -> Option<Hit> {
+    for t_item in Tab::ALL {
+        if in_rect(x, y, tab_rect(t_item, canvas_w)) {
+            return Some(Hit::Tab(t_item));
+        }
+    }
+    if let Some(track) = scrollbar_track_rect(tab, free, settings, logs, canvas_w, canvas_h) {
+        if in_rect(x, y, track) {
+            return Some(Hit::Scrollbar);
+        }
+    }
+    match tab {
+        Tab::Backup => button_at_in(x, y, footer, canvas_w, canvas_h).map(Hit::BackupButton),
+        Tab::Accounts => {
+            if in_rect(x, y, accounts_sync_all_rect(canvas_w)) {
+                return Some(Hit::AccountsSyncAll);
+            }
+            if in_rect(x, y, accounts_footer_rect(0, canvas_w, canvas_h)) {
+                return Some(Hit::AddAccount);
+            }
+            if in_rect(x, y, accounts_footer_rect(1, canvas_w, canvas_h)) {
+                return Some(if has_active { Hit::LogoutActive } else { Hit::SignInActive });
+            }
+            if in_rect(x, y, accounts_footer_rect(2, canvas_w, canvas_h)) {
+                return Some(Hit::ChangeDest);
+            }
+            for i in 0..accounts_count.min(MAX_ACCOUNT_ROWS) {
+                if in_rect(x, y, account_row_rect(i, canvas_w)) {
+                    return Some(Hit::AccountRow(i));
+                }
+            }
+            None
+        }
+        Tab::FreeSpace => {
+            if in_rect(x, y, free_footer_rect(0, canvas_w, canvas_h)) {
+                return Some(Hit::FreeOpenWizard);
+            }
+            if in_rect(x, y, free_footer_rect(1, canvas_w, canvas_h)) {
+                return Some(Hit::FreeVerifyAll);
+            }
+            if in_rect(x, y, free_footer_rect(2, canvas_w, canvas_h)) {
+                return Some(Hit::FreeVerifyFolder);
+            }
+            if in_rect(x, y, free_footer_rect(3, canvas_w, canvas_h)) {
+                return Some(Hit::FreeViewDeleted);
+            }
+            if y < TAB_BAR_H as f64 || y >= (canvas_h - FOOTER_HEIGHT) as f64 {
+                return None;
+            }
+            let presets = free.presets();
+            let max_sc = free_max_scroll(presets.len(), free.recent_deletions.len(), canvas_h);
+            let fy = y + free.scroll.clamp(0, max_sc) as f64;
+            for (idx, preset) in presets.iter().enumerate() {
+                if in_rect(x, fy, free_row_rect(idx, canvas_w)) {
+                    return Some(Hit::FreePresetRow(*preset));
+                }
+            }
+            for idx in 0..free.recent_deletions.len().min(2) {
+                if in_rect(x, fy, free_restore_btn_rect(presets.len(), idx, canvas_w)) {
+                    return Some(Hit::FreeRestore(idx));
+                }
+            }
+            None
+        }
+        Tab::Settings => {
+            if in_rect(x, y, settings_footer_rect(0, canvas_w, canvas_h)) {
+                return Some(Hit::SettingsSave);
+            }
+            if in_rect(x, y, settings_footer_rect(1, canvas_w, canvas_h)) {
+                return Some(Hit::SettingsReset);
+            }
+            if y < TAB_BAR_H as f64 || y >= (canvas_h - FOOTER_HEIGHT) as f64 {
+                return None;
+            }
+            let sy = y + settings.scroll.clamp(0, settings_max_scroll(settings.use_periods, canvas_h)) as f64;
+            if in_rect(x, sy, settings_scope_pill_rect(false, canvas_w)) {
+                return Some(Hit::SetScopeAll);
+            }
+            if in_rect(x, sy, settings_scope_pill_rect(true, canvas_w)) {
+                return Some(Hit::SetScopePeriods);
+            }
+            if settings.use_periods {
+                if in_rect(x, sy, settings_periods_input_rect(canvas_w)) {
+                    return Some(Hit::SetPeriodsInput);
+                }
+                let has_avail = !settings.available_periods.is_empty();
+                if !has_avail {
+                    if in_rect(x, sy, settings_check_now_rect(false, canvas_w)) {
+                        return Some(Hit::SetCheckNow);
+                    }
+                    for i in 0..4 {
+                        if in_rect(x, sy, settings_period_quick_rect(i, canvas_w)) {
+                            return Some(Hit::SetPeriodQuick(i));
+                        }
+                    }
+                } else if let Some(ey) = settings.expanded_year {
+                    if in_rect(x, sy, settings_back_years_rect(canvas_w)) {
+                        return Some(Hit::SetBackToYears);
+                    }
+                    if in_rect(x, sy, settings_check_now_rect(true, canvas_w)) {
+                        return Some(Hit::SetCheckNow);
+                    }
+                    for (idx, (m, _, _)) in settings.available_months_in(ey).into_iter().take(12).enumerate() {
+                        if in_rect(x, sy, settings_month_chip_rect(idx, canvas_w)) {
+                            return Some(Hit::SetToggleMonth(ey, m));
+                        }
+                    }
+                } else {
+                    if in_rect(x, sy, settings_check_now_rect(true, canvas_w)) {
+                        return Some(Hit::SetCheckNow);
+                    }
+                    for (idx, (yr, _, _)) in settings.available_years().into_iter().enumerate() {
+                        let (cx, cy, cw, ch) = settings_year_chip_rect(idx, canvas_w);
+                        let expand_r = (cx + cw - 20, cy, 20, ch);
+                        let toggle_r = (cx, cy, cw - 20, ch);
+                        if in_rect(x, sy, expand_r) {
+                            return Some(Hit::SetExpandYear(yr));
+                        }
+                        if in_rect(x, sy, toggle_r) {
+                            return Some(Hit::SetToggleYear(yr));
+                        }
+                    }
+                }
+            }
+            for (row, hit) in [(0, Hit::SetAutoCheck), (1, Hit::SetInterval), (2, Hit::SetAutoSave), (3, Hit::SetConcurrency)] {
+                if in_rect(x, sy, settings_sync_row_rect(row, canvas_w)) {
+                    return Some(hit);
+                }
+            }
+            for (row, hit) in [
+                (0, Hit::SetMediaFilter),
+                (1, Hit::SetMinFreeGb),
+                (2, Hit::SetQuietHours),
+                (3, Hit::SetVerifyDays),
+                (4, Hit::SetFreeAlertGb),
+            ] {
+                if in_rect(x, sy, settings_storage_row_rect(row, settings.use_periods, canvas_w)) {
+                    return Some(hit);
+                }
+            }
+            for (row, hit) in [
+                (0, Hit::SetNotifyMode),
+                (1, Hit::SetDomain),
+                (2, Hit::SetLanguage),
+                (3, Hit::SetAutostart),
+                (4, Hit::SetAutoUpdate),
+            ] {
+                if in_rect(x, sy, settings_app_row_rect(row, settings.use_periods, canvas_w)) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        Tab::Logs => {
+            if in_rect(x, y, logs_source_rect(LogSource::App, canvas_w)) {
+                return Some(Hit::LogsSource(LogSource::App));
+            }
+            if in_rect(x, y, logs_source_rect(LogSource::Bridge, canvas_w)) {
+                return Some(Hit::LogsSource(LogSource::Bridge));
+            }
+            if in_rect(x, y, logs_footer_rect(0, canvas_w, canvas_h)) {
+                return Some(Hit::LogsRefresh);
+            }
+            if in_rect(x, y, logs_footer_rect(1, canvas_w, canvas_h)) {
+                return Some(Hit::LogsCopy);
+            }
+            if in_rect(x, y, logs_footer_rect(2, canvas_w, canvas_h)) {
+                return Some(Hit::LogsExportZip);
+            }
+            if in_rect(x, y, logs_footer_rect(3, canvas_w, canvas_h)) {
+                return Some(Hit::LogsOpenFolder);
+            }
+            if in_rect(x, y, logs_footer_rect(4, canvas_w, canvas_h)) {
+                return Some(Hit::LogsClear);
+            }
+            None
+        }
+        Tab::Help => in_rect(x, y, help_footer_rect(canvas_w, canvas_h)).then_some(Hit::HelpOpenFolder),
+    }
+}
+
+/// Paints the full tabbed main desktop window.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_window(
+    l: &mut Canvas,
+    tab: Tab,
+    v: &View,
+    accounts: &AccountsView,
+    free: &FreeSpaceView,
+    settings: &SettingsView,
+    logs: &LogsView,
+    dark: bool,
+    scale: f32,
+    hover: Option<Hit>,
+    pulse: f32,
+) {
+    match tab {
+        Tab::Backup => {
+            let btn_hover = match hover {
+                Some(Hit::BackupButton(b)) => Some(b),
+                _ => None,
+            };
+            paint_backup_body(l, v, dark, scale, btn_hover, pulse, TAB_BAR_H, accounts.active.as_deref());
+        }
+        Tab::Accounts => paint_accounts_body(l, accounts, dark, scale, hover),
+        Tab::FreeSpace => paint_free_body(l, free, dark, scale, hover),
+        Tab::Settings => paint_settings_body(l, settings, dark, scale, hover),
+        Tab::Logs => paint_logs_body(l, logs, dark, scale, hover),
+        Tab::Help => paint_help_body(l, dark, scale, hover),
+    }
+    paint_tab_bar(l, tab, dark, scale, hover);
+}
+
+fn paint_tab_bar(l: &mut Canvas, active_tab: Tab, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let w = l.width as f32;
+    let canvas_w = (w / scale).round() as i32;
+    let (ox, _) = content_bounds(canvas_w);
+
+    l.box_fill(0.0, 0.0, w, e(TAB_BAR_H), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(TAB_BAR_H) - scale.round().max(1.0), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+
+    let side = e(20).round() as i32;
+    let glyph = icon::paint(side as u32, APP);
+    l.image(&glyph, side, e(ox + P).round() as i32, e(12).round() as i32);
+
+    for tab in Tab::ALL {
+        let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
+        let is_active = tab == active_tab;
+        let is_hover = hover == Some(Hit::Tab(tab));
+        if is_active {
+            l.box_fill(e(tx), e(ty), e(tw), e(th), e(6), p.accent_btn, 1.0);
+        } else if is_hover {
+            l.box_fill(e(tx), e(ty), e(tw), e(th), e(6), p.btn_border, 1.0);
+            l.box_fill(e(tx) + 1.0, e(ty) + 1.0, e(tw) - 2.0, e(th) - 2.0, e(5), p.btn_hover, 1.0);
+        }
+    }
+
+    let f_name = Font::new(e(14), true);
+    let f_sm = Font::new(e(12), false);
+    let f_tab = Font::new(e(13), true);
+    let f_tab_norm = Font::new(e(13), false);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    text(dc, &f_name, "iCopy", p.text, (e(ox + P + 26), e(10), e(60), e(24)), Align::Left);
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    text(dc, &f_sm, &ver, p.secondary, (e(ox + P + 74), e(11), e(60), e(22)), Align::Left);
+    for tab in Tab::ALL {
+        let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
+        let is_active = tab == active_tab;
+        let (font, color) = if is_active { (&f_tab, p.accent_text) } else { (&f_tab_norm, p.text) };
+        text(dc, font, tab.label(), color, (e(tx), e(ty), e(tw), e(th)), Align::Center);
+    }
+}
+
+fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let left_x = e(ox + P);
+    let usable_w = e(cw - 2 * P);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+
+    // Sync all accounts toggle pill.
+    let (sax, say, saw, sah) = accounts_sync_all_rect(canvas_w);
+    let sa_hover = hover == Some(Hit::AccountsSyncAll);
+    let (sa_bg, sa_border) = if accounts.sync_all {
+        (p.accent_btn, p.accent_btn)
+    } else {
+        (if sa_hover { p.btn_hover } else { p.btn }, p.btn_border)
+    };
+    l.box_fill(e(sax), e(say), e(saw), e(sah), e(5), sa_border, 1.0);
+    l.box_fill(e(sax) + 1.0, e(say) + 1.0, e(saw) - 2.0, e(sah) - 2.0, e(4), sa_bg, 1.0);
+
+    // Base destination card.
+    let dest_y = e(TAB_BAR_H + 68);
+    let dest_h = e(48);
+    l.box_fill(left_x, dest_y, usable_w, dest_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, dest_y + 1.0, usable_w - 2.0, dest_h - 2.0, e(7), p.card, 1.0);
+
+    // Accounts list card.
+    let shown = accounts.accounts.len().min(MAX_ACCOUNT_ROWS);
+    let list_h = e((shown.max(1) as i32) * ACCOUNT_ROW_H + 4);
+    let list_y = e(ACCOUNTS_LIST_Y);
+    l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, list_y + 1.0, usable_w - 2.0, list_h - 2.0, e(7), p.card, 1.0);
+    for i in 0..shown {
+        let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
+        if hover == Some(Hit::AccountRow(i)) {
+            l.box_fill(e(rx) + 2.0, e(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        }
+        if i > 0 {
+            l.box_fill(left_x + e(12), e(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+    }
+
+    // Footer buttons: Add account | Sign out (or Sign in) | Change folder...
+    let has_active = accounts.active.is_some();
+    let mid_hit = if has_active { Hit::LogoutActive } else { Hit::SignInActive };
+    let btns = [(0, Hit::AddAccount, true), (1, mid_hit, false), (2, Hit::ChangeDest, false)];
+    for (idx, hit, primary) in btns {
+        let (bx, by, bw, bh) = accounts_footer_rect(idx, canvas_w, canvas_h);
+        let is_hover = hover == Some(hit);
+        let (bg, border) = if primary {
+            (if is_hover { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+    }
+
+    let f_title = Font::new(e(18), true);
+    let f_sm = Font::new(e(12), false);
+    let f_norm = Font::new(e(13), false);
+    let f_bold = Font::new(e(13), true);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+
+    text(dc, &f_title, t(T::CuentasTitulo), p.text, (left_x, e(TAB_BAR_H + 14), usable_w - e(156), e(28)), Align::Left);
+    text(dc, &f_sm, t(T::CuentasSub), p.secondary, (left_x, e(TAB_BAR_H + 42), usable_w, e(18)), Align::Left);
+    let sa_color = if accounts.sync_all { p.accent_text } else { p.text };
+    let sa_font = if accounts.sync_all { &f_bold } else { &f_sm };
+    text(dc, sa_font, t(T::CuentasSyncTodas), sa_color, (e(sax), e(say), e(saw), e(sah)), Align::Center);
+
+    text(dc, &f_sm, t(T::CuentasDestino), p.secondary, (left_x + e(12), dest_y + e(6), usable_w - e(24), e(16)), Align::Left);
+    let dest_str = accounts.base_dest.as_deref().unwrap_or_else(|| t(T::CuentasSinDestino));
+    text(dc, &f_norm, dest_str, p.text, (left_x + e(12), dest_y + e(24), usable_w - e(24), e(18)), Align::Left);
+
+    if shown == 0 {
+        text(dc, &f_norm, t(T::CuentasVacio), p.secondary, (left_x + e(12), list_y + e(2), usable_w - e(24), e(ACCOUNT_ROW_H)), Align::Left);
+    } else {
+        for (i, acc) in accounts.accounts.iter().take(shown).enumerate() {
+            let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
+            let is_active = accounts.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(acc));
+            let badge = if is_active { t(T::CuentasActiva) } else { t(T::CuentasUsar) };
+            let badge_color = if is_active { p.green } else { p.accent };
+            let font = if is_active { &f_bold } else { &f_norm };
+            text(dc, font, acc, p.text, (e(rx + 12), e(ry), e(rw - 96), e(rh)), Align::Left);
+            text(dc, &f_bold, badge, badge_color, (e(rx + rw - 84), e(ry), e(72), e(rh)), Align::Right);
+        }
+    }
+
+    let mid_label = if has_active { t(T::BotCerrarSesion) } else { t(T::BotIniciarSesion) };
+    let labels = [
+        (0, t(T::BotAnadirCuenta), true, p.accent_text),
+        (1, mid_label, false, if has_active { p.red } else { p.text }),
+        (2, t(T::BotCambiarDestino), false, p.text),
+    ];
+    for (idx, label, primary, color) in labels {
+        let (bx, by, bw, bh) = accounts_footer_rect(idx, canvas_w, canvas_h);
+        let font = if primary { &f_bold } else { &f_norm };
+        text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+    }
+}
+
+fn paint_scrollbar(
+    l: &mut Canvas,
+    p: &Palette,
+    scale: f32,
+    (tx, ty, tw, th): (i32, i32, i32, i32),
+    view_ratio: f32,
+    pos_ratio: f32,
+    active: bool,
+) {
+    let e = |x: i32| x as f32 * scale;
+    let bar_w = if active { e(8) } else { e(6) };
+    let bar_x = e(tx) + (e(tw) - bar_w) / 2.0;
+    let track_y = e(ty);
+    let track_h = e(th).max(e(24));
+    let thumb_h = (track_h * view_ratio.clamp(0.08, 1.0)).max(e(28)).min(track_h);
+    let thumb_y = track_y + (track_h - thumb_h) * pos_ratio.clamp(0.0, 1.0);
+    l.box_fill(bar_x, track_y, bar_w, track_h, bar_w / 2.0, p.track, if active { 0.7 } else { 0.4 });
+    let thumb_col = if active { p.accent } else { p.gray };
+    l.box_fill(bar_x, thumb_y, bar_w, thumb_h, bar_w / 2.0, thumb_col, if active { 0.95 } else { 0.8 });
+}
+
+fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let left_x = e(ox + P);
+    let usable_w = e(cw - 2 * P);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+    let presets = fr.presets();
+    let hist_count = fr.recent_deletions.len().min(2);
+    let max_sc = free_max_scroll(presets.len(), hist_count, canvas_h);
+    let sc = fr.scroll.clamp(0, max_sc);
+    let fy = |y: i32| e(y - sc);
+
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+
+    // Summary card.
+    let sum_y = fy(TAB_BAR_H + 62);
+    let sum_h = e(74);
+    l.box_fill(left_x, sum_y, usable_w, sum_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, sum_y + 1.0, usable_w - 2.0, sum_h - 2.0, e(7), p.card, 1.0);
+    if let Some((vd, vt)) = fr.verifying {
+        let frac = if vt > 0 { (vd as f32 / vt as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let (bx, by, bw) = (left_x + e(12), sum_y + e(60), usable_w - e(24));
+        l.box_fill(bx, by, bw, e(4), e(2), p.track, 1.0);
+        if frac > 0.0 {
+            l.box_fill(bx, by, (bw * frac).max(e(4)), e(4), e(2), p.accent, 1.0);
+        }
+    }
+
+    // Preset options card.
+    let list_h = e(presets.len() as i32 * FREE_ROW_H + 4);
+    let list_y = fy(FREE_LIST_Y);
+    l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, list_y + 1.0, usable_w - 2.0, list_h - 2.0, e(7), p.card, 1.0);
+    for (idx, preset) in presets.iter().enumerate() {
+        let (rx, ry, rw, rh) = free_row_rect(idx, canvas_w);
+        if hover == Some(Hit::FreePresetRow(*preset)) {
+            l.box_fill(e(rx) + 2.0, fy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        }
+        if idx > 0 {
+            l.box_fill(left_x + e(12), fy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+    }
+
+    // Recent deletions card (if any restorable sessions exist in registry).
+    let hist_y_i = FREE_LIST_Y + presets.len() as i32 * FREE_ROW_H + 14;
+    if hist_count > 0 {
+        let hist_h = e(26 + hist_count as i32 * 30);
+        l.box_fill(left_x, fy(hist_y_i), usable_w, hist_h, e(8), p.card_border, 1.0);
+        l.box_fill(left_x + 1.0, fy(hist_y_i) + 1.0, usable_w - 2.0, hist_h - 2.0, e(7), p.card, 1.0);
+        for idx in 0..hist_count {
+            let (bx, by, bw, bh) = free_restore_btn_rect(presets.len(), idx, canvas_w);
+            let is_conf = fr.confirm_restore == Some(idx);
+            let is_hover = hover == Some(Hit::FreeRestore(idx));
+            let (bg, border) = if is_conf {
+                (p.amber, p.amber)
+            } else {
+                (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+            };
+            l.box_fill(e(bx), fy(by), e(bw), e(bh), e(4), border, 1.0);
+            l.box_fill(e(bx) + 1.0, fy(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+        }
+    }
+
+    let f_title = Font::new(e(18), true);
+    let f_h = Font::new(e(15), true);
+    let f_sm = Font::new(e(12), false);
+    let f_norm = Font::new(e(13), false);
+    let f_bold = Font::new(e(13), true);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+
+    text(dc, &f_title, t(T::LibTabTitulo), p.text, (left_x, fy(TAB_BAR_H + 10), usable_w, e(26)), Align::Left);
+    text(dc, &f_sm, t(T::LibTabSub), p.secondary, (left_x, fy(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+
+    text(dc, &f_sm, t(T::LibTabListo), p.secondary, (left_x + e(12), sum_y + e(6), usable_w - e(24), e(16)), Align::Left);
+    if let Some((vd, vt)) = fr.verifying {
+        let pct = if vt > 0 { (vd as f64 * 100.0 / vt as f64).round() as u64 } else { 0 };
+        let vline = crate::i18n::tf(
+            T::LibTabVerifInline,
+            &[("p", &pct), ("d", &crate::i18n::miles(vd as u64)), ("t", &crate::i18n::miles(vt as u64))],
+        );
+        text(dc, &f_h, &vline, p.accent, (left_x + e(12), sum_y + e(26), usable_w - e(24), e(24)), Align::Left);
+    } else if fr.all_items > 0 {
+        let line = crate::i18n::tf(
+            T::LibTabListoCifras,
+            &[("n", &crate::i18n::miles(fr.all_items)), ("b", &crate::tray::panel::bytes_dec(fr.all_bytes))],
+        );
+        text(dc, &f_h, &line, p.green, (left_x + e(12), sum_y + e(24), usable_w - e(24), e(22)), Align::Left);
+        let split = crate::i18n::tf(
+            T::LibTabDesglose,
+            &[
+                ("p", &crate::i18n::miles(fr.photos_count)),
+                ("pb", &crate::tray::panel::bytes_dec(fr.photos_bytes)),
+                ("v", &crate::i18n::miles(fr.videos_count)),
+                ("vb", &crate::tray::panel::bytes_dec(fr.videos_bytes)),
+            ],
+        );
+        text(dc, &f_sm, &split, p.secondary, (left_x + e(12), sum_y + e(48), usable_w - e(24), e(18)), Align::Left);
+    } else {
+        text(dc, &f_norm, t(T::LibTabNada), p.secondary, (left_x + e(12), sum_y + e(30), usable_w - e(24), e(22)), Align::Left);
+    }
+
+    for (idx, preset) in presets.iter().enumerate() {
+        let (rx, ry, rw, rh) = free_row_rect(idx, canvas_w);
+        let (title, sub, badge) = match preset {
+            FreePreset::AllDownloaded => (
+                t(T::LibTabOptDescargado).to_string(),
+                t(T::LibTabOptDescargadoSub).to_string(),
+                if fr.all_items > 0 {
+                    format!("{} · {} ›", crate::i18n::miles(fr.all_items), crate::tray::panel::bytes_dec(fr.all_bytes))
+                } else {
+                    "0 ›".into()
+                },
+            ),
+            FreePreset::VideosOnly => (
+                t(T::LibTabOptVideos).to_string(),
+                t(T::LibTabOptVideosSub).to_string(),
+                if fr.videos_count > 0 {
+                    format!("{} · {} ›", crate::i18n::miles(fr.videos_count), crate::tray::panel::bytes_dec(fr.videos_bytes))
+                } else {
+                    "0 ›".into()
+                },
+            ),
+            FreePreset::DownloadedPeriods => (
+                t(T::LibTabOptPeriodos).to_string(),
+                crate::i18n::tf(T::LibTabOptPeriodosSub, &[("p", &fr.periods_spec.as_deref().unwrap_or(""))]),
+                if fr.periods_items > 0 {
+                    format!("{} · {} ›", crate::i18n::miles(fr.periods_items), crate::tray::panel::bytes_dec(fr.periods_bytes))
+                } else {
+                    "0 ›".into()
+                },
+            ),
+            FreePreset::Keep6Months => (
+                t(T::LibTabOpt6Meses).to_string(),
+                t(T::LibTabOpt6MesesSub).to_string(),
+                if fr.keep_6m_items > 0 {
+                    format!("{} · {} ›", crate::i18n::miles(fr.keep_6m_items), crate::tray::panel::bytes_dec(fr.keep_6m_bytes))
+                } else {
+                    "0 ›".into()
+                },
+            ),
+            FreePreset::Keep1Year => (
+                t(T::LibTabOpt1Anio).to_string(),
+                t(T::LibTabOpt1AnioSub).to_string(),
+                if fr.keep_1y_items > 0 {
+                    format!("{} · {} ›", crate::i18n::miles(fr.keep_1y_items), crate::tray::panel::bytes_dec(fr.keep_1y_bytes))
+                } else {
+                    "0 ›".into()
+                },
+            ),
+            FreePreset::CustomPeriods => (
+                t(T::LibTabOptPersonal).to_string(),
+                t(T::LibTabOptPersonalSub).to_string(),
+                "›".into(),
+            ),
+        };
+        let badge_w = 132;
+        text(dc, &f_bold, &title, p.text, (e(rx + 12), fy(ry + 5), e(rw - badge_w - 20), e(18)), Align::Left);
+        text(dc, &f_sm, &sub, p.secondary, (e(rx + 12), fy(ry + 24), e(rw - badge_w - 20), e(16)), Align::Left);
+        text(dc, &f_bold, &badge, p.accent, (e(rx + rw - badge_w - 8), fy(ry), e(badge_w), e(rh)), Align::Right);
+    }
+
+    if hist_count > 0 {
+        text(dc, &f_sm, t(T::LibTabHistorial), p.secondary, (left_x + e(12), fy(hist_y_i + 6), usable_w - e(24), e(16)), Align::Left);
+        let today = chrono::Utc::now().date_naive();
+        for (idx, sess) in fr.recent_deletions.iter().take(hist_count).enumerate() {
+            let (bx, by, bw, bh) = free_restore_btn_rect(presets.len(), idx, canvas_w);
+            let date_short = sess.deleted_at.get(..10).unwrap_or(&sess.deleted_at);
+            let days_left = chrono::NaiveDate::parse_from_str(date_short, "%Y-%m-%d")
+                .ok()
+                .map(|d| (30 - (today - d).num_days()).clamp(0, 30));
+            let suffix = days_left
+                .map(|d| format!(" · {}", crate::i18n::tf(T::LibTabDiasRestantes, &[("d", &d)])))
+                .unwrap_or_default();
+            let line = format!(
+                "{date_short} · {} · {}{suffix}",
+                crate::i18n::miles(sess.items),
+                crate::tray::panel::bytes_dec(sess.bytes)
+            );
+            text(dc, &f_sm, &line, p.text, (left_x + e(12), fy(by), usable_w - e(120), e(bh)), Align::Left);
+            let is_conf = fr.confirm_restore == Some(idx);
+            let label = if is_conf { t(T::LibTabRestaurarConf) } else { t(T::LibTabRestaurar) };
+            let color = if is_conf { [255, 255, 255] } else { p.text };
+            text(dc, &f_sm, label, color, (e(bx), fy(by), e(bw), e(bh)), Align::Center);
+        }
+    } else {
+        wrapped_text(dc, &f_sm, t(T::LibTabSeguridad), p.secondary, (left_x, fy(hist_y_i), usable_w, e(34)));
+    }
+
+    if max_sc > 0 {
+        let track = (ox + cw - P + 2, TAB_BAR_H + 8, 12, (footer_y - TAB_BAR_H - 16).max(24));
+        let view_h = (footer_y - TAB_BAR_H) as f32;
+        let total_h = (free_content_bottom(presets.len(), hist_count) - TAB_BAR_H) as f32;
+        paint_scrollbar(l, p, scale, track, view_h / total_h, sc as f32 / max_sc as f32, hover == Some(Hit::Scrollbar));
+    }
+
+    // Paint footer LAST so scrolled content cleanly clips behind it.
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+    for (idx, hit, primary) in [
+        (0, Hit::FreeOpenWizard, true),
+        (1, Hit::FreeVerifyAll, false),
+        (2, Hit::FreeVerifyFolder, false),
+        (3, Hit::FreeViewDeleted, false),
+    ] {
+        let (bx, by, bw, bh) = free_footer_rect(idx, canvas_w, canvas_h);
+        let is_hover = hover == Some(hit);
+        let (bg, border) = if primary {
+            (if is_hover { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+    }
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    let labels = [
+        (0, t(T::LibTabAbrirAsistente), true, p.accent_text),
+        (1, t(T::LibTabVerificar), false, p.text),
+        (2, t(T::LibTabVerificarOtra), false, p.text),
+        (3, t(T::LibTabBorrados), false, if fr.has_deleted_csv { p.text } else { p.secondary }),
+    ];
+    for (idx, label, primary, color) in labels {
+        let (bx, by, bw, bh) = free_footer_rect(idx, canvas_w, canvas_h);
+        let font = if primary { &f_bold } else { &f_norm };
+        text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+    }
+}
+
+fn paint_settings_body(l: &mut Canvas, s: &SettingsView, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let left_x = e(ox + P);
+    let usable_w = e(cw - 2 * P);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+    let max_sc = settings_max_scroll(s.use_periods, canvas_h);
+    let sc = s.scroll.clamp(0, max_sc);
+    let sy = |y: i32| e(y - sc);
+
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+
+    // Card 1: Sync & Automation (4 rows).
+    let c1_y = sy(SET_SYNC_Y);
+    let c1_h = e(SET_ROW_H * 4 + 4);
+    l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c1_y + 1.0, usable_w - 2.0, c1_h - 2.0, e(7), p.card, 1.0);
+    for (row, hit) in [(0, Hit::SetAutoCheck), (1, Hit::SetInterval), (2, Hit::SetAutoSave), (3, Hit::SetConcurrency)] {
+        let (rx, ry, rw, rh) = settings_sync_row_rect(row, canvas_w);
+        if hover == Some(hit) {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        }
+        if row > 0 {
+            l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+    }
+
+    // Card 2: Local backup scope (All vs Specific periods).
+    let c2_y = sy(SET_SCOPE_Y);
+    let c2_h = e(if s.use_periods { 184 } else { 48 });
+    l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c2_y + 1.0, usable_w - 2.0, c2_h - 2.0, e(7), p.card, 1.0);
+    for (is_periods, hit) in [(false, Hit::SetScopeAll), (true, Hit::SetScopePeriods)] {
+        let (px, py, pw, ph) = settings_scope_pill_rect(is_periods, canvas_w);
+        let active = s.use_periods == is_periods;
+        let is_hover = hover == Some(hit);
+        let (bg, border) = if active {
+            (p.accent_btn, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(px), sy(py), e(pw), e(ph), e(5), border, 1.0);
+        l.box_fill(e(px) + 1.0, sy(py) + 1.0, e(pw) - 2.0, e(ph) - 2.0, e(4), bg, 1.0);
+    }
+    let parsed_sel = crate::criteria::parse_periods(&s.periods_input).unwrap_or_default();
+    let has_avail = !s.available_periods.is_empty();
+    let avail_years = s.available_years();
+    if s.use_periods {
+        let (ix, iy, iw, ih) = settings_periods_input_rect(canvas_w);
+        let border = if s.periods_focused { p.accent } else { p.btn_border };
+        l.box_fill(e(ix), sy(iy), e(iw), e(ih), e(5), border, 1.0);
+        let inset = if s.periods_focused { 2.0 } else { 1.0 };
+        l.box_fill(e(ix) + inset, sy(iy) + inset, e(iw) - 2.0 * inset, e(ih) - 2.0 * inset, e(4), p.bg, 1.0);
+        if !has_avail {
+            let (cx, cy, cw, ch) = settings_check_now_rect(false, canvas_w);
+            let is_hover = hover == Some(Hit::SetCheckNow);
+            let bg = if is_hover { p.accent_btn_hover } else { p.accent_btn };
+            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(4), p.accent_btn, 1.0);
+            l.box_fill(e(cx) + 1.0, sy(cy) + 1.0, e(cw) - 2.0, e(ch) - 2.0, e(3), bg, 1.0);
+            for i in 0..4 {
+                let (qx, qy, qw, qh) = settings_period_quick_rect(i, canvas_w);
+                let is_hover = hover == Some(Hit::SetPeriodQuick(i));
+                let bg = if is_hover { p.btn_hover } else { p.btn };
+                l.box_fill(e(qx), sy(qy), e(qw), e(qh), e(4), p.btn_border, 1.0);
+                l.box_fill(e(qx) + 1.0, sy(qy) + 1.0, e(qw) - 2.0, e(qh) - 2.0, e(3), bg, 1.0);
+            }
+        } else {
+            let (cx, cy, cw, ch) = settings_check_now_rect(true, canvas_w);
+            let is_hover = hover == Some(Hit::SetCheckNow);
+            let bg = if is_hover { p.btn_hover } else { p.btn };
+            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(4), p.btn_border, 1.0);
+            l.box_fill(e(cx) + 1.0, sy(cy) + 1.0, e(cw) - 2.0, e(ch) - 2.0, e(3), bg, 1.0);
+            if let Some(ey) = s.expanded_year {
+                let (bx, by, bw, bh) = settings_back_years_rect(canvas_w);
+                let is_hover = hover == Some(Hit::SetBackToYears);
+                let bg = if is_hover { p.btn_hover } else { p.btn };
+                l.box_fill(e(bx), sy(by), e(bw), e(bh), e(4), p.btn_border, 1.0);
+                l.box_fill(e(bx) + 1.0, sy(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+                for (idx, (m, _, _)) in s.available_months_in(ey).into_iter().take(12).enumerate() {
+                    let (mx, my, mw, mh) = settings_month_chip_rect(idx, canvas_w);
+                    let chosen = parsed_sel.contains(&(ey, m));
+                    let is_hover = hover == Some(Hit::SetToggleMonth(ey, m));
+                    let (bg, border) = if chosen {
+                        (p.accent_btn, p.accent_btn)
+                    } else {
+                        (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+                    };
+                    l.box_fill(e(mx), sy(my), e(mw), e(mh), e(4), border, 1.0);
+                    l.box_fill(e(mx) + 1.0, sy(my) + 1.0, e(mw) - 2.0, e(mh) - 2.0, e(3), bg, 1.0);
+                }
+            } else {
+                for (idx, &(yr, _, _)) in avail_years.iter().enumerate() {
+                    let (yx, yy, yw, yh) = settings_year_chip_rect(idx, canvas_w);
+                    let avail_m = s.available_months_in(yr);
+                    let sel_m = avail_m.iter().filter(|(m, _, _)| parsed_sel.contains(&(yr, *m))).count();
+                    let all_sel = !avail_m.is_empty() && sel_m == avail_m.len();
+                    let partial = sel_m > 0 && !all_sel;
+                    let is_hover = hover == Some(Hit::SetToggleYear(yr)) || hover == Some(Hit::SetExpandYear(yr));
+                    let (bg, border) = if all_sel {
+                        (p.accent_btn, p.accent_btn)
+                    } else if partial {
+                        (if is_hover { p.btn_hover } else { p.btn }, p.accent)
+                    } else {
+                        (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+                    };
+                    l.box_fill(e(yx), sy(yy), e(yw), e(yh), e(4), border, 1.0);
+                    l.box_fill(e(yx) + 1.0, sy(yy) + 1.0, e(yw) - 2.0, e(yh) - 2.0, e(3), bg, 1.0);
+                    l.box_fill(e(yx + yw - 20), sy(yy + 4), scale.round().max(1.0), e(yh - 8), 0.0, if all_sel { p.accent_text } else { p.line }, 0.6);
+                }
+            }
+        }
+    }
+
+    // Card 3: Filters, Storage & Integrity (5 rows).
+    let c3_y = sy(settings_storage_card_y(s.use_periods));
+    let c3_h = e(SET_ROW_H * 5 + 4);
+    l.box_fill(left_x, c3_y, usable_w, c3_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c3_y + 1.0, usable_w - 2.0, c3_h - 2.0, e(7), p.card, 1.0);
+    for (row, hit) in [
+        (0, Hit::SetMediaFilter),
+        (1, Hit::SetMinFreeGb),
+        (2, Hit::SetQuietHours),
+        (3, Hit::SetVerifyDays),
+        (4, Hit::SetFreeAlertGb),
+    ] {
+        let (rx, ry, rw, rh) = settings_storage_row_rect(row, s.use_periods, canvas_w);
+        if hover == Some(hit) {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        }
+        if row > 0 {
+            l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+    }
+
+    // Card 4: App, Notifications & Language (5 rows).
+    let c4_y = sy(settings_app_card_y(s.use_periods));
+    let c4_h = e(SET_ROW_H * 5 + 4);
+    l.box_fill(left_x, c4_y, usable_w, c4_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c4_y + 1.0, usable_w - 2.0, c4_h - 2.0, e(7), p.card, 1.0);
+    for (row, hit) in [
+        (0, Hit::SetNotifyMode),
+        (1, Hit::SetDomain),
+        (2, Hit::SetLanguage),
+        (3, Hit::SetAutostart),
+        (4, Hit::SetAutoUpdate),
+    ] {
+        let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
+        if hover == Some(hit) {
+            l.box_fill(e(rx) + 2.0, sy(ry), e(rw) - 4.0, e(rh), e(6), p.btn_hover, 1.0);
+        }
+        if row > 0 {
+            l.box_fill(left_x + e(12), sy(ry), usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+        }
+    }
+
+    let f_title = Font::new(e(18), true);
+    let f_sm = Font::new(e(12), false);
+    let f_norm = Font::new(e(13), false);
+    let f_bold = Font::new(e(13), true);
+    let f_mono = Font::family(e(12), false, "Consolas");
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+
+    text(dc, &f_title, t(T::AjustesTitulo), p.text, (left_x, sy(TAB_BAR_H + 10), usable_w, e(26)), Align::Left);
+    text(dc, &f_sm, t(T::AjustesSub), p.secondary, (left_x, sy(TAB_BAR_H + 38), usable_w, e(18)), Align::Left);
+
+    let interval_str = format!("{} h", s.interval_hours);
+    let conc_str = format!("{}", s.concurrency);
+    let sync_rows = [
+        (0, t(T::AjustesAutoCheck), if s.auto_check { t(T::AjustesAuto) } else { t(T::AjustesManual) }, if s.auto_check { p.green } else { p.orange }),
+        (1, t(T::AjustesIntervalo), interval_str.as_str(), if s.auto_check { p.accent } else { p.secondary }),
+        (2, t(T::AjustesAutoSave), if s.auto_save { t(T::AjustesAutoSaveOn) } else { t(T::AjustesAutoSaveOff) }, if s.auto_save { p.green } else { p.orange }),
+        (3, t(T::AjustesConcurrencia), conc_str.as_str(), p.accent),
+    ];
+    for (row, label, val, val_color) in sync_rows {
+        let (rx, ry, rw, rh) = settings_sync_row_rect(row, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
+        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+    }
+
+    text(dc, &f_norm, t(T::AjustesAlcance), p.text, (left_x + e(12), c2_y + e(12), usable_w - e(240), e(22)), Align::Left);
+    for (is_periods, label) in [(false, t(T::AjustesTodo)), (true, t(T::AjustesPeriodos))] {
+        let (px, py, pw, ph) = settings_scope_pill_rect(is_periods, canvas_w);
+        let active = s.use_periods == is_periods;
+        let (font, color) = if active { (&f_bold, p.accent_text) } else { (&f_norm, p.text) };
+        text(dc, font, label, color, (e(px), sy(py), e(pw), e(ph)), Align::Center);
+    }
+    if s.use_periods {
+        let (ix, iy, iw, ih) = settings_periods_input_rect(canvas_w);
+        if s.periods_input.is_empty() && !s.periods_focused {
+            text(dc, &f_sm, t(T::AjustesPeriodosPlaceholder), p.secondary, (e(ix + 8), sy(iy), e(iw - 16), e(ih)), Align::Left);
+        } else {
+            let shown = if s.periods_focused { format!("{}|", s.periods_input) } else { s.periods_input.clone() };
+            text(dc, &f_mono, &shown, p.text, (e(ix + 8), sy(iy), e(iw - 16), e(ih)), Align::Left);
+        }
+        let (val_msg, val_col) = if s.periods_input.trim().is_empty() {
+            (t(T::AjustesPeriodosPlaceholder).to_string(), p.secondary)
+        } else {
+            match crate::criteria::parse_periods(&s.periods_input) {
+                Ok(set) => (crate::i18n::tf(T::AjustesPeriodosOk, &[("n", &set.len())]), p.green),
+                Err(err) => (err, p.red),
+            }
+        };
+        text(dc, &f_sm, &val_msg, val_col, (e(ix), sy(iy + 31), e(iw), e(16)), Align::Left);
+        if !has_avail {
+            let (cx, cy, cw, ch) = settings_check_now_rect(false, canvas_w);
+            wrapped_text(dc, &f_sm, t(T::AjustesPeriodosSinCheck), p.secondary, (e(ix), sy(SET_SCOPE_Y + 98), e(iw - cw - 12), e(34)));
+            text(dc, &f_bold, t(T::AjustesBotComprobar), p.accent_text, (e(cx), sy(cy), e(cw), e(ch)), Align::Center);
+            let quick = [T::AjustesRapidoEsteAnio, T::AjustesRapidoAnioAnt, T::AjustesRapido3Meses, T::AjustesRapidoLimpiar];
+            for (i, key) in quick.iter().enumerate() {
+                let (qx, qy, qw, qh) = settings_period_quick_rect(i, canvas_w);
+                text(dc, &f_sm, t(*key), p.text, (e(qx), sy(qy), e(qw), e(qh)), Align::Center);
+            }
+        } else {
+            let (cx, cy, cw, ch) = settings_check_now_rect(true, canvas_w);
+            text(dc, &f_sm, t(T::AjustesBotComprobar), p.text, (e(cx), sy(cy), e(cw), e(ch)), Align::Center);
+            if let Some(ey) = s.expanded_year {
+                let (bx, by, bw, bh) = settings_back_years_rect(canvas_w);
+                text(dc, &f_sm, t(T::AsTodosAnios), p.text, (e(bx), sy(by), e(bw), e(bh)), Align::Center);
+                let title = crate::i18n::tf(T::AjustesPeriodosMesesDe, &[("y", &ey)]);
+                text(dc, &f_sm, &title, p.secondary, (e(bx + bw + 8), sy(by), e(iw - bw - cw - 16), e(bh)), Align::Left);
+                const EN_M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                const ES_M: [&str; 12] = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+                const PT_M: [&str; 12] = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+                let names = match crate::i18n::idioma() {
+                    crate::i18n::Idioma::Es => &ES_M,
+                    crate::i18n::Idioma::Pt => &PT_M,
+                    crate::i18n::Idioma::En => &EN_M,
+                };
+                for (idx, (m, total, _)) in s.available_months_in(ey).into_iter().take(12).enumerate() {
+                    let (mx, my, mw, mh) = settings_month_chip_rect(idx, canvas_w);
+                    let chosen = parsed_sel.contains(&(ey, m));
+                    let color = if chosen { p.accent_text } else { p.text };
+                    let label = format!("{} ({total})", names[(m - 1) as usize]);
+                    text(dc, &f_sm, &label, color, (e(mx + 2), sy(my), e(mw - 4), e(mh)), Align::Center);
+                }
+            } else {
+                text(dc, &f_sm, t(T::AjustesPeriodosDisponibles), p.secondary, (e(ix), sy(SET_SCOPE_Y + 93), e(iw - cw - 8), e(20)), Align::Left);
+                for (idx, &(yr, total, _)) in avail_years.iter().enumerate() {
+                    let (yx, yy, yw, yh) = settings_year_chip_rect(idx, canvas_w);
+                    let avail_m = s.available_months_in(yr);
+                    let sel_m = avail_m.iter().filter(|(m, _, _)| parsed_sel.contains(&(yr, *m))).count();
+                    let all_sel = !avail_m.is_empty() && sel_m == avail_m.len();
+                    let color = if all_sel { p.accent_text } else { p.text };
+                    let label = if sel_m > 0 && !all_sel {
+                        format!("{yr} ({sel_m}/{})", avail_m.len())
+                    } else {
+                        format!("{yr} ({total})")
+                    };
+                    text(dc, &f_sm, &label, color, (e(yx + 4), sy(yy), e(yw - 24), e(yh)), Align::Center);
+                    text(dc, &f_bold, "›", color, (e(yx + yw - 20), sy(yy), e(20), e(yh)), Align::Center);
+                }
+            }
+        }
+    }
+
+    let media_label = match s.media_filter {
+        crate::config::MediaFilter::All => t(T::AjustesMediaTodos),
+        crate::config::MediaFilter::PhotosOnly => t(T::AjustesMediaFotos),
+        crate::config::MediaFilter::VideosOnly => t(T::AjustesMediaVideos),
+        crate::config::MediaFilter::SkipLiveMov => t(T::AjustesMediaSinLive),
+    };
+    let reserve_str = if s.min_free_gb == 0 { t(T::AjustesNo).to_string() } else { format!("{} GB", s.min_free_gb) };
+    let quiet_str = s.quiet_hours.as_deref().filter(|q| !q.is_empty()).unwrap_or_else(|| t(T::AjustesNo));
+    let verify_str = if s.verify_interval_days == 0 { t(T::AjustesNo).to_string() } else { format!("{} d", s.verify_interval_days) };
+    let alert_str = if s.free_alert_gb == 0 { t(T::AjustesNo).to_string() } else { format!("> {} GB", s.free_alert_gb) };
+    let storage_rows = [
+        (0, t(T::AjustesFiltroMedia), media_label, p.accent),
+        (1, t(T::AjustesReservaDisco), reserve_str.as_str(), if s.min_free_gb > 0 { p.green } else { p.secondary }),
+        (2, t(T::AjustesHorasSilencio), quiet_str, if s.quiet_hours.is_some() { p.orange } else { p.secondary }),
+        (3, t(T::AjustesVerifPeriodica), verify_str.as_str(), if s.verify_interval_days > 0 { p.green } else { p.secondary }),
+        (4, t(T::AjustesAlertaLiberar), alert_str.as_str(), if s.free_alert_gb > 0 { p.accent } else { p.secondary }),
+    ];
+    for (row, label, val, val_color) in storage_rows {
+        let (rx, ry, rw, rh) = settings_storage_row_rect(row, s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
+        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+    }
+
+    let notif_label = match s.notify_mode {
+        crate::config::NotifyMode::All => t(T::AjustesNotifTodas),
+        crate::config::NotifyMode::ErrorsOnly => t(T::AjustesNotifErrores),
+        crate::config::NotifyMode::Off => t(T::AjustesNotifNo),
+    };
+    let domain_label = match s.domain {
+        crate::config::Domain::Com => "icloud.com",
+        crate::config::Domain::Cn => "icloud.com.cn",
+    };
+    let lang_label = match s.language.as_deref() {
+        Some("en") => "English",
+        Some("es") => "Español",
+        Some("pt") => "Português",
+        _ => t(T::AjustesIdiomaAuto),
+    };
+    let app_rows = [
+        (0, t(T::AjustesNotificaciones), notif_label, p.accent),
+        (1, t(T::AjustesServidor), domain_label, p.accent),
+        (2, t(T::AjustesIdioma), lang_label, p.accent),
+        (3, t(T::AjustesInicioWin), if s.autostart { t(T::AjustesSi) } else { t(T::AjustesNo) }, if s.autostart { p.green } else { p.secondary }),
+        (4, t(T::AjustesActAuto), if s.auto_update { t(T::AjustesSi) } else { t(T::AjustesNo) }, if s.auto_update { p.green } else { p.secondary }),
+    ];
+    for (row, label, val, val_color) in app_rows {
+        let (rx, ry, rw, rh) = settings_app_row_rect(row, s.use_periods, canvas_w);
+        text(dc, &f_norm, label, p.text, (e(rx + 12), sy(ry), e(rw - 140), e(rh)), Align::Left);
+        text(dc, &f_bold, val, val_color, (e(rx + rw - 130), sy(ry), e(118), e(rh)), Align::Right);
+    }
+
+    // Scrollbar indicator when Settings overflows vertically.
+    if max_sc > 0 {
+        let track = (ox + cw - P + 2, TAB_BAR_H + 8, 12, (footer_y - TAB_BAR_H - 16).max(24));
+        let view_h = (footer_y - TAB_BAR_H) as f32;
+        let total_h = (settings_content_bottom(s.use_periods) - TAB_BAR_H) as f32;
+        paint_scrollbar(l, p, scale, track, view_h / total_h, sc as f32 / max_sc as f32, hover == Some(Hit::Scrollbar));
+    }
+
+    // Paint footer LAST so scrolled content cleanly clips behind it (top bar is painted after us).
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+    for (idx, hit, primary) in [(0, Hit::SettingsSave, true), (1, Hit::SettingsReset, false)] {
+        let (bx, by, bw, bh) = settings_footer_rect(idx, canvas_w, canvas_h);
+        let is_hover = hover == Some(hit);
+        let (bg, border) = if primary {
+            (if is_hover { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+    }
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    let save_label = if s.saved_flash { t(T::BotAjustesGuardados) } else { t(T::BotGuardarAjustes) };
+    let (bx0, by0, bw0, bh0) = settings_footer_rect(0, canvas_w, canvas_h);
+    text(dc, &f_bold, save_label, p.accent_text, (e(bx0), e(by0), e(bw0), e(bh0)), Align::Center);
+    let (bx1, by1, bw1, bh1) = settings_footer_rect(1, canvas_w, canvas_h);
+    text(dc, &f_norm, t(T::BotRestablecer), p.text, (e(bx1), e(by1), e(bw1), e(bh1)), Align::Center);
+}
+
+fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let left_x = e(ox + P);
+    let usable_w = e(cw - 2 * P);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+
+    // About card.
+    let c1_y = e(TAB_BAR_H + 16);
+    let c1_h = e(96);
+    l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c1_y + 1.0, usable_w - 2.0, c1_h - 2.0, e(7), p.card, 1.0);
+
+    // How to use card.
+    let c2_y = e(TAB_BAR_H + 124);
+    let c2_h = e(236);
+    l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, c2_y + 1.0, usable_w - 2.0, c2_h - 2.0, e(7), p.card, 1.0);
+
+    // Footer button: Open photos folder.
+    let (bx, by, bw, bh) = help_footer_rect(canvas_w, canvas_h);
+    let is_hover = hover == Some(Hit::HelpOpenFolder);
+    let bg = if is_hover { p.btn_hover } else { p.btn };
+    l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), p.btn_border, 1.0);
+    l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+
+    let f_name = Font::new(e(15), true);
+    let f_norm = Font::new(e(13), false);
+    let f_sm = Font::new(e(12), false);
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+
+    let pad = e(14);
+    let inner_w = usable_w - 2.0 * pad;
+    let title = format!("{} (v{})", t(T::AyudaTitulo), env!("CARGO_PKG_VERSION"));
+    text(dc, &f_name, &title, p.text, (left_x + pad, c1_y + e(10), inner_w, e(22)), Align::Left);
+    wrapped_text(dc, &f_norm, t(T::AyudaDesc), p.secondary, (left_x + pad, c1_y + e(38), inner_w, e(52)));
+
+    text(dc, &f_name, t(T::AyudaComoTitulo), p.text, (left_x + pad, c2_y + e(10), inner_w, e(22)), Align::Left);
+    wrapped_text(dc, &f_sm, t(T::AyudaPaso1), p.text, (left_x + pad, c2_y + e(38), inner_w, e(34)));
+    wrapped_text(dc, &f_sm, t(T::AyudaPaso2), p.text, (left_x + pad, c2_y + e(76), inner_w, e(34)));
+    wrapped_text(dc, &f_sm, t(T::AyudaPaso3), p.text, (left_x + pad, c2_y + e(114), inner_w, e(34)));
+    wrapped_text(dc, &f_sm, t(T::AyudaPaso4), p.text, (left_x + pad, c2_y + e(152), inner_w, e(34)));
+    wrapped_text(dc, &f_sm, t(T::AyudaAdp), p.secondary, (left_x + pad, c2_y + e(192), inner_w, e(36)));
+
+    text(dc, &f_norm, t(T::BotCarpeta), p.text, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+}
+
+fn log_line_color(line: &str, p: &Palette) -> Rgb {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR")
+        || upper.contains("CORRUPT")
+        || upper.contains("EXCEPTION")
+        || upper.contains("TRACEBACK")
+        || upper.contains("FAIL ")
+        || upper.contains("FAILED")
+    {
+        p.red
+    } else if upper.contains("WARN") || upper.contains("RETRY") || upper.contains("503") || upper.contains("429") {
+        p.orange
+    } else if upper.contains(" OK ") {
+        p.green
+    } else {
+        p.text
+    }
+}
+
+fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hover: Option<Hit>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let (ox, cw) = content_bounds(canvas_w);
+    let left_x = e(ox + P);
+    let usable_w = e(cw - 2 * P);
+    let footer_y = canvas_h - FOOTER_HEIGHT;
+
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+
+    // Source toggle pills (App | iCloud).
+    for src in [LogSource::App, LogSource::Bridge] {
+        let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
+        let is_active = logs.source == src;
+        let is_hover = hover == Some(Hit::LogsSource(src));
+        let (bg, border) = if is_active {
+            (p.accent_btn, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(sx), e(sy), e(sw), e(sh), e(5), border, 1.0);
+        l.box_fill(e(sx) + 1.0, e(sy) + 1.0, e(sw) - 2.0, e(sh) - 2.0, e(4), bg, 1.0);
+    }
+
+    // Log viewer card (stretches dynamically with window height).
+    let card_h_i = (footer_y - 12 - LOGS_CARD_TOP).max(40);
+    let card_y = e(LOGS_CARD_TOP);
+    let card_h = e(card_h_i);
+    l.box_fill(left_x, card_y, usable_w, card_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, card_y + 1.0, usable_w - 2.0, card_h - 2.0, e(7), p.card, 1.0);
+
+    // Scrollbar track & thumb when content overflows.
+    let visible = logs_visible_lines(canvas_h);
+    let total = logs.lines.len();
+    let max_scroll = total.saturating_sub(visible);
+    let scroll = logs.scroll.min(max_scroll);
+    if total > visible {
+        let track = (ox + cw - P - 14, LOGS_CARD_TOP + 8, 12, (card_h_i - 16).max(24));
+        let ratio = if max_scroll == 0 { 1.0 } else { 1.0 - (scroll as f32 / max_scroll as f32) };
+        paint_scrollbar(l, p, scale, track, visible as f32 / total as f32, ratio, hover == Some(Hit::Scrollbar));
+    }
+
+    // Footer buttons: Refresh | Copy | Export .zip | Open folder | Clear.
+    let btns = [
+        (0, Hit::LogsRefresh, true),
+        (1, Hit::LogsCopy, false),
+        (2, Hit::LogsExportZip, false),
+        (3, Hit::LogsOpenFolder, false),
+        (4, Hit::LogsClear, false),
+    ];
+    for (idx, hit, primary) in btns {
+        let (bx, by, bw, bh) = logs_footer_rect(idx, canvas_w, canvas_h);
+        let is_hover = hover == Some(hit);
+        let (bg, border) = if primary {
+            (if is_hover { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn)
+        } else {
+            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
+        };
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(3), bg, 1.0);
+    }
+
+    let f_title = Font::new(e(18), true);
+    let f_sm = Font::new(e(12), false);
+    let f_norm = Font::new(e(13), false);
+    let f_bold = Font::new(e(13), true);
+    let f_mono = Font::family(e(12), false, "Consolas");
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+
+    text(dc, &f_title, t(T::LogsTitulo), p.text, (left_x, e(TAB_BAR_H + 12), (usable_w - e(156)).max(e(100)), e(28)), Align::Left);
+    let path_str = logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo));
+    text(dc, &f_sm, path_str, p.secondary, (left_x, e(TAB_BAR_H + 42), usable_w, e(18)), Align::Left);
+
+    for src in [LogSource::App, LogSource::Bridge] {
+        let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
+        let is_active = logs.source == src;
+        let label = match src {
+            LogSource::App => t(T::LogsFuenteApp),
+            LogSource::Bridge => t(T::LogsFuentePuente),
+        };
+        let (font, color) = if is_active { (&f_bold, p.accent_text) } else { (&f_norm, p.text) };
+        text(dc, font, label, color, (e(sx), e(sy), e(sw), e(sh)), Align::Center);
+    }
+
+    let inner_x = left_x + e(12);
+    let inner_w = usable_w - e(28);
+    if logs.lines.is_empty() {
+        text(dc, &f_norm, t(T::LogsVacio), p.secondary, (inner_x, card_y + e(12), inner_w, e(24)), Align::Left);
+    } else {
+        let end = total.saturating_sub(scroll);
+        let start = end.saturating_sub(visible);
+        for (row, line) in logs.lines[start..end].iter().enumerate() {
+            let ly = card_y + e(10 + row as i32 * LOGS_LINE_H);
+            let color = log_line_color(line, p);
+            text(dc, &f_mono, line, color, (inner_x, ly, inner_w, e(LOGS_LINE_H)), Align::Left);
+        }
+    }
+
+    let copy_label = if logs.copied { t(T::BotLogsCopiados) } else { t(T::BotCopiarLogs) };
+    let copy_color = if logs.copied {
+        p.green
+    } else if logs.lines.is_empty() {
+        p.secondary
+    } else {
+        p.text
+    };
+    let exp_label = if logs.exported { t(T::BotDiagExportado) } else { t(T::BotExportarDiag) };
+    let exp_color = if logs.exported { p.green } else { p.text };
+    let labels = [
+        (0, t(T::BotActualizar), true, p.accent_text),
+        (1, copy_label, false, copy_color),
+        (2, exp_label, false, exp_color),
+        (3, t(T::BotCarpeta), false, p.text),
+        (4, t(T::BotLimpiarLogs), false, if logs.lines.is_empty() { p.secondary } else { p.red }),
+    ];
+    for (idx, label, primary, color) in labels {
+        let (bx, by, bw, bh) = logs_footer_rect(idx, canvas_w, canvas_h);
+        let font = if primary { &f_bold } else { &f_norm };
+        text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_backup_body(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Option<Button>, pulse: f32, top_offset: i32, active_account: Option<&str>) {
+    let p = if dark { &DARK } else { &LIGHT };
+    let e = |x: i32| x as f32 * scale;
+    let (w, h) = (l.width as f32, l.height as f32);
+    let canvas_w = (w / scale).round() as i32;
+    let canvas_h = (h / scale).round() as i32;
+    let min_h = height(v) + top_offset;
+    let eff_h = canvas_h.max(min_h);
+    let footer_y = eff_h - FOOTER_HEIGHT;
+    let (ox, cw) = content_bounds(canvas_w);
+    // Gently vertically center the body when the window is tall/maximized.
+    let extra_v = (eff_h - min_h).max(0);
+    let oy = top_offset + (extra_v / 3).min(72);
+
+    // Background, footer, and its separator line.
+    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
+    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
+    l.box_fill(0.0, e(footer_y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
+
+    // Header: icon, name, and indicator.
+    let left_x = e(ox + P);
+    let right_x = e(ox + cw - P);
+    let usable_w = e(cw - 2 * P);
+    let side = e(20).round() as i32;
+    let glyph = icon::paint(side as u32, APP);
+    l.image(&glyph, side, left_x.round() as i32, e(oy + 18).round() as i32);
+    let ind_color = match v.indicator {
+        Indicator::Live => p.green,
+        Indicator::UpToDate | Indicator::Waiting => p.gray,
+        Indicator::Paused | Indicator::SignIn | Indicator::Attention => p.orange,
+        Indicator::Error => p.red,
+    };
+    let f_sm = Font::new(e(12), false);
+    let f_norm = Font::new(e(13), false);
+    let f_name = Font::new(e(14), true);
+    let f_title = Font::new(e(18), true);
+    let f_btn = Font::new(e(13), true);
+    let label = v.indicator.text();
+    let label_w = text_width(l.dc, &f_sm, label);
+    let dot_x = right_x - label_w - e(14);
+    let dot_y = e(oy + 28);
+    if v.indicator.pulses() {
+        let radius = e(4) + e(6) * pulse;
+        l.box_fill(dot_x + e(4) - radius, dot_y - radius, radius * 2.0, radius * 2.0, radius, ind_color, 0.35 * (1.0 - pulse));
+    }
+    l.box_fill(dot_x, dot_y - e(4), e(8), e(8), e(4), ind_color, 1.0);
+
+    // Progress blocks (shapes first, then all text with GDI).
+    let bar_y = e(oy + 92);
+    l.box_fill(left_x, bar_y, usable_w, e(4), e(2), p.track, 1.0);
+    match v.fraction {
+        Some(f) if f > 0.0 => l.box_fill(left_x, bar_y, (usable_w * f as f32).max(e(4)), e(4), e(2), p.accent, 1.0),
+        Some(_) => {}
+        None => {
+            // Indeterminate: a segment sliding across the bar.
+            let seg = usable_w * 0.3;
+            let x = left_x - seg + (usable_w + seg) * pulse;
+            let (x0, x1) = (x.max(left_x), (x + seg).min(left_x + usable_w));
+            if x1 > x0 {
+                l.box_fill(x0, bar_y, x1 - x0, e(4), e(2), p.accent, 1.0);
+            }
+        }
+    }
+    let card_y = e(oy + 152);
+    let row_h = e(34);
+    l.box_fill(left_x, card_y, usable_w, row_h * 4.0 + e(4), e(8), p.card_border, 1.0);
+    l.box_fill(left_x + 1.0, card_y + 1.0, usable_w - 2.0, row_h * 4.0 + e(4) - 2.0, e(8) - 1.0, p.card, 1.0);
+    for i in 1..4 {
+        l.box_fill(left_x + e(12), card_y + e(2) + row_h * i as f32, usable_w - e(24), scale.round().max(1.0), 0.0, p.line, 0.8);
+    }
+
+    // Free-up-space card: same card style, bar in its own color.
+    let release_color = v.release.as_ref().map(|lv| match lv.tone {
+        ReleaseTone::Active => p.amber,
+        ReleaseTone::Done => p.green,
+        ReleaseTone::Problem => p.orange,
+    });
+    let release_y = e(oy + RELEASE_Y);
+    let pad = e(14);
+    if let (Some(lv), Some(color)) = (&v.release, release_color) {
+        l.box_fill(left_x, release_y, usable_w, e(RELEASE_HEIGHT), e(8), p.card_border, 1.0);
+        l.box_fill(left_x + 1.0, release_y + 1.0, usable_w - 2.0, e(RELEASE_HEIGHT) - 2.0, e(8) - 1.0, p.card, 1.0);
+        let (bx, by, bw) = (left_x + pad, release_y + e(56), usable_w - 2.0 * pad);
+        l.box_fill(bx, by, bw, e(4), e(2), p.track, 1.0);
+        match lv.fraction {
+            Some(f) if f > 0.0 => l.box_fill(bx, by, (bw * f as f32).max(e(4)), e(4), e(2), color, 1.0),
+            Some(_) => {}
+            None => {
+                let seg = bw * 0.3;
+                let x = bx - seg + (bw + seg) * pulse;
+                let (x0, x1) = (x.max(bx), (x + seg).min(bx + bw));
+                if x1 > x0 {
+                    l.box_fill(x0, by, x1 - x0, e(4), e(2), color, 1.0);
+                }
+            }
+        }
+    }
+
+    // Buttons.
+    let disp = footer(v);
+    for b in disp.buttons() {
+        let (bx, by, bw, bh) = button_rect_in(b, disp, canvas_w, eff_h);
+        let (bg, border) = match b {
+            Button::Pause => (if hover == Some(b) { p.accent_btn_hover } else { p.accent_btn }, p.accent_btn),
+            Button::Release | Button::Folder => (if hover == Some(b) { p.btn_hover } else { p.btn }, p.btn_border),
+        };
+
+        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
+        l.box_fill(e(bx) + 1.0, e(by) + 1.0, e(bw) - 2.0, e(bh) - 2.0, e(4) - 1.0, bg, 1.0);
+    }
+
+    let dc = l.dc;
+    unsafe { gdi::GdiFlush() };
+    let header_title = active_account.unwrap_or("iCopy");
+    text(dc, &f_name, header_title, p.text, (left_x + e(28), e(oy + 16), (usable_w - label_w - e(48)).max(e(80)), e(24)), Align::Left);
+    text(dc, &f_sm, label, p.secondary, (right_x - label_w - e(2), e(oy + 16), label_w + e(2), e(24)), Align::Right);
+    let pct_str = v.fraction.map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
+    let title_w = if pct_str.is_some() { usable_w - e(64) } else { usable_w };
+    text(dc, &f_title, &v.title, p.text, (left_x, e(oy + 50), title_w, e(32)), Align::Left);
+    if let Some(pct) = &pct_str {
+        let pct_color = if v.indicator.pulses() { p.accent } else { p.secondary };
+        text(dc, &f_name, pct, pct_color, (left_x + usable_w - e(60), e(oy + 54), e(60), e(26)), Align::Right);
+    }
+    text(dc, &f_sm, &v.line, p.text, (left_x, e(oy + 104), usable_w, e(18)), Align::Left);
+    text(dc, &f_sm, &v.total_line, p.secondary, (left_x, e(oy + 124), usable_w, e(18)), Align::Left);
+    let rows = [(t(T::FilaAhora), &v.now), (v.speed_label, &v.speed), (t(T::FilaListado), &v.listing), (t(T::FilaErrores), &v.errors)];
+    for (i, (name, val)) in rows.iter().enumerate() {
+        let y = card_y + e(2) + row_h * i as f32;
+        let x = left_x + e(12);
+        let width = usable_w - e(24);
+        text(dc, &f_norm, name, p.secondary, (x, y, width, row_h), Align::Left);
+        let name_w = text_width(dc, &f_norm, name) + e(16);
+        text(dc, &f_norm, val, p.text, (x + name_w, y, width - name_w, row_h), Align::Right);
+    }
+    if let (Some(lv), Some(color)) = (&v.release, release_color) {
+        let (x, width) = (left_x + pad, usable_w - 2.0 * pad);
+        text(dc, &f_name, &lv.title, p.text, (x, release_y + e(10), width, e(20)), Align::Left);
+        let r_pct = lv.fraction.map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
+        let sub_w = if r_pct.is_some() { width - e(52) } else { width };
+        text(dc, &f_sm, &lv.subtitle, color, (x, release_y + e(30), sub_w, e(18)), Align::Left);
+        if let Some(pct) = &r_pct {
+            text(dc, &f_btn, pct, color, (x + width - e(48), release_y + e(29), e(48), e(18)), Align::Right);
+        }
+        text(dc, &f_sm, &lv.line, p.text, (x, release_y + e(66), width, e(18)), Align::Left);
+        text(dc, &f_sm, &lv.line2, p.secondary, (x, release_y + e(84), width, e(18)), Align::Left);
+    }
+    for b in disp.buttons() {
+        let (bx, by, bw, bh) = button_rect_in(b, disp, canvas_w, eff_h);
+        let (label, color) = match b {
+            Button::Pause => (v.primary.text(), p.accent_text),
+            Button::Release => (t(T::BotLiberar), p.text),
+            Button::Folder => (t(T::BotCarpeta), p.text),
+        };
+        let font = if b == Button::Pause { &f_btn } else { &f_norm };
+        text(dc, font, label, color, (e(bx), e(by), e(bw), e(bh)), Align::Center);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Rgb) -> f64 {
+        let lin = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn primary_button_text_is_readable_in_both_themes() {
+        for p in [&LIGHT, &DARK] {
+            assert!(contrast(p.accent_text, p.accent_btn) >= 4.5);
+            assert!(contrast(p.accent_text, p.accent_btn_hover) >= 4.5);
+            assert!(contrast(p.text, p.btn) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn release_phase_is_readable_on_card() {
+        for p in [&LIGHT, &DARK] {
+            assert!(contrast(p.amber, p.card) >= 4.5, "{:.2}", contrast(p.amber, p.card));
+        }
+    }
+
+    #[test]
+    fn panel_grows_with_release_section_and_buttons_move_down() {
+        use crate::tray::panel::{view, Measurements, ReleaseTone, ReleaseView};
+        use crate::tray::state::{Phase, UiState};
+        let mut v = view(&UiState::no_data(Phase::Idle), Measurements::default(), 0);
+        assert_eq!(height(&v), HEIGHT);
+        let (_, y, _, _) = button_rect(Button::Pause, footer(&v));
+        assert_eq!(button_at(20.0, y as f64 + 1.0, footer(&v)), Some(Button::Pause));
+        v.release = Some(ReleaseView {
+            title: String::new(),
+            subtitle: String::new(),
+            fraction: None,
+            line: String::new(),
+            line2: String::new(),
+            tone: ReleaseTone::Active,
+        });
+        let h = height(&v);
+        assert_eq!(h, HEIGHT + EXTRA_RELEASE);
+        let (_, y2, _, h2) = button_rect(Button::Folder, footer(&v));
+        assert_eq!(y2, y + EXTRA_RELEASE);
+        assert!(y2 + h2 <= h && y2 >= RELEASE_Y + RELEASE_HEIGHT, "buttons stay in the footer, below the card");
+        assert_eq!(button_at(20.0, y as f64 + 1.0, footer(&v)), None);
+    }
+
+    #[test]
+    fn release_button_appears_when_backup_is_up_to_date() {
+        use crate::registry::Progress;
+        use crate::tray::panel::{view, Measurements};
+        use crate::tray::state::{Phase, UiState};
+        let up_to_date = Progress { parts: 2, verified: 2, total_bytes: 2, verified_bytes: 2, ..Progress::default() };
+        let v = view(&UiState::with_progress(Phase::Idle, &up_to_date), Measurements::default(), 0);
+        let d = footer(&v);
+        assert_eq!(d.buttons(), vec![Button::Pause, Button::Release, Button::Folder]);
+        let (x0, _, w0, _) = button_rect(Button::Pause, d);
+        let (x2, y2, w2, _) = button_rect(Button::Folder, d);
+        assert_eq!((x0, x2 + w2), (P, WIDTH - P), "span full width");
+        assert_eq!(w0, w2);
+        let (x1, _, _, _) = button_rect(Button::Release, d);
+        assert_eq!(button_at(x1 as f64 + 2.0, y2 as f64 + 2.0, d), Some(Button::Release));
+        let pending = Progress { parts: 2, verified: 1, ..up_to_date };
+        let v = view(&UiState::with_progress(Phase::Idle, &pending), Measurements::default(), 0);
+        assert!(!footer(&v).release, "only when everything is copied");
+    }
+
+    #[test]
+    fn maximized_window_centers_buttons_and_pins_footer_to_bottom() {
+        let f = Footer { height: HEIGHT, release: true };
+        let (x0, y0, _w0, h0) = button_rect_in(Button::Pause, f, 1920, 1080);
+        let (x2, y2, w2, _) = button_rect_in(Button::Folder, f, 1920, 1080);
+        let (ox, cw) = content_bounds(1920);
+        assert_eq!(cw, MAX_CONTENT_WIDTH);
+        assert_eq!(ox, (1920 - MAX_CONTENT_WIDTH) / 2);
+        assert_eq!(x0, ox + P);
+        assert_eq!(x2 + w2, ox + cw - P);
+        assert_eq!(y0, y2);
+        assert!(y0 + h0 <= 1080 && y0 >= 1080 - FOOTER_HEIGHT);
+        assert_eq!(button_at_in(x0 as f64 + 4.0, y0 as f64 + 4.0, f, 1920, 1080), Some(Button::Pause));
+        assert_eq!(button_at_in(10.0, y0 as f64 + 4.0, f, 1920, 1080), None, "outside centered column");
+    }
+
+    #[test]
+    fn tab_bar_and_accounts_help_hit_testing() {
+        let f = Footer::default();
+        let fr = FreeSpaceView::default();
+        let lg = LogsView::default();
+        let s_all = SettingsView::default();
+        let s_per = SettingsView { use_periods: true, ..SettingsView::default() };
+        let (tx, ty, _, _) = tab_rect(Tab::Accounts, DEFAULT_WIDTH);
+        assert_eq!(hit_at(tx as f64 + 5.0, ty as f64 + 5.0, Tab::Backup, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::Tab(Tab::Accounts)));
+        let (ft_x, ft_y, _, _) = tab_rect(Tab::FreeSpace, DEFAULT_WIDTH);
+        assert_eq!(hit_at(ft_x as f64 + 5.0, ft_y as f64 + 5.0, Tab::Backup, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::Tab(Tab::FreeSpace)));
+        let (frx, fry, _, _) = free_row_rect(0, DEFAULT_WIDTH);
+        assert_eq!(hit_at(frx as f64 + 10.0, fry as f64 + 10.0, Tab::FreeSpace, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::FreePresetRow(FreePreset::AllDownloaded)));
+        let (fwx, fwy, _, _) = free_footer_rect(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(fwx as f64 + 10.0, fwy as f64 + 10.0, Tab::FreeSpace, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::FreeOpenWizard));
+        let (st_x, st_y, _, _) = tab_rect(Tab::Settings, DEFAULT_WIDTH);
+        assert_eq!(hit_at(st_x as f64 + 5.0, st_y as f64 + 5.0, Tab::Backup, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::Tab(Tab::Settings)));
+        let (hx, hy, _, _) = tab_rect(Tab::Help, DEFAULT_WIDTH);
+        assert_eq!(hit_at(hx as f64 + 5.0, hy as f64 + 5.0, Tab::Backup, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::Tab(Tab::Help)));
+        let (rx, ry, _, _) = account_row_rect(1, DEFAULT_WIDTH);
+        assert_eq!(hit_at(rx as f64 + 10.0, ry as f64 + 10.0, Tab::Accounts, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::AccountRow(1)));
+        let (ax, ay, _, _) = accounts_footer_rect(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(ax as f64 + 10.0, ay as f64 + 10.0, Tab::Accounts, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::AddAccount));
+        let (lx, ly, _, _) = accounts_footer_rect(1, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(lx as f64 + 10.0, ly as f64 + 10.0, Tab::Accounts, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogoutActive));
+        assert_eq!(hit_at(lx as f64 + 10.0, ly as f64 + 10.0, Tab::Accounts, f, 0, false, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::SignInActive));
+        let (srx, sry, _, _) = settings_sync_row_rect(0, DEFAULT_WIDTH);
+        assert_eq!(hit_at(srx as f64 + 10.0, sry as f64 + 10.0, Tab::Settings, f, 2, true, &fr, &s_per, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::SetAutoCheck));
+        let (spx, spy, _, _) = settings_periods_input_rect(DEFAULT_WIDTH);
+        assert_eq!(hit_at(spx as f64 + 10.0, spy as f64 + 10.0, Tab::Settings, f, 2, true, &fr, &s_per, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::SetPeriodsInput));
+        let (ckx, cky, _, _) = settings_check_now_rect(false, DEFAULT_WIDTH);
+        assert_eq!(hit_at(ckx as f64 + 10.0, cky as f64 + 10.0, Tab::Settings, f, 2, true, &fr, &s_per, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::SetCheckNow));
+        let (ssx, ssy, _, _) = settings_footer_rect(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(ssx as f64 + 10.0, ssy as f64 + 10.0, Tab::Settings, f, 2, true, &fr, &s_per, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::SettingsSave));
+        let (lt_x, lt_y, _, _) = tab_rect(Tab::Logs, DEFAULT_WIDTH);
+        assert_eq!(hit_at(lt_x as f64 + 5.0, lt_y as f64 + 5.0, Tab::Backup, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::Tab(Tab::Logs)));
+        let (bsx, bsy, _, _) = logs_source_rect(LogSource::Bridge, DEFAULT_WIDTH);
+        assert_eq!(hit_at(bsx as f64 + 5.0, bsy as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsSource(LogSource::Bridge)));
+        let (lrx, lry, _, _) = logs_footer_rect(0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(lrx as f64 + 5.0, lry as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsRefresh));
+        let (lcp_x, lcp_y, _, _) = logs_footer_rect(1, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(lcp_x as f64 + 5.0, lcp_y as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsCopy));
+        let (lex_x, lex_y, _, _) = logs_footer_rect(2, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(lex_x as f64 + 5.0, lex_y as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsExportZip));
+        let (lcx, lcy, _, _) = logs_footer_rect(4, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(lcx as f64 + 5.0, lcy as f64 + 5.0, Tab::Logs, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::LogsClear));
+        let (fx, fy, _, _) = help_footer_rect(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        assert_eq!(hit_at(fx as f64 + 10.0, fy as f64 + 10.0, Tab::Help, f, 2, true, &fr, &s_all, &lg, DEFAULT_WIDTH, DEFAULT_HEIGHT), Some(Hit::HelpOpenFolder));
+    }
+}

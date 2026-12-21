@@ -1,4 +1,4 @@
-//! App de iCopy que vive en la bandeja (Windows) o en la barra de menús (macOS).
+//! iCopy app living in the tray (Windows) or menu bar (macOS).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]

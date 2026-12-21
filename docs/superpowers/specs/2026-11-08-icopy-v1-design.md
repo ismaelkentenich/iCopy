@@ -1,156 +1,111 @@
-# iCopy 1.0 — macOS, nube, instaladores, versiones y actualizaciones
+# iCopy 1.0 — macOS, cloud, installers, versioning, and updates
 
-Fecha: 2026-11-08. Parte del diseño original (`2026-11-07-icopia-design.md`); aquí solo lo nuevo.
+Date: 2026-11-08. Part of the original design (`2026-11-07-icopia-design.md`); only new additions here.
 
-## Peticiones
+## Requests
 
-1. Compatibilidad con macOS.
-2. Integración real con Google Drive / OneDrive: iniciar sesión y elegir la carpeta destino.
-3. "A veces pide volver a iniciar sesión cuando ya lo había hecho".
-4. Instalador `.exe` para Windows y app instalable para Mac.
-5. Versionado serio y actualizaciones automáticas al publicarse una versión nueva.
-6. Otras mejoras.
+1. macOS compatibility.
+2. Real Google Drive / OneDrive integration: sign in and choose the destination folder.
+3. "Sometimes it asks to sign in again when I had already done so."
+4. `.exe` installer for Windows and installable app for Mac.
+5. Proper versioning and automatic updates when a new version is published.
+6. Other improvements.
 
-## Decisiones tomadas
+## Decisions made
 
-| Tema | Decisión |
+| Topic | Decision |
 | --- | --- |
-| Nube | **Copia local + espejo en la nube.** Lo local sigue siendo la copia principal; la nube es una segunda copia verificada. |
-| Proveedor | **Google Drive primero** (ver «Registro de la app»). OneDrive después, sobre la misma interfaz. |
-| Interfaz | **Webview en los dos sistemas** (wry: WebView2 en Windows, WKWebView en Mac). Sustituye el dibujo GDI. |
-| Firma | Mac: **firma Developer ID + notarización** (la persona tiene Apple Developer). Windows: sin firma por ahora. |
+| Cloud | **Local copy + cloud mirror.** Local remains the primary copy; the cloud is a second verified copy. |
+| Provider | **Google Drive first** (see "App registration"). OneDrive later, on the same interface. |
+| Interface | **Webview on both platforms** (wry: WebView2 on Windows, WKWebView on Mac). Replaces GDI drawing. |
+| Signing | Mac: **Developer ID signing + notarization** (the owner has an Apple Developer account). Windows: unsigned for now. |
 
-## 3. Sesión que se pierde (HECHO)
+## 3. Lost session (DONE)
 
-Causas confirmadas en `puente.log` y en el código de `pyicloud_ipd`:
+Confirmed causes in `puente.log` and in the `pyicloud_ipd` code:
 
-- **421 pasajero.** Justo después del login Apple a veces responde `Authentication required (421)` a la
-  primera consulta de Fotos. El puente lo trataba como sesión caducada y la bandeja abría el login.
-  Ahora `sesion`, `listar` y `refrescar` renuevan la sesión con el token guardado (`authenticate()`,
-  sin contraseña) y repiten **una vez**, solo si aún no emitieron nada. Una validación rechazada al conectar se
-  reintenta a los 3 s antes de darla por caducada.
-- **Escrituras a medias.** `pyicloud_ipd` reescribe el `.session` y las cookies en cada petición
-  vaciándolos primero; matar el puente (pausa, cancelar, abrir el login, apagado, corte de luz) en ese
-  instante dejaba la sesión vacía. Ahora se escribe a un temporal y se sustituye con `os.replace`.
+- **Transient 421.** Right after login, Apple sometimes responds with `Authentication required (421)` to the first Photos query. The bridge treated it as an expired session and the tray opened the login window. Now `sesion`, `listar`, and `refrescar` renew the session with the saved token (`authenticate()`, without password) and retry **once**, only if they haven't emitted anything yet. A rejected validation on connect is retried after 3 s before treating it as expired.
+- **Partial writes.** `pyicloud_ipd` rewrites `.session` and cookies on every request by truncating them first; killing the bridge (pause, cancel, opening login, shutdown, power loss) at that exact moment left the session empty. Now it writes to a temporary file and replaces it with `os.replace`.
 
-Pendiente menor: un cerrojo sobre `sesion\` para que la CLI y la bandeja no usen la sesión a la vez.
+Minor pending item: a lock on `sesion\` so the CLI and the tray app do not use the session at the same time.
 
-## 5. Versiones y actualizaciones
+## 5. Versioning and updates
 
-- **SemVer** con una sola fuente: `version` de `icopia/Cargo.toml`. El puente recibe la misma versión al
-  empaquetarse y la devuelve en un comando `version`; la bandeja avisa si no coinciden.
-- Visible en: menú de la bandeja (`iCopy 0.2.0`), `icopia --version`, propiedades del `.exe`
-  (VERSIONINFO generado en `build.rs`) e `Info.plist` en Mac.
-- `CHANGELOG.md` (formato *Keep a Changelog*, en español). Etiquetas `vX.Y.Z`.
-- Plan de números: **v0.2.0** = arreglo de sesión + instalador Windows + actualizaciones;
-  **v0.3.0** = interfaz webview; **v0.4.0** = macOS; **v0.5.0** = Google Drive; **v1.0.0** cuando todo
-  lleve un tiempo estable.
-- **CI (GitHub Actions)**: en cada push, `cargo test`, `clippy -D warnings` y `pytest` en Windows y
-  macOS. Al empujar una etiqueta `v*`, el flujo de publicación compila, empaqueta, firma y crea el
-  *GitHub Release* con las notas del CHANGELOG.
+- **SemVer** with a single source of truth: `version` in `icopia/Cargo.toml`. The bridge receives the same version when packaged and returns it in a `version` command; the tray warns if they do not match.
+- Visible in: tray menu (`iCopy 0.2.0`), `icopia --version`, `.exe` properties (`VERSIONINFO` generated in `build.rs`), and `Info.plist` on Mac.
+- `CHANGELOG.md` (*Keep a Changelog* format, in Spanish). Tags `vX.Y.Z`.
+- Version roadmap: **v0.2.0** = session fix + Windows installer + updates; **v0.3.0** = webview interface; **v0.4.0** = macOS; **v0.5.0** = Google Drive; **v1.0.0** once everything has been stable for a while.
+- **CI (GitHub Actions)**: on every push, `cargo test`, `clippy -D warnings`, and `pytest` on Windows and macOS. When pushing a `v*` tag, the publish workflow builds, packages, signs, and creates the *GitHub Release* with the CHANGELOG notes.
 
-### Actualizaciones automáticas
+### Automatic updates
 
-- La bandeja consulta `api.github.com/repos/Z1Code/iCopy/releases/latest` al arrancar y cada 24 h
-  (sin preversiones). Si hay una versión mayor, la descarga en segundo plano.
-- Cada artefacto lleva una **firma ed25519 propia** (`.sig`); la clave pública va compilada en la app
-  y la privada solo en un secreto de GitHub. Sin firma válida no se instala nada.
-- **Nunca se actualiza mientras se libera espacio** ni a mitad de un lote; con una copia en marcha se
-  espera a terminar el archivo y se pausa (se reanuda sola tras actualizar).
-- Por defecto: aviso «iCopy 0.3.0 está lista — Reiniciar para actualizar» y opción en el menú
-  «Actualizar automáticamente» (instala sola en el siguiente momento inactivo).
-- Windows: ejecuta el instalador nuevo en modo silencioso, que cierra la app, reemplaza y la vuelve a
-  abrir. Mac: descomprime la `.app` nueva, comprueba `codesign --verify`, sustituye la del bundle y relanza.
+- The tray queries `api.github.com/repos/Z1Code/iCopy/releases/latest` on startup and every 24 h (excluding pre-releases). If a newer version exists, it downloads it in the background.
+- Every artifact carries its own **ed25519 signature** (`.sig`); the public key is compiled into the app and the private key lives only in a GitHub secret. Nothing is installed without a valid signature.
+- **Never updates while freeing space** or in the middle of a batch; if a copy is running, it waits for the current file to finish and pauses (resumes automatically after updating).
+- Default behavior: notification "iCopy 0.3.0 is ready — Restart to update" and a menu option "Update automatically" (installs automatically at the next idle moment).
+- Windows: runs the new installer in silent mode, which closes the app, replaces it, and relaunches it. Mac: unpacks the new `.app`, verifies `codesign --verify`, replaces the bundle, and relaunches.
 
-## 4. Instaladores
+## 4. Installers
 
-- **Windows**: Inno Setup → `iCopy-Setup-X.Y.Z.exe`. Instalación por usuario en
-  `%LOCALAPPDATA%\Programs\iCopy` (sin pedir administrador, por eso las actualizaciones son silenciosas),
-  acceso en el menú Inicio, arranque con Windows, desinstalador que cierra la app y conserva fotos,
-  configuración y sesión (con casilla opcional para borrar configuración y sesión). Migra la instalación
-  actual de `Programs\icopia`. Sin firma: SmartScreen avisará; el README lo explica.
-- **macOS**: `iCopy.app` (agente de barra de menús, `LSUIElement`) dentro de `iCopy-X.Y.Z-arm64.dmg`
-  y `-x64.dmg`, firmada con *Developer ID Application*, *hardened runtime* y notarizada. El puente
-  PyInstaller va dentro de `Contents/MacOS/` y se firma también. Para CI: exportar el certificado a `.p12`
-  y una clave de App Store Connect como secretos de GitHub (se puede firmar en el Mac M4 mientras tanto).
+- **Windows**: Inno Setup → `iCopy-Setup-X.Y.Z.exe`. Per-user installation in `%LOCALAPPDATA%\Programs\iCopy` (no admin required, which is why updates are silent), Start Menu shortcut, start with Windows, uninstaller that closes the app and keeps photos, config, and session (with an optional checkbox to delete config and session). Migrates the current installation from `Programs\icopia`. Unsigned: SmartScreen will warn; the README explains this.
+- **macOS**: `iCopy.app` (menu bar agent, `LSUIElement`) inside `iCopy-X.Y.Z-arm64.dmg` and `-x64.dmg`, signed with *Developer ID Application*, *hardened runtime*, and notarized. The PyInstaller bridge goes inside `Contents/MacOS/` and is signed as well. For CI: export the certificate to `.p12` and an App Store Connect key as GitHub secrets (can be signed on the M4 Mac in the meantime).
 
 ## 1. macOS
 
-Núcleo (motor, descargas, verificación, registro, liberar, puente) ya es portable. Hay que aislar con
-`#[cfg]` o un módulo `plataforma/`:
+The core (engine, downloads, verification, registry, free-space, bridge) is already portable. What needs to be isolated with `#[cfg]` or a `plataforma/` module:
 
-| Hoy (Windows) | Mac |
+| Today (Windows) | Mac |
 | --- | --- |
 | `disco.rs` GetDiskFreeSpaceExW | `fs2`/`statvfs` |
-| `energia.rs` SetThreadExecutionState | aserción IOPM (`PreventUserIdleSystemSleep`) |
-| `autoarranque.rs` HKCU\Run | LaunchAgent en `~/Library/LaunchAgents` |
-| `avisos.rs` toast WinRT | `UNUserNotificationCenter` (la app firmada) |
-| mutex `CreateMutexW` | cerrojo de archivo en el directorio de la app |
-| `puente-icloud.exe` | `puente-icloud` en el bundle |
-| `%APPDATA%\icopia` | `~/Library/Application Support/iCopy` (vía `dirs`) |
+| `energia.rs` SetThreadExecutionState | IOPM assertion (`PreventUserIdleSystemSleep`) |
+| `autoarranque.rs` HKCU\Run | LaunchAgent in `~/Library/LaunchAgents` |
+| `avisos.rs` WinRT toast | `UNUserNotificationCenter` (signed app) |
+| mutex `CreateMutexW` | file lock in the app directory |
+| `puente-icloud.exe` | `puente-icloud` in the bundle |
+| `%APPDATA%\icopia` | `~/Library/Application Support/iCopy` (via `dirs`) |
 
-La bandeja usa `tray-icon` + `tao`, que ya funcionan en Mac. En la barra de menús no existe el *hover*:
-el panel se abre con clic.
+The tray uses `tray-icon` + `tao`, which already work on Mac. In the menu bar there is no *hover*: the panel opens on click.
 
-### Interfaz webview
+### Webview interface
 
-- `panel.rs` y `asistente.rs` (modelos de vista) se conservan; desaparecen `*_gdi.rs`, `*_ventana.rs`,
-  `hover.rs` y `native-windows-gui`. Login, panel y asistente pasan a HTML/CSS/JS embebidos
-  (`include_str!`), sin frameworks ni red, con claro/oscuro del sistema.
-- Rust → página: el estado serializado en JSON (`window.icopy.actualizar(estado)`).
-  Página → Rust: órdenes por IPC (`pausar`, `liberar`, `confirmar`, …), validadas en Rust.
-  La confirmación de borrado (casilla + mantener 2 s) se cronometra **en Rust**, no en la página.
-- Las imágenes de los ejemplos (`panel_demo`, `asistente_demo`) se siguen generando, ahora con capturas
-  del webview, para revisar la UI sin datos reales.
-- Requiere WebView2 (de serie en Windows 11; el instalador lo instala si falta en Windows 10).
+- `panel.rs` and `asistente.rs` (view models) are kept; `*_gdi.rs`, `*_ventana.rs`, `hover.rs`, and `native-windows-gui` are removed. Login, panel, and wizard move to embedded HTML/CSS/JS (`include_str!`), with no frameworks or network access, following system light/dark mode.
+- Rust → page: state serialized as JSON (`window.icopy.actualizar(estado)`). Page → Rust: commands via IPC (`pausar`, `liberar`, `confirmar`, …), validated in Rust. Deletion confirmation (checkbox + hold 2 s) is timed **in Rust**, not in the page.
+- Example images (`panel_demo`, `asistente_demo`) continue to be generated, now with webview captures, to review the UI without real data.
+- Requires WebView2 (built into Windows 11; the installer installs it if missing on Windows 10).
 
-## 2. Google Drive (espejo)
+## 2. Google Drive (mirror)
 
-### Registro de la app (por qué no se puede evitar del todo)
+### App registration (why it cannot be avoided completely)
 
-Cualquier integración real con la API de Google o de Microsoft exige que **quien publica la app**
-registre un cliente OAuth una vez. **Los usuarios nunca se registran**: solo pulsan «Iniciar sesión
-con Google». Google es la opción con menos trámite:
+Any real integration with Google's or Microsoft's API requires **the app publisher** to register an OAuth client once. **Users never register**: they just click "Sign in with Google". Google is the option with the least friction:
 
-- El registro se automatiza desde aquí con `gcloud`.
-- Con el permiso `drive.file` (la app solo ve lo que crea o lo que la persona elige) no hace falta la
-  auditoría de seguridad de pago; basta la verificación de marca, que es gratuita. Hasta hacerla, Google
-  muestra «app no verificada» y limita a 100 usuarios.
-- Microsoft exige un inquilino de Azure/Entra para registrar la app; queda para después.
+- Registration is automated from here with `gcloud`.
+- With the `drive.file` scope (the app only sees what it creates or what the user selects), the paid security audit is not required; brand verification is enough, which is free. Until that is done, Google shows "unverified app" and limits to 100 users.
+- Microsoft requires an Azure/Entra tenant to register the app; left for later.
 
-### Funcionamiento
+### How it works
 
-- Login: OAuth para apps de escritorio con *loopback* + PKCE en el navegador. El *refresh token* va al
-  llavero del sistema (Credential Manager / Keychain, crate `keyring`), nunca a `config.json`.
-- Elegir carpeta: página local con **Google Picker** (con `drive.file`, la carpeta elegida queda accesible),
-  o «Crear carpeta iCopy». Dentro se replica `AAAA/AAAA-MM/`.
-- Subida: sesiones reanudables de Drive por fragmentos de 8 MB, con reanudación tras cortes. Solo se suben
-  partes ya `verificado` en local.
-- Verificación: se compara el `sha256Checksum` que devuelve Drive con el SHA-256 local; si no coincide,
-  se borra en Drive y se vuelve a subir.
-- Registro: tabla nueva `nube(parte, proveedor, id_remoto, sha256, estado, intentos)` con migración.
-- Liberar: con espejo activo, el criterio exige además «verificado en la nube» (opción activada por
-  defecto). Cambio en `criterio.rs` **con pruebas**, y las garantías actuales no se debilitan.
-- Cuota llena, token revocado o carpeta borrada: se pausa el espejo y se avisa; la copia local sigue.
+- Login: OAuth for desktop apps with *loopback* + PKCE in the browser. The *refresh token* goes to the system keychain (Credential Manager / Keychain, `keyring` crate), never to `config.json`.
+- Choose folder: local page with **Google Picker** (with `drive.file`, the chosen folder becomes accessible), or "Create iCopy folder". Inside, `YYYY/YYYY-MM/` is replicated.
+- Upload: resumable Drive sessions in 8 MB chunks, with resumption after interruptions. Only parts already `verificado` locally are uploaded.
+- Verification: the `sha256Checksum` returned by Drive is compared with the local SHA-256; if it does not match, it is deleted on Drive and re-uploaded.
+- Registry: new table `nube(parte, proveedor, id_remoto, sha256, estado, intentos)` with migration.
+- Free up space: when mirror is active, the criteria also require "verified in the cloud" (option enabled by default). Change in `criterio.rs` **with tests**, and existing guarantees are not weakened.
+- Full quota, revoked token, or deleted folder: the mirror pauses and notifies; local copying continues.
 
-## 6. Otras mejoras propuestas
+## 6. Other proposed improvements
 
-1. **Exportar diagnóstico** (menú): zip con logs y estado, sin el Apple ID ni tokens, para que quien
-   reporte un fallo lo adjunte.
-2. **Rotar `puente.log`** (hoy crece sin límite).
-3. **Ventana de ajustes** (destino, concurrencia, intervalo, idioma, nube, actualizaciones) en vez de
-   editar `config.json`.
-4. **Re-verificación periódica** (mensual) contra corrupción silenciosa del disco.
-5. **Álbumes y favoritos**: guardar los álbumes y favoritos de iCloud como metadatos o carpetas de
-   enlaces, para no perder la organización.
-6. Cerrojo sobre la carpeta de sesión entre la CLI y la bandeja.
+1. **Export diagnostics** (menu): zip with logs and state, without the Apple ID or tokens, so anyone reporting a bug can attach it.
+2. **Rotate `puente.log`** (currently grows without limit).
+3. **Settings window** (destination, concurrency, interval, language, cloud, updates) instead of editing `config.json`.
+4. **Periodic re-verification** (monthly) against silent disk corruption.
+5. **Albums and favorites**: save iCloud albums and favorites as metadata or link folders, so organization is not lost.
+6. Lock on the session folder between the CLI and the tray app.
 
-## Orden de trabajo
+## Work order
 
-1. v0.2.0 (publicada): arreglo de sesión + versionado + CI + instalador Windows + actualizaciones.
-2. v0.3.0: **macOS beta** (plataforma, barra de menús, login en webview, bundle, firma, notarización,
-   dmg, actualizador) + endurecimiento del actualizador. Se adelantó a la interfaz webview: ver la
-   decisión en `docs/superpowers/plans/2026-11-08-v0.3.0-macos.md`.
-3. v0.4.0: interfaz webview completa (panel y asistente) en los dos sistemas; «Liberar espacio» en macOS.
+1. v0.2.0 (released): session fix + versioning + CI + Windows installer + updates.
+2. v0.3.0: **macOS beta** (platform, menu bar, webview login, bundle, signing, notarization, dmg, updater) + updater hardening. Moved ahead of the full webview interface: see the decision in `docs/superpowers/plans/2026-11-08-v0.3.0-macos.md`.
+3. v0.4.0: full webview interface (panel and wizard) on both systems; "Free up space" on macOS.
 4. v0.5.0: Google Drive.
-5. Mejoras de la sección 6 entre medias, según prioridad.
+5. Section 6 improvements in between, based on priority.

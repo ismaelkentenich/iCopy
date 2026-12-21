@@ -1,8 +1,8 @@
-; iCopy — instalador por usuario (sin administrador). Compilar con empaquetar.ps1.
+; iCopy — per-user installer (no admin required). Build with empaquetar.ps1.
 #ifndef Version
-  #error Falta /DVersion=X.Y.Z
+  #error Missing /DVersion=X.Y.Z
 #endif
-#define Raiz ".."
+#define Root ".."
 #if Pos("-", Version) > 0
   #define NumVersion Copy(Version, 1, Pos("-", Version) - 1)
 #else
@@ -17,17 +17,17 @@ AppVerName=iCopy {#Version}
 AppPublisher=Z1Code
 AppPublisherURL=https://github.com/Z1Code/iCopy
 AppUpdatesURL=https://github.com/Z1Code/iCopy/releases
-; Misma carpeta que usaba instalar.ps1: actualiza esa instalación sin migrar nada.
+; Same folder used by instalar.ps1: updates that installation without migrating anything.
 DefaultDirName={localappdata}\Programs\icopia
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir={#Raiz}\dist
+OutputDir={#Root}\dist
 OutputBaseFilename=iCopy-Setup-{#Version}
-SetupIconFile={#Raiz}\icopia\assets\icopia.ico
+SetupIconFile={#Root}\icopia\assets\icopia.ico
 UninstallDisplayIcon={app}\icopia-bandeja.exe
 UninstallDisplayName=iCopy
-; VersionInfoVersion solo admite números: sin el «-rc.1» de las preversiones.
+; VersionInfoVersion only accepts numbers: strip the "-rc.1" suffix from pre-releases.
 VersionInfoVersion={#NumVersion}
 Compression=lzma2/max
 SolidCompression=yes
@@ -49,77 +49,77 @@ es.BorrarDatos=¿Borrar también la configuración y la sesión de iCloud de iCo
 en.BorrarDatos=Also delete iCopy's settings and iCloud session?%n%nYour photos are not touched.
 
 [Tasks]
-Name: "autoarranque"; Description: "{cm:Autoarranque}"; Check: PrimeraInstalacion
+Name: "autoarranque"; Description: "{cm:Autoarranque}"; Check: FirstInstall
 
 [Files]
-Source: "{#Raiz}\icopia\target\release\icopia.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Raiz}\icopia\target\release\icopia-bandeja.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Raiz}\icopia\target\release\icopia-login.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Raiz}\puente\dist\puente-icloud.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\icopia\target\release\icopia.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\icopia\target\release\icopia-bandeja.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\icopia\target\release\icopia-login.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\puente\dist\puente-icloud.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\iCopy"; Filename: "{app}\icopia-bandeja.exe"
 
 [Registry]
-; Solo en la primera instalación: después lo decide la persona desde el menú del icono.
+; First install only: after that, the user controls it from the tray icon menu.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "icopia"; ValueData: """{app}\icopia-bandeja.exe"""; Tasks: autoarranque
 
 [Run]
-Filename: "{app}\icopia-bandeja.exe"; Description: "{cm:Abrir}"; Flags: nowait postinstall; Check: DebeArrancar
+Filename: "{app}\icopia-bandeja.exe"; Description: "{cm:Abrir}"; Flags: nowait postinstall; Check: ShouldLaunch
 
 [Code]
 var
-  Primera: Boolean;
+  IsFirst: Boolean;
 
 function InitializeSetup(): Boolean;
 begin
-  Primera := not FileExists(ExpandConstant('{localappdata}\Programs\icopia\icopia-bandeja.exe'));
+  IsFirst := not FileExists(ExpandConstant('{localappdata}\Programs\icopia\icopia-bandeja.exe'));
   Result := True;
 end;
 
-function PrimeraInstalacion(): Boolean;
+function FirstInstall(): Boolean;
 begin
-  Result := Primera;
+  Result := IsFirst;
 end;
 
-{ /SINARRANCAR=1: no abrir la app al terminar (pruebas). }
-function DebeArrancar(): Boolean;
+{ /SINARRANCAR=1: do not launch the app after finishing (tests). }
+function ShouldLaunch(): Boolean;
 begin
   Result := ExpandConstant('{param:SINARRANCAR|0}') <> '1';
 end;
 
-{ Cierra solo los procesos de ESTA instalación (nunca los de otra carpeta). }
-procedure CerrarIcopy();
+{ Close only processes belonging to THIS installation (never from another folder). }
+procedure CloseIcopy();
 var
-  Codigo: Integer;
+  ExitCode: Integer;
 begin
   Exec('powershell.exe',
     '-NoProfile -NonInteractive -Command "Get-Process icopia-bandeja,icopia-login,icopia,puente-icloud -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ''' +
     ExpandConstant('{app}') + '\*'' } | Stop-Process -Force; Start-Sleep -Milliseconds 700"',
-    '', SW_HIDE, ewWaitUntilTerminated, Codigo);
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  CerrarIcopy();
+  CloseIcopy();
   Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  CerrarIcopy();
+  CloseIcopy();
   Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Valor: String;
+  Value: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    { Quitar el arranque con Windows solo si apunta a esta instalación. }
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'icopia', Valor) and
-       (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Valor)) > 0) then
+    { Remove Windows startup entry only if it points to this installation. }
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'icopia', Value) and
+       (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Value)) > 0) then
       RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'icopia');
     if (not UninstallSilent) and
        (MsgBox(CustomMessage('BorrarDatos'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then

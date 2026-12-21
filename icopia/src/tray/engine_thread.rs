@@ -1,0 +1,605 @@
+//! Thread that runs periodic rounds and obeys menu commands.
+use crate::audit;
+use crate::config::Config;
+use crate::criteria::Criteria;
+use crate::download;
+use crate::engine::{self, ProgressEvent, RoundEnd, RoundOptions, RoundPolicy};
+use crate::i18n::{miles, t, tf, T};
+use crate::lock;
+use crate::logger;
+use crate::power::KeepAwake;
+use crate::registry::Registry;
+use crate::release::DeleteControl;
+use crate::scheduler;
+use crate::source::IcloudSource;
+use crate::tray::release_thread::{self, PendingPlan};
+use crate::tray::state::{Phase, Round, UiEvent, UiState};
+use reqwest::blocking::Client;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    CopyNow,
+    /// List/scan iCloud only (discovers available periods without downloading files).
+    ScanOnly,
+    Pause,
+    Resume,
+    Verify,
+    /// Read-only verification against a custom folder (e.g. an external HD where copies were moved).
+    VerifyIn(std::path::PathBuf),
+    Quit,
+    /// List iCloud and re-verify what would be freed (the plan waits for confirmation).
+    ReleaseReview(Criteria),
+    /// Delete the reviewed plan (pause and cancel via the shared `DeleteControl`).
+    ReleaseExecute,
+    /// Discard the plan without deleting anything.
+    ReleaseDiscard,
+    /// Restore items deleted in a release.
+    ReleaseRestore(String),
+}
+
+impl Command {
+    fn is_release(&self) -> bool {
+        matches!(self, Command::ReleaseReview(_) | Command::ReleaseExecute | Command::ReleaseDiscard | Command::ReleaseRestore(_))
+    }
+}
+
+pub type LoadConfig = Box<dyn Fn() -> Config + Send>;
+pub type OpenSource = Box<dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>> + Send>;
+pub type Emit = Box<dyn Fn(UiEvent) + Send + Sync>;
+
+pub fn spawn(rx: Receiver<Command>, cancel: Arc<AtomicBool>, load_config: LoadConfig, open_source: OpenSource, emit: Emit) -> JoinHandle<()> {
+    spawn_with(rx, cancel, Arc::new(DeleteControl::default()), load_config, open_source, emit)
+}
+
+/// Like `spawn`, with the control (pause/cancel) for deletions run by the engine.
+pub fn spawn_with(
+    rx: Receiver<Command>,
+    cancel: Arc<AtomicBool>,
+    control: Arc<DeleteControl>,
+    load_config: LoadConfig,
+    open_source: OpenSource,
+    emit: Emit,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || event_loop(rx, &cancel, &control, &*load_config, &*open_source, &*emit))
+}
+
+fn notice_info(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync), text: impl Into<String>) {
+    if cfg.notify_mode == crate::config::NotifyMode::All {
+        emit(UiEvent::Notice { title: "icopia".into(), text: text.into() });
+    }
+}
+
+fn notice_err(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync), text: impl Into<String>) {
+    if cfg.notify_mode != crate::config::NotifyMode::Off {
+        emit(UiEvent::Notice { title: "icopia".into(), text: text.into() });
+    }
+}
+
+fn open_registry(dest: &Path) -> anyhow::Result<Registry> {
+    Registry::open(&dest.join(".icopia").join("registro.db"))
+}
+
+fn emit_summary(cfg: &Config, phase: Phase, emit: &(dyn Fn(UiEvent) + Sync)) {
+    let progress = cfg
+        .account_dest()
+        .filter(|d| d.is_dir())
+        .and_then(|d| open_registry(&d).ok())
+        .and_then(|r| r.progress().ok())
+        .unwrap_or_default();
+    emit(UiEvent::State(UiState::with_progress(phase, &progress)));
+}
+
+fn event_loop(
+    rx: Receiver<Command>,
+    cancel: &AtomicBool,
+    control: &DeleteControl,
+    load_config: &dyn Fn() -> Config,
+    open_source: &dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>>,
+    emit: &(dyn Fn(UiEvent) + Sync),
+) {
+    let http = download::client();
+    let mut paused = false;
+    let initial_cfg = load_config();
+    let mut wait: Option<Duration> = if initial_cfg.auto_check { Some(Duration::ZERO) } else { None };
+    let mut last_end: Option<RoundEnd> = None;
+    // The previous round deferred files due to expired links: the next listing refreshes them.
+    let mut refresh = false;
+    // Release plan waiting for confirmation, and the round wait that was active before it.
+    let mut plan: Option<PendingPlan> = None;
+    let mut normal_wait: Option<Option<Duration>> = None;
+    // Release command that arrived while draining the queue before a round: handle it first.
+    let mut deferred: Option<Command> = None;
+    emit_summary(&initial_cfg, Phase::Idle, emit);
+    loop {
+        let cmd = if let Some(c) = deferred.take() {
+            Some(c)
+        } else {
+            match wait {
+                Some(d) => match rx.recv_timeout(d) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                },
+            }
+        };
+        let mut force = false;
+        let mut scan_only = false;
+        match cmd {
+            Some(Command::Quit) => {
+                if let Some(p) = plan.take() {
+                    p.discard();
+                }
+                return;
+            }
+            Some(Command::ReleaseReview(c)) => {
+                if let Some(p) = plan.take() {
+                    p.discard();
+                }
+                emit_summary(&load_config(), Phase::Idle, emit);
+                plan = release_thread::review(&load_config(), cancel, open_source, emit, &c);
+                if plan.is_some() {
+                    normal_wait.get_or_insert(wait);
+                    wait = Some(release_thread::HEARTBEAT);
+                }
+                continue;
+            }
+            Some(Command::ReleaseExecute) => {
+                if let Some(p) = plan.take() {
+                    control.pause.store(false, Ordering::SeqCst);
+                    control.cancel.store(false, Ordering::SeqCst);
+                    release_thread::execute(p, control, emit);
+                    emit_summary(&load_config(), Phase::Idle, emit);
+                }
+                wait = normal_wait.take().unwrap_or(wait);
+                continue;
+            }
+            Some(Command::ReleaseDiscard) => {
+                if let Some(p) = plan.take() {
+                    p.discard();
+                }
+                wait = normal_wait.take().unwrap_or(wait);
+                continue;
+            }
+            Some(Command::ReleaseRestore(session)) => {
+                release_thread::restore(&load_config(), open_source, emit, &session);
+                emit_summary(&load_config(), Phase::Idle, emit);
+                continue;
+            }
+            // Waiting for confirmation: no rounds; refresh progress (or expire the plan).
+            None if plan.is_some() => {
+                if !plan.as_ref().is_some_and(|p| p.heartbeat()) {
+                    plan = None;
+                    wait = normal_wait.take().unwrap_or(wait);
+                }
+                continue;
+            }
+            Some(Command::Pause) => {
+                paused = true;
+                wait = None;
+                emit_summary(&load_config(), Phase::Paused, emit);
+                continue;
+            }
+            Some(Command::Resume) | Some(Command::CopyNow) => {
+                paused = false;
+                force = true;
+            }
+            Some(Command::ScanOnly) => {
+                paused = false;
+                scan_only = true;
+            }
+            Some(Command::Verify) => {
+                verify(&load_config(), cancel, emit);
+                continue;
+            }
+            Some(Command::VerifyIn(folder)) => {
+                verify_in_folder(&load_config(), &folder, cancel, emit);
+                continue;
+            }
+            None => {}
+        }
+        if paused {
+            wait = None;
+            continue;
+        }
+        // A command arriving right before clearing `cancel` (e.g. Pause) must not be lost:
+        // after clearing it, process everything in the queue until empty.
+        loop {
+            cancel.store(false, Ordering::SeqCst);
+            let mut had_any = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(Command::Quit) | Err(TryRecvError::Disconnected) => return,
+                    Ok(Command::Pause) => paused = true,
+                    Ok(Command::Resume) | Ok(Command::CopyNow) => {
+                        paused = false;
+                        force = true;
+                        scan_only = false;
+                    }
+                    Ok(Command::ScanOnly) => {
+                        paused = false;
+                        scan_only = true;
+                    }
+                    Ok(Command::Verify) => verify(&load_config(), cancel, emit),
+                    Ok(Command::VerifyIn(folder)) => verify_in_folder(&load_config(), &folder, cancel, emit),
+                    Ok(c) if c.is_release() => {
+                        deferred = Some(c);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                }
+                had_any = true;
+            }
+            if !had_any || paused || deferred.is_some() {
+                break;
+            }
+        }
+        if deferred.is_some() {
+            continue;
+        }
+        if paused {
+            wait = None;
+            emit_summary(&load_config(), Phase::Paused, emit);
+            continue;
+        }
+        wait = one_round(&load_config(), &http, cancel, open_source, emit, force, scan_only, &mut last_end, &mut refresh);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one_round(
+    cfg: &Config,
+    http: &Client,
+    cancel: &AtomicBool,
+    open_source: &dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>>,
+    emit: &(dyn Fn(UiEvent) + Sync),
+    force: bool,
+    scan_only: bool,
+    last_end: &mut Option<RoundEnd>,
+    refresh: &mut bool,
+) -> Option<Duration> {
+    // Quiet hours: defer automatic (non-forced, non-scan-only) rounds.
+    if !force && !scan_only && cfg.in_quiet_hours() {
+        if let Some(d) = cfg.account_dest().filter(|d| d.is_dir()) {
+            logger::write(&d.join(".icopia"), "INFO quiet hours active; deferring automatic check (5 min)");
+        }
+        return Some(Duration::from_secs(300));
+    }
+    let Some(base_dest) = cfg.dest.clone() else {
+        emit(UiEvent::State(UiState::no_data(Phase::NoDest)));
+        return None;
+    };
+    if cfg.apple_id.is_none() {
+        emit(UiEvent::State(UiState::no_data(Phase::SessionExpired)));
+        return None;
+    }
+    if !base_dest.is_dir() {
+        emit(UiEvent::State(UiState::no_data(Phase::DestMissing)));
+        return Some(Duration::from_secs(600));
+    }
+    let dest = match cfg.ensure_account_dest() {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            emit(UiEvent::State(UiState::no_data(Phase::DestMissing)));
+            return Some(Duration::from_secs(600));
+        }
+        Err(e) => {
+            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            return Some(Duration::from_secs(600));
+        }
+    };
+    let data_dir = dest.join(".icopia");
+    let _lock = match lock::try_acquire(&data_dir) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Some(Duration::from_secs(60)), // another process (e.g. "release") is working
+        Err(e) => {
+            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            return Some(Duration::from_secs(600));
+        }
+    };
+    let registry = match open_registry(&dest) {
+        Ok(r) => Mutex::new(r),
+        Err(e) => {
+            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            return Some(Duration::from_secs(600));
+        }
+    };
+    if force {
+        let _ = registry.lock().unwrap().retry_now();
+    }
+    let periods = match cfg.parsed_backup_periods() {
+        Ok(p) => p,
+        Err(e) => {
+            logger::write(&data_dir, &format!("WARN invalid backup_periods ({e}); falling back to all"));
+            None
+        }
+    };
+    let download = !scan_only && (cfg.auto_save || force);
+    let account = cfg.apple_id.as_deref().unwrap_or("-");
+    logger::write(
+        &data_dir,
+        &format!(
+            "INFO round started: account={account}, dest={}, concurrency={}, force={force}, auto_check={}, auto_save={}",
+            dest.display(),
+            cfg.concurrency,
+            cfg.auto_check,
+            cfg.auto_save
+        ),
+    );
+    let _awake = KeepAwake::activate();
+    let mut source = match open_source(cfg) {
+        Ok(f) => {
+            logger::write(&data_dir, "INFO iCloud bridge connected");
+            f
+        }
+        Err(e) => {
+            logger::write(&data_dir, &format!("ERROR opening bridge: {e:#}"));
+            emit(UiEvent::State(UiState::no_data(Phase::Error(e.to_string()))));
+            return Some(Duration::from_secs(900));
+        }
+    };
+    // At most 4 UI updates per second and one registry query per second.
+    let start = Instant::now() - Duration::from_secs(10);
+    let throttle = Mutex::new((start, start, registry.lock().unwrap().progress().unwrap_or_default(), None::<Round>));
+    let refreshing = std::mem::take(refresh);
+    // What the last complete listing returned: expected total while re-listing.
+    let expected = registry.lock().unwrap().last_listing_assets().ok().flatten();
+    let on_progress = |a: ProgressEvent| {
+        let (phase, current, last) = match a {
+            ProgressEvent::Listing { seen } => (Phase::Listing { seen }, None, false),
+            ProgressEvent::Copying { done, total, current } => (Phase::Copying { done, total }, Some(current), done == total),
+            // Brief, without re-listing: always show (not dropped by the rate limit).
+            ProgressEvent::RefreshingLinks { n, done, total } => (Phase::Copying { done, total }, Some(tf(T::AvRenovando, &[("n", &n)])), true),
+        };
+        let mut r = throttle.lock().unwrap();
+        if let (Phase::Copying { total, .. }, None) = (&phase, &r.3) {
+            // First file of the round: measure its work to show its own progress.
+            let reg = registry.lock().unwrap();
+            let bytes = reg.pending_parts_in(engine::now(), None, periods.as_ref()).map(|v| v.iter().map(|t| t.size).sum()).unwrap_or(0);
+            if let Ok(p) = reg.progress() {
+                r.2 = p;
+            }
+            r.3 = Some(Round { files: *total as u64, bytes, base_bytes: r.2.verified_bytes });
+        }
+        let now = Instant::now();
+        if !last && now.duration_since(r.0) < Duration::from_millis(250) {
+            return;
+        }
+        r.0 = now;
+        if now.duration_since(r.1) >= Duration::from_secs(1) {
+            r.1 = now;
+            if let Ok(p) = registry.lock().unwrap().progress() {
+                r.2 = p;
+            }
+        }
+        let mut e = UiState::with_progress(phase, &r.2);
+        e.detail.current = current;
+        e.detail.round = r.3.clone();
+        e.detail.refreshing_links = refreshing && matches!(e.phase, Phase::Listing { .. });
+        if matches!(e.phase, Phase::Listing { .. }) {
+            e.detail.expected_listing = expected;
+        }
+        drop(r);
+        emit(UiEvent::State(e));
+    };
+    let opt = RoundOptions { concurrency: cfg.concurrency, month: None };
+    let policy = RoundPolicy {
+        periods: periods.clone(),
+        download,
+        media_filter: cfg.media_filter,
+        min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
+    };
+    let r = engine::run_round_with(&dest, &registry, source.as_mut(), http, &opt, &policy, cancel, &on_progress);
+    drop(source);
+    let mut reg = registry.lock().unwrap();
+    let progress = reg.progress().unwrap_or_default();
+    let next_retry = reg.next_retry_in(None, periods.as_ref()).ok().flatten();
+    let now_ts = engine::now();
+    // Freeable space alert (at most once per 24h when threshold exceeded).
+    if r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete) && cfg.free_alert_gb > 0 {
+        let last_alert: i64 = reg.read_meta("alerta_liberar").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if now_ts - last_alert >= 86_400 {
+            if let Ok(inv) = reg.release_inventory() {
+                let sel = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now_ts);
+                let threshold = cfg.free_alert_gb.saturating_mul(1_000_000_000);
+                if sel.bytes >= threshold {
+                    let _ = reg.save_meta("alerta_liberar", &now_ts.to_string());
+                    notice_info(cfg, emit, tf(T::AvEspacioLiberable, &[("b", &crate::tray::panel::bytes_dec(sel.bytes))]));
+                }
+            }
+        }
+    }
+    // Check if scheduled integrity verification is due.
+    let verify_due = r.as_ref().is_ok_and(|res| res.end == RoundEnd::Complete)
+        && cfg.verify_interval_days > 0
+        && {
+            let last_v: i64 = reg.read_meta("ultima_verificacion").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+            now_ts - last_v >= i64::from(cfg.verify_interval_days) * 86_400
+        };
+    // Final state carries the scheduled time of the next round.
+    let state = |phase: Phase, wait: Option<Duration>| {
+        let mut e = UiState::with_progress(phase, &progress);
+        e.detail.next_round = wait.map(|d| engine::now() + d.as_secs() as i64);
+        UiEvent::State(e)
+    };
+    let out = match r {
+        Err(e) => {
+            logger::write(&data_dir, &format!("ERROR in round: {e:#}"));
+            let wait = Some(Duration::from_secs(900));
+            emit(state(Phase::Error(e.to_string()), wait));
+            wait
+        }
+        Ok(r) => {
+            // Only if files were deferred for re-listing (not those already gone when refreshing links).
+            *refresh = r.end == RoundEnd::Relist && r.deferred > 0;
+            if r.verified > 0 {
+                notice_info(cfg, emit, tf(T::AvCopiados, &[("n", &miles(r.verified as u64))]));
+            }
+            let is_new = *last_end != Some(r.end);
+            *last_end = Some(r.end);
+            let phase = match r.end {
+                RoundEnd::Complete | RoundEnd::Relist => Phase::Idle,
+                RoundEnd::Cancelled => Phase::Paused,
+                RoundEnd::SessionExpired => {
+                    if is_new {
+                        notice_err(cfg, emit, t(T::AvSesion));
+                    }
+                    Phase::SessionExpired
+                }
+                RoundEnd::NoSpace => {
+                    if is_new {
+                        notice_err(cfg, emit, tf(T::AvSinEspacio, &[("d", &dest.display())]));
+                    }
+                    Phase::NoSpace
+                }
+                RoundEnd::DestMissing => Phase::DestMissing,
+            };
+            let wait = if cfg.auto_check {
+                scheduler::wait_after_round(&r, next_retry, engine::now(), cfg.interval_hours)
+            } else {
+                None
+            };
+            let next_str = match wait {
+                Some(d) => format!("{}s", d.as_secs()),
+                None => "none".into(),
+            };
+            logger::write(
+                &data_dir,
+                &format!(
+                    "INFO round finished ({:?}): listed={}, verified={}, failed={}, deferred={}, next_check={next_str}",
+                    r.end, r.listed, r.verified, r.failed, r.deferred
+                ),
+            );
+            emit(state(phase, wait));
+            wait
+        }
+    };
+    drop(reg);
+    drop(_lock);
+    if verify_due && !cancel.load(Ordering::Relaxed) {
+        verify(cfg, cancel, emit);
+    }
+    // Sequential multi-account sync: rotate to the next saved account if enabled.
+    if cfg.sync_all_accounts && !scan_only && !cancel.load(Ordering::Relaxed) {
+        let all = cfg.all_accounts();
+        if all.len() > 1 {
+            if let Some(cur) = cfg.apple_id.as_deref() {
+                if let Some(pos) = all.iter().position(|a| a.eq_ignore_ascii_case(cur)) {
+                    let next_acc = &all[(pos + 1) % all.len()];
+                    let mut updated = cfg.clone();
+                    updated.add_account(next_acc);
+                    if updated.save().is_ok() {
+                        logger::write(&data_dir, &format!("INFO sync-all rotating active account to {next_acc}"));
+                        // If we haven't wrapped back to the first account yet, sync the next one right away.
+                        if pos + 1 < all.len() {
+                            return Some(Duration::from_secs(2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) else { return };
+    let data_dir = dest.join(".icopia");
+    let Ok(Some(_lock)) = lock::try_acquire(&data_dir) else {
+        notice_info(cfg, emit, t(T::AvCopiaEnMarcha));
+        return;
+    };
+    let Ok(reg) = open_registry(&dest) else { return };
+    let reg = Mutex::new(reg);
+    cancel.store(false, Ordering::SeqCst);
+    logger::write(&data_dir, "INFO full verification started");
+    let r = audit::verify_all(&dest, &reg, cancel, &|d, t| {
+        if d % 50 == 0 || d == t {
+            emit(UiEvent::State(UiState::no_data(Phase::Verifying { done: d, total: t })));
+        }
+    });
+    match r {
+        Ok(res) if res.bad.is_empty() => {
+            let _ = reg.lock().unwrap().save_meta("ultima_verificacion", &engine::now().to_string());
+            logger::write(&data_dir, &format!("OK full verification complete: {} files checked, 0 corrupted", res.checked));
+            notice_info(cfg, emit, tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]));
+        }
+        Ok(res) => {
+            let _ = reg.lock().unwrap().save_meta("ultima_verificacion", &engine::now().to_string());
+            for (path, m) in &res.bad {
+                logger::write(&data_dir, &format!("CORRUPT {path}: {m}"));
+            }
+            logger::write(&data_dir, &format!("WARN full verification finished: {} checked, {} corrupted", res.checked, res.bad.len()));
+            notice_err(cfg, emit, tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]));
+        }
+        Err(e) => {
+            logger::write(&data_dir, &format!("ERROR full verification failed: {e:#}"));
+            notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &e)]));
+        }
+    }
+    drop(reg);
+    emit_summary(cfg, Phase::Idle, emit);
+}
+
+fn verify_in_folder(cfg: &Config, folder: &Path, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    if !folder.is_dir() {
+        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &format!("folder not found: {}", folder.display()))]));
+        return;
+    }
+    let Some((files_dir, db_path)) = audit::resolve_verify_target(folder, cfg) else {
+        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &"no registro.db found for this account/folder")]));
+        return;
+    };
+    let log_dir = cfg
+        .account_dest()
+        .filter(|d| d.is_dir())
+        .map(|d| d.join(".icopia"))
+        .unwrap_or_else(|| files_dir.join(".icopia"));
+    let Ok(reg) = Registry::open_readonly(&db_path) else {
+        notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &"could not open registro.db")]));
+        return;
+    };
+    let reg = Mutex::new(reg);
+    cancel.store(false, Ordering::SeqCst);
+    logger::write(
+        &log_dir,
+        &format!("INFO custom folder verification started: dir={}, db={}", files_dir.display(), db_path.display()),
+    );
+    let r = audit::verify_folder_readonly(&files_dir, &reg, cancel, &|d, t| {
+        if d % 50 == 0 || d == t {
+            emit(UiEvent::State(UiState::no_data(Phase::Verifying { done: d, total: t })));
+        }
+    });
+    match r {
+        Ok(res) if res.bad.is_empty() => {
+            logger::write(&log_dir, &format!("OK custom folder verification complete ({}): {} files verified, 0 issues", files_dir.display(), res.checked));
+            notice_info(cfg, emit, tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]));
+        }
+        Ok(res) => {
+            for (path, m) in &res.bad {
+                logger::write(&log_dir, &format!("CORRUPT [{}] {path}: {m}", files_dir.display()));
+            }
+            logger::write(
+                &log_dir,
+                &format!("WARN custom folder verification finished ({}): {} checked, {} damaged/missing", files_dir.display(), res.checked, res.bad.len()),
+            );
+            notice_err(cfg, emit, tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]));
+        }
+        Err(e) => {
+            logger::write(&log_dir, &format!("ERROR custom folder verification failed: {e:#}"));
+            notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &e)]));
+        }
+    }
+    drop(reg);
+    emit_summary(cfg, Phase::Idle, emit);
+}

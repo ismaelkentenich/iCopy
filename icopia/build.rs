@@ -1,11 +1,11 @@
-//! Incrusta en los tres .exe el icono, el manifiesto (estilos visuales v6, DPI por monitor v2,
-//! UTF-8) y la versión del Cargo.toml (Propiedades → Detalles).
+//! Embeds the icon, manifest (Visual Styles v6, Per-Monitor v2 DPI, UTF-8), and version from
+//! Cargo.toml (Properties → Details) into the three .exe binaries.
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=recursos/icopia.manifest");
     println!("cargo:rerun-if-changed=assets/icopia.ico");
-    // Icono, manifiesto y VERSIONINFO son recursos de Windows; en macOS van en el bundle (Info.plist).
+    // Icon, manifest, and VERSIONINFO are Windows resources; on macOS they live in the bundle (Info.plist).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -33,7 +33,7 @@ BEGIN
       VALUE "FileVersion", "{version}"
       VALUE "ProductName", "iCopy"
       VALUE "ProductVersion", "{version}"
-      VALUE "LegalCopyright", "Licencia en LICENSE"
+      VALUE "LegalCopyright", "License in LICENSE"
     END
   END
   BLOCK "VarFileInfo"

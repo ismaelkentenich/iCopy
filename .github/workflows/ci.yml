@@ -17,7 +17,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: icopia
-      - name: Puente
+      - name: Bridge
         run: |
           python -m venv puente\.venv
           puente\.venv\Scripts\pip install -r puente\requirements.txt
@@ -39,7 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: icopia
-      - name: Puente
+      - name: Bridge
         run: |
           python -m venv puente/.venv
           puente/.venv/bin/pip install -r puente/requirements.txt

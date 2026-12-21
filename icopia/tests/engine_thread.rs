@@ -1,0 +1,181 @@
+mod common;
+use common::*;
+use icopia::config::Config;
+use icopia::model::{IcloudAsset, PartKind};
+use icopia::source::{DeleteResult, FakeSource, IcloudSource, SourceError};
+use icopia::tray::engine_thread::{self, Command};
+use icopia::tray::state::{Phase, UiEvent};
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[test]
+fn first_round_copies_and_notifies() {
+    let data = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(data.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let a = asset("A1", "IMG_0001", "2026-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &data, s.url("/a"), "JPG")]);
+
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let h = engine_thread::spawn(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| Ok(Box::new(FakeSource { assets: vec![a.clone()], ..Default::default() }) as Box<dyn IcloudSource>)),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut notice, mut up_to_date) = (false, false);
+    while Instant::now() < deadline && !(notice && up_to_date) {
+        match rx_ev.recv_timeout(Duration::from_secs(1)) {
+            // Text is in the system language: Spanish or English.
+            Ok(UiEvent::Notice { text, .. }) if text.starts_with("1 archivos") || text.starts_with("1 new files") => notice = true,
+            Ok(UiEvent::State(e)) if e.phase == Phase::Idle && e.verified == 1 && e.total == 1 => up_to_date = true,
+            _ => {}
+        }
+    }
+    assert!(notice && up_to_date, "notice={notice} up_to_date={up_to_date}");
+    assert!(icopia::layout::on_disk(dest.path(), r"me@x.com\2026\2026-08\IMG_0001.JPG").exists());
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn pause_arriving_just_before_round_is_not_lost() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let data = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(data.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let a = asset("A1", "IMG_0001", "2026-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &data, s.url("/a"), "JPG")]);
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Just like the tray does: CopyNow and immediately Pause (with `cancel` set to true).
+    tx.send(Command::CopyNow).unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    tx.send(Command::Pause).unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let op = opens.clone();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let h = engine_thread::spawn(
+        rx,
+        cancel,
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| {
+            op.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeSource { assets: vec![a.clone()], ..Default::default() }) as Box<dyn IcloudSource>)
+        }),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut paused = false;
+    while Instant::now() < deadline && !paused {
+        if let Ok(UiEvent::State(e)) = rx_ev.recv_timeout(Duration::from_secs(1)) {
+            paused = e.phase == Phase::Paused;
+        }
+    }
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert!(paused);
+    assert_eq!(opens.load(Ordering::SeqCst), 0, "must not start a round while paused");
+    assert!(!icopia::layout::on_disk(dest.path(), r"me@x.com\2026\2026-08\IMG_0001.JPG").exists());
+}
+
+/// Fake source shared across opens (like a real iCloud account: deleted items stay deleted).
+struct Shared(Arc<Mutex<FakeSource>>);
+
+impl IcloudSource for Shared {
+    fn list(&mut self, f: &mut dyn FnMut(IcloudAsset) -> bool) -> Result<usize, SourceError> {
+        self.0.lock().unwrap().list(f)
+    }
+    fn refresh(&mut self, ids: &[String], f: &mut dyn FnMut(IcloudAsset) -> bool) -> Result<Vec<String>, SourceError> {
+        self.0.lock().unwrap().refresh(ids, f)
+    }
+    fn delete(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError> {
+        self.0.lock().unwrap().delete(ids)
+    }
+    fn restore(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError> {
+        self.0.lock().unwrap().restore(ids)
+    }
+}
+
+#[test]
+fn release_from_tray_reviews_deletes_and_restores() {
+    use icopia::criteria::Criteria;
+    use icopia::release_progress::{self, ReleasePhase};
+    use icopia::tray::wizard::ReleaseEvent;
+    let (d1, d2) = (jpeg(1000), jpeg(2000));
+    let s = server(vec![("/a", Behavior::Serve(d1.clone())), ("/b", Behavior::Serve(d2.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().to_path_buf()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let source = Arc::new(Mutex::new(FakeSource {
+        assets: vec![
+            asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d1, s.url("/a"), "JPG")]),
+            asset("B1", "IMG_0002", "2025-03-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d2, s.url("/b"), "JPG")]),
+        ],
+        ..Default::default()
+    }));
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let f2 = source.clone();
+    let control = Arc::new(icopia::release::DeleteControl::default());
+    let h = engine_thread::spawn_with(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        control,
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| Ok(Box::new(Shared(f2.clone())) as Box<dyn IcloudSource>)),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let wait_for = |pred: &dyn Fn(&UiEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(e) = rx_ev.recv_timeout(Duration::from_millis(200)) {
+                if pred(&e) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    };
+    // First round: everything copied.
+    wait_for(&|e| matches!(e, UiEvent::State(e) if e.phase == Phase::Idle && e.verified == 2)).expect("round");
+    // 2024 only.
+    tx.send(Command::ReleaseReview(Criteria::Years([2024].into_iter().collect()))).unwrap();
+    let Some(UiEvent::Release(ReleaseEvent::Plan(plan))) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no plan") };
+    assert_eq!((plan.items, plan.bytes), (1, d1.len() as u64));
+    assert!(plan.list.as_ref().is_some_and(|l| l.exists()));
+    let reg = icopia::registry::Registry::open_readonly(&icopia::layout::on_disk(dest.path(), r"me@x.com\.icopia\registro.db")).unwrap();
+    assert_eq!(release_progress::read(&reg).unwrap().phase, ReleasePhase::Confirming);
+    tx.send(Command::ReleaseExecute).unwrap();
+    let Some(UiEvent::Release(ReleaseEvent::Finished(fin))) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no finished") };
+    assert_eq!((fin.deleted, fin.failed, fin.cancelled), (1, 0, false));
+    assert_eq!(source.lock().unwrap().deleted, vec!["A1"]);
+    assert_eq!(release_progress::read(&reg).unwrap().phase, ReleasePhase::Finished);
+    tx.send(Command::ReleaseRestore(fin.session.clone())).unwrap();
+    let Some(UiEvent::Release(r)) = wait_for(&|e| matches!(e, UiEvent::Release(_))) else { panic!("no restore") };
+    assert_eq!(r, ReleaseEvent::Restored { restored: 1, failed: 0 });
+    assert_eq!(source.lock().unwrap().assets.len(), 2);
+    // Review and discard: nothing is deleted and no progress remains.
+    tx.send(Command::ReleaseReview(Criteria::KeepDays(30))).unwrap();
+    assert!(matches!(wait_for(&|e| matches!(e, UiEvent::Release(_))), Some(UiEvent::Release(ReleaseEvent::Plan(p))) if p.items == 2));
+    tx.send(Command::ReleaseDiscard).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(release_progress::read(&reg), None);
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert_eq!(source.lock().unwrap().deleted, vec!["A1"], "nothing else was deleted");
+}

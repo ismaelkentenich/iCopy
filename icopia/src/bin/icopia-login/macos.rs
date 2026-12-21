@@ -1,12 +1,13 @@
-//! Ventana de inicio de sesión de macOS: la página `recursos/web/login.html` en un webview (WKWebView).
-//! Mismo comportamiento que la de Windows: comprueba la sesión guardada, pide Apple ID y contraseña,
-//! luego el código de 6 dígitos, guarda el Apple ID y sale con 0 si la sesión quedó iniciada (1 si no).
-//! La contraseña solo pasa por memoria camino del puente: nunca se registra ni se guarda.
+//! macOS sign-in window: the `recursos/web/login.html` page in a webview (WKWebView).
+//! Same behavior as Windows: checks the saved session, asks for Apple ID and password,
+//! then the 6-digit code, saves the Apple ID, and exits with 0 if signed in (1 otherwise).
+//! The password only passes through memory on its way to the bridge: it is never logged or saved.
 use base64::{engine::general_purpose::STANDARD, Engine};
+use icopia::bridge::Bridge;
 use icopia::config::{self, Config};
 use icopia::i18n::{t, tf, T};
-use icopia::login::{comprobar_sesion, EstadoSesion, FlujoLogin, Paso};
-use icopia::puente::Puente;
+use icopia::login::{check_session, LoginFlow, SessionState, Step};
+use icopia::platform;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -18,84 +19,85 @@ use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
 const HTML: &str = include_str!("../../../recursos/web/login.html");
-const ICONO: &[u8] = include_bytes!("../../../assets/icopia-aviso.png");
+const ICON: &[u8] = include_bytes!("../../../assets/icopia-aviso.png");
 
-enum Orden {
-    Comprobar(String),
-    Entrar { apple_id: String, password: String },
-    Codigo(String),
+enum Command {
+    Check(String),
+    SignIn { apple_id: String, password: String },
+    Code(String),
 }
 
-enum Respuesta {
-    Sesion(EstadoSesion),
-    Paso(Paso),
-    Cerrar,
+enum Reply {
+    Session(SessionState),
+    Step(Step),
+    Close,
 }
 
 enum Ev {
-    Respuesta(Respuesta),
-    Pagina(Value),
+    Reply(Reply),
+    Page(Value),
 }
 
-/// Hace las llamadas (bloqueantes) al puente fuera del hilo de la ventana. Igual que en Windows.
-fn trabajador(rx: Receiver<Orden>, proxy: EventLoopProxy<Ev>) {
-    let enviar = |r| {
-        let _ = proxy.send_event(Ev::Respuesta(r));
+/// Performs blocking bridge calls off the window thread. Same as on Windows.
+fn worker(rx: Receiver<Command>, proxy: EventLoopProxy<Ev>) {
+    let send = |r| {
+        let _ = proxy.send_event(Ev::Reply(r));
     };
-    let mut flujo: Option<FlujoLogin<Puente>> = None;
+    let mut flow: Option<LoginFlow<Bridge>> = None;
     let mut apple_id = String::new();
-    for orden in rx {
-        let mut paso = match orden {
-            Orden::Comprobar(id) => {
-                let r = match Puente::iniciar(&id, &config::dir_sesion(), &config::log_puente()) {
-                    Ok(mut p) => comprobar_sesion(&mut p),
-                    Err(e) => EstadoSesion::Desconocida(format!("{e:#}")),
+    for cmd in rx {
+        let mut step = match cmd {
+            Command::Check(id) => {
+                let r = match Bridge::start(&id, &config::session_dir(), &config::bridge_log()) {
+                    Ok(mut p) => check_session(&mut p),
+                    Err(e) => SessionState::Unknown(format!("{e:#}")),
                 };
-                enviar(Respuesta::Sesion(r));
+                send(Reply::Session(r));
                 continue;
             }
-            Orden::Entrar { apple_id: id, password } => {
-                flujo = None; // cierra el puente anterior: el Apple ID pudo cambiar
+            Command::SignIn { apple_id: id, password } => {
+                flow = None; // close previous bridge: Apple ID may have changed
                 apple_id = id;
-                match Puente::iniciar(&apple_id, &config::dir_sesion(), &config::log_puente()) {
+                match Bridge::start(&apple_id, &config::session_dir(), &config::bridge_log()) {
                     Ok(p) => {
-                        let mut f = FlujoLogin::new(p);
-                        let paso = f.entrar(&password);
-                        flujo = Some(f);
-                        paso
+                        let mut f = LoginFlow::new(p);
+                        let step = f.sign_in(&password);
+                        flow = Some(f);
+                        step
                     }
-                    Err(e) => Paso::Reintentar(format!("{e:#}")),
+                    Err(e) => Step::Retry(format!("{e:#}")),
                 }
             }
-            Orden::Codigo(c) => match flujo.as_mut() {
-                Some(f) => f.verificar(&c),
-                None => Paso::Fallo(t(T::LogEmpezar).into()),
+            Command::Code(c) => match flow.as_mut() {
+                Some(f) => f.verify(&c),
+                None => Step::Failed(t(T::LogEmpezar).into()),
             },
         };
-        if paso == Paso::Hecho {
-            let guardado = Config::cargar().and_then(|mut cfg| {
-                cfg.apple_id = Some(apple_id.clone());
-                cfg.guardar()
+        if step == Step::Done {
+            let saved = Config::load().and_then(|mut cfg| {
+                cfg.add_account(&apple_id);
+                cfg.save()
             });
-            if let Err(e) = guardado {
-                paso = Paso::Fallo(tf(T::LogNoGuardada, &[("e", &format!("{e:#}"))]));
+            if let Err(e) = saved {
+                step = Step::Failed(tf(T::LogNoGuardada, &[("e", &format!("{e:#}"))]));
             }
         }
-        if matches!(paso, Paso::Hecho | Paso::Fallo(_)) {
-            flujo = None;
+        if matches!(step, Step::Done | Step::Failed(_)) {
+            flow = None;
         }
-        let hecho = paso == Paso::Hecho;
-        enviar(Respuesta::Paso(paso));
-        if hecho {
+        let done = step == Step::Done;
+        send(Reply::Step(step));
+        if done {
             std::thread::sleep(Duration::from_millis(1500));
-            enviar(Respuesta::Cerrar);
+            send(Reply::Close);
         }
     }
 }
 
-/// Lo que se le dice a la página: paso y textos ya traducidos.
+/// What is sent to the page: step and already-translated strings.
+/// Note: JSON field names match `recursos/web/login.html`.
 #[derive(Default)]
-struct Pantalla {
+struct Screen {
     paso: &'static str,
     titulo: String,
     sub: String,
@@ -105,21 +107,21 @@ struct Pantalla {
     ocupado: bool,
 }
 
-impl Pantalla {
-    fn comprobando(id: &str) -> Pantalla {
-        Pantalla { paso: "comprobando", titulo: t(T::LogTitulo).into(), info: tf(T::LogComprobandoSub, &[("id", &id)]), ..Default::default() }
+impl Screen {
+    fn checking(id: &str) -> Screen {
+        Screen { paso: "comprobando", titulo: t(T::LogTitulo).into(), info: tf(T::LogComprobandoSub, &[("id", &id)]), ..Default::default() }
     }
-    fn credenciales(id: &str) -> Pantalla {
-        Pantalla { paso: "credenciales", titulo: t(T::LogTitulo).into(), sub: t(T::LogSubCred).into(), apple_id: Some(id.into()), ..Default::default() }
+    fn credentials(id: &str) -> Screen {
+        Screen { paso: "credenciales", titulo: t(T::LogTitulo).into(), sub: t(T::LogSubCred).into(), apple_id: Some(id.into()), ..Default::default() }
     }
-    fn codigo() -> Pantalla {
-        Pantalla { paso: "codigo", titulo: t(T::LogCodigo).into(), sub: t(T::LogSubCodigo).into(), ..Default::default() }
+    fn code() -> Screen {
+        Screen { paso: "codigo", titulo: t(T::LogCodigo).into(), sub: t(T::LogSubCodigo).into(), ..Default::default() }
     }
-    fn ya(id: &str) -> Pantalla {
-        Pantalla { paso: "ya", titulo: t(T::LogYa).into(), info: tf(T::LogYaSub, &[("id", &id)]), ..Default::default() }
+    fn already(id: &str) -> Screen {
+        Screen { paso: "ya", titulo: t(T::LogYa).into(), info: tf(T::LogYaSub, &[("id", &id)]), ..Default::default() }
     }
-    fn listo() -> Pantalla {
-        Pantalla { paso: "listo", titulo: t(T::LogYa).into(), info: t(T::LogHecho).into(), ..Default::default() }
+    fn ready() -> Screen {
+        Screen { paso: "listo", titulo: t(T::LogYa).into(), info: t(T::LogHecho).into(), ..Default::default() }
     }
     fn json(&self) -> String {
         json!({
@@ -130,9 +132,9 @@ impl Pantalla {
     }
 }
 
-/// Textos de etiquetas y botones e icono, antes de que cargue la página.
-fn script_inicial() -> String {
-    let textos: serde_json::Map<String, Value> = [
+/// Label/button strings and icon, injected before the page loads.
+fn init_script() -> String {
+    let texts: serde_json::Map<String, Value> = [
         ("LogAppleId", T::LogAppleId),
         ("LogContrasena", T::LogContrasena),
         ("LogCodigo", T::LogCodigo),
@@ -147,158 +149,159 @@ fn script_inicial() -> String {
     .collect();
     format!(
         "window.icopy = {{ textos: {}, icono: \"data:image/png;base64,{}\" }};",
-        Value::Object(textos),
-        STANDARD.encode(ICONO)
+        Value::Object(texts),
+        STANDARD.encode(ICON)
     )
 }
 
 pub fn main() {
-    let Some(_instancia) = icopia::plataforma::instancia_unica("login") else {
+    let Some(_instance) = platform::single_instance("login") else {
         std::process::exit(1);
     };
-    let apple_id_guardado = Config::cargar().ok().and_then(|c| c.apple_id).unwrap_or_default();
+    let force_new = std::env::args().any(|a| a == "--new");
+    let saved_apple_id = if force_new { String::new() } else { Config::load().ok().and_then(|c| c.apple_id).unwrap_or_default() };
 
     let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
-    // La lanza una app de barra de menús: que salga al frente y en el Dock mientras está abierta.
+    // Launched by a menu bar app: appear in front and in the Dock while open.
     event_loop.set_activation_policy(ActivationPolicy::Regular);
-    let ventana = WindowBuilder::new()
+    let window = WindowBuilder::new()
         .with_title(t(T::LogVentana))
         .with_inner_size(LogicalSize::new(440.0, 560.0))
         .with_resizable(false)
         .build(&event_loop)
-        .expect("ventana de inicio de sesión");
+        .expect("sign-in window");
 
-    let proxy_pagina = event_loop.create_proxy();
+    let proxy_page = event_loop.create_proxy();
     let webview = WebViewBuilder::new()
         .with_html(HTML)
-        .with_initialization_script(script_inicial())
+        .with_initialization_script(init_script())
         .with_devtools(cfg!(debug_assertions))
-        // Solo la página propia: nada de navegar a otros sitios.
+        // Only our own page: no navigating to other sites.
         .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
         .with_ipc_handler(move |req| {
-            // No registrar nunca el contenido: lleva la contraseña.
+            // Never log the payload: it contains the password.
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
-                let _ = proxy_pagina.send_event(Ev::Pagina(v));
+                let _ = proxy_page.send_event(Ev::Page(v));
             }
         })
-        .build(&ventana)
-        .expect("webview de inicio de sesión");
+        .build(&window)
+        .expect("sign-in webview");
 
-    let (tx, rx) = mpsc::channel::<Orden>();
+    let (tx, rx) = mpsc::channel::<Command>();
     let proxy = event_loop.create_proxy();
-    std::thread::spawn(move || trabajador(rx, proxy));
+    std::thread::spawn(move || worker(rx, proxy));
 
-    let mostrar = move |p: &Pantalla| {
+    let show = move |p: &Screen| {
         let _ = webview.evaluate_script(&format!("window.icopy && window.icopy.estado({})", p.json()));
     };
-    let mut pantalla =
-        if apple_id_guardado.is_empty() { Pantalla::credenciales("") } else { Pantalla::comprobando(&apple_id_guardado) };
-    let mut apple_id = apple_id_guardado.clone();
-    let mut exito = false;
-    let enviar: Sender<Orden> = tx;
+    let mut screen =
+        if saved_apple_id.is_empty() { Screen::credentials("") } else { Screen::checking(&saved_apple_id) };
+    let mut apple_id = saved_apple_id.clone();
+    let mut success = false;
+    let send: Sender<Command> = tx;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
-                ventana.set_focus();
+                window.set_focus();
                 if !apple_id.is_empty() {
-                    let _ = enviar.send(Orden::Comprobar(apple_id.clone()));
+                    let _ = send.send(Command::Check(apple_id.clone()));
                 }
             }
-            // La página terminó de cargar cuando pide algo; el primer estado se envía al cargar.
+            // The page has finished loading when it requests something; the first state is sent on load.
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                std::process::exit(if exito { 0 } else { 1 });
+                std::process::exit(if success { 0 } else { 1 });
             }
-            Event::UserEvent(Ev::Pagina(v)) => match v["accion"].as_str() {
-                Some("lista") => mostrar(&pantalla),
-                Some("cerrar") => std::process::exit(if exito { 0 } else { 1 }),
+            Event::UserEvent(Ev::Page(v)) => match v["accion"].as_str() {
+                Some("lista") => show(&screen),
+                Some("cerrar") => std::process::exit(if success { 0 } else { 1 }),
                 Some("otra_cuenta") => {
-                    exito = false;
-                    pantalla = Pantalla::credenciales("");
-                    mostrar(&pantalla);
+                    success = false;
+                    screen = Screen::credentials("");
+                    show(&screen);
                 }
-                Some("entrar") if !pantalla.ocupado => {
+                Some("entrar") if !screen.ocupado => {
                     let id = v["apple_id"].as_str().unwrap_or("").trim().to_string();
                     let password = v["password"].as_str().unwrap_or("").to_string();
-                    let falta = if id.is_empty() {
+                    let missing = if id.is_empty() {
                         Some(T::LogFaltaId)
                     } else if password.is_empty() {
                         Some(T::LogFaltaPw)
                     } else {
                         None
                     };
-                    pantalla = Pantalla::credenciales(&id);
-                    match falta {
-                        Some(f) => pantalla.error = t(f).into(),
+                    screen = Screen::credentials(&id);
+                    match missing {
+                        Some(f) => screen.error = t(f).into(),
                         None => {
                             apple_id = id.clone();
-                            pantalla.ocupado = true;
-                            pantalla.info = t(T::LogConectando).into();
-                            let _ = enviar.send(Orden::Entrar { apple_id: id, password });
+                            screen.ocupado = true;
+                            screen.info = t(T::LogConectando).into();
+                            let _ = send.send(Command::SignIn { apple_id: id, password });
                         }
                     }
-                    mostrar(&pantalla);
+                    show(&screen);
                 }
-                Some("codigo") if !pantalla.ocupado => {
-                    pantalla = Pantalla::codigo();
-                    pantalla.ocupado = true;
-                    pantalla.info = t(T::LogVerificando).into();
-                    let _ = enviar.send(Orden::Codigo(v["codigo"].as_str().unwrap_or("").to_string()));
-                    mostrar(&pantalla);
+                Some("codigo") if !screen.ocupado => {
+                    screen = Screen::code();
+                    screen.ocupado = true;
+                    screen.info = t(T::LogVerificando).into();
+                    let _ = send.send(Command::Code(v["codigo"].as_str().unwrap_or("").to_string()));
+                    show(&screen);
                 }
                 _ => {}
             },
-            Event::UserEvent(Ev::Respuesta(r)) => {
+            Event::UserEvent(Ev::Reply(r)) => {
                 match r {
-                    Respuesta::Cerrar => std::process::exit(0),
-                    Respuesta::Sesion(s) => {
-                        if pantalla.paso != "comprobando" {
-                            return; // la persona ya eligió otra cosa
+                    Reply::Close => std::process::exit(0),
+                    Reply::Session(s) => {
+                        if screen.paso != "comprobando" {
+                            return; // user already chose something else
                         }
-                        pantalla = match s {
-                            EstadoSesion::Valida => {
-                                exito = true;
-                                Pantalla::ya(&apple_id)
+                        screen = match s {
+                            SessionState::Valid => {
+                                success = true;
+                                Screen::already(&apple_id)
                             }
-                            EstadoSesion::Caducada => {
-                                let mut p = Pantalla::credenciales(&apple_id);
+                            SessionState::Expired => {
+                                let mut p = Screen::credentials(&apple_id);
                                 p.info = t(T::LogCaducada).into();
                                 p
                             }
-                            EstadoSesion::Desconocida(m) => {
-                                let mut p = Pantalla::credenciales(&apple_id);
+                            SessionState::Unknown(m) => {
+                                let mut p = Screen::credentials(&apple_id);
                                 p.error = tf(T::LogNoComprobada, &[("m", &m)]);
                                 p
                             }
                         };
                     }
-                    Respuesta::Paso(p) => {
-                        let en_codigo = pantalla.paso == "codigo";
-                        pantalla = match p {
-                            Paso::Hecho => {
-                                exito = true;
-                                Pantalla::listo()
+                    Reply::Step(p) => {
+                        let in_code = screen.paso == "codigo";
+                        screen = match p {
+                            Step::Done => {
+                                success = true;
+                                Screen::ready()
                             }
-                            Paso::PideCodigo => {
-                                let mut p = Pantalla::codigo();
+                            Step::AskCode => {
+                                let mut p = Screen::code();
                                 p.info = t(T::LogCodigoEnviado).into();
                                 p
                             }
-                            Paso::Reintentar(m) => {
-                                let mut p = if en_codigo { Pantalla::codigo() } else { Pantalla::credenciales(&apple_id) };
+                            Step::Retry(m) => {
+                                let mut p = if in_code { Screen::code() } else { Screen::credentials(&apple_id) };
                                 p.error = m;
                                 p
                             }
-                            Paso::Fallo(m) => {
-                                let mut p = Pantalla::credenciales(&apple_id);
+                            Step::Failed(m) => {
+                                let mut p = Screen::credentials(&apple_id);
                                 p.error = m;
                                 p
                             }
                         };
                     }
                 }
-                mostrar(&pantalla);
+                show(&screen);
             }
             _ => {}
         }

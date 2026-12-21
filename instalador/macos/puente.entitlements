@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Puente firmado con Developer ID: sin excepciones (las bibliotecas internas llevan nuestro Team ID). -->
+<!-- Bridge signed with Developer ID: no exceptions (bundled libraries carry our Team ID). -->
 <plist version="1.0">
 <dict/>
 </plist>

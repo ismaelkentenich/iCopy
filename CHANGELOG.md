@@ -1,45 +1,43 @@
-# Cambios
+# Changelog
 
-Todas las versiones de iCopy. Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/);
-numeración: [SemVer](https://semver.org/lang/es/).
+All notable changes to iCopy are documented in this file. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versioning: [SemVer](https://semver.org/).
 
-## [Sin publicar]
+## [Unreleased]
 
 ## [0.3.0] - 2026-11-10
 
-### Añadido
-- **iCopy para Mac (beta, Apple Silicon):** app de la barra de menús con la misma copia verificada que
-  en Windows, inicio de sesión propio, avisos, «Abrir al iniciar sesión» y actualizaciones automáticas.
-  Se instala con un `.dmg` firmado y notarizado por Apple. «Liberar espacio en iCloud» llega a Mac en
-  la próxima versión.
+### Added
+- **iCopy for Mac (beta, Apple Silicon):** menu bar app with the same verified backup as Windows,
+  native sign-in, notifications, "Open at login", and automatic updates. Packaged as an Apple-signed
+  and notarized `.dmg`. "Free up iCloud space" is coming to Mac in the next release.
 
-### Seguridad
-- Las actualizaciones llevan una firma v2 que cubre también el nombre del paquete (versión y sistema):
-  ya no se puede servir un instalador antiguo auténtico como si fuera nuevo. Se rechazan paquetes de
-  más de 300 MB.
+### Security
+- Updates use a v2 signature that also covers the package filename (version and OS): an authentic old
+  installer can no longer be served as a new one. Packages larger than 300 MB are rejected.
 
-### Corregido
-- Si el instalador de una actualización falla, iCopy sigue abierta, reanuda la copia y avisa (antes se
-  cerraba hasta el siguiente inicio de sesión). El instalador deja un log para diagnosticar.
-- Rutas de las copias preparadas para macOS (en el registro siguen igual; los registros existentes valen).
+### Fixed
+- If an update installer fails, iCopy stays open, resumes the backup, and notifies you (previously it
+  stayed closed until the next login). The installer leaves a log for troubleshooting.
+- Backup paths prepared for macOS (stored identically in the registry; existing registries remain valid).
 
 ## [0.2.0] - 2026-11-08
 
-### Añadido
-- Instalador para Windows (`iCopy-Setup-0.2.0.exe`): sin permisos de administrador, menú Inicio,
-  arranque con Windows y desinstalador.
-- Actualizaciones automáticas desde GitHub Releases, verificadas con firma ed25519; nunca durante
-  un borrado en iCloud.
-- Versión visible en el menú del icono, en `icopia --version` y en las propiedades del `.exe`.
+### Added
+- Windows installer (`iCopy-Setup-0.2.0.exe`): no admin privileges required, Start menu shortcut,
+  start with Windows, and uninstaller.
+- Automatic updates from GitHub Releases, verified with an ed25519 signature; never runs during an
+  iCloud deletion.
+- Version shown in the tray icon menu, `icopia --version`, and `.exe` file properties.
 
-### Corregido
-- Ya no pide volver a iniciar sesión por un error pasajero de Apple (421) justo tras el login.
-- La sesión ya no se pierde si la app se cierra a mitad de guardarla (pausa, apagado, corte de luz).
+### Fixed
+- No longer prompts to sign in again after a transient Apple error (421) right after login.
+- Session is no longer lost if the app is closed mid-save (pause, shutdown, power outage).
 
 ## [0.1.0] - 2026-11-07
 
-Primera versión: copia verificada de iCloud Fotos, panel en la bandeja y asistente para liberar espacio.
+First release: verified iCloud Photos backup, system tray flyout panel, and wizard to free up space.
 
-[Sin publicar]: https://github.com/Z1Code/iCopy/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Z1Code/iCopy/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/Z1Code/iCopy/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Z1Code/iCopy/releases/tag/v0.2.0

@@ -1,9 +1,9 @@
-//! Ventana pequeña para iniciar sesión en iCloud (lo mismo que `icopia login`, sin consola).
-//! Sale con código 0 si la sesión quedó iniciada; 1 si se cierra o cancela.
+//! Small window to sign in to iCloud (same as `icopia login`, without a console).
+//! Exits with code 0 if the session is signed in; 1 if closed or cancelled.
+use icopia::bridge::Bridge;
 use icopia::config::{self, Config};
 use icopia::i18n::{t, tf, T};
-use icopia::login::{comprobar_sesion, normalizar_codigo, EstadoSesion, FlujoLogin, Paso};
-use icopia::puente::Puente;
+use icopia::login::{check_session, normalize_code, LoginFlow, SessionState, Step};
 use native_windows_gui as nwg;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,371 +15,370 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-enum Orden {
-    /// Comprueba la sesión guardada de este Apple ID.
-    Comprobar(String),
-    Entrar { apple_id: String, password: String },
-    Codigo(String),
+enum Command {
+    /// Checks the saved session for this Apple ID.
+    Check(String),
+    SignIn { apple_id: String, password: String },
+    Code(String),
 }
 
-enum Respuesta {
-    Sesion(EstadoSesion),
-    Paso(Paso),
-    Cerrar,
+enum Reply {
+    Session(SessionState),
+    Step(Step),
+    Close,
 }
 
-/// Hace las llamadas (bloqueantes) al puente fuera del hilo de la ventana.
-fn trabajador(rx: Receiver<Orden>, tx: Sender<Respuesta>, aviso: nwg::NoticeSender) {
-    let mut flujo: Option<FlujoLogin<Puente>> = None;
+/// Performs blocking bridge calls off the window thread.
+fn worker(rx: Receiver<Command>, tx: Sender<Reply>, notice: nwg::NoticeSender) {
+    let mut flow: Option<LoginFlow<Bridge>> = None;
     let mut apple_id = String::new();
-    for orden in rx {
-        let mut paso = match orden {
-            Orden::Comprobar(id) => {
-                let r = match Puente::iniciar(&id, &config::dir_sesion(), &config::log_puente()) {
-                    Ok(mut p) => comprobar_sesion(&mut p),
-                    Err(e) => EstadoSesion::Desconocida(format!("{e:#}")),
+    for cmd in rx {
+        let mut step = match cmd {
+            Command::Check(id) => {
+                let r = match Bridge::start(&id, &config::session_dir(), &config::bridge_log()) {
+                    Ok(mut p) => check_session(&mut p),
+                    Err(e) => SessionState::Unknown(format!("{e:#}")),
                 };
-                let _ = tx.send(Respuesta::Sesion(r));
-                aviso.notice();
+                let _ = tx.send(Reply::Session(r));
+                notice.notice();
                 continue;
             }
-            Orden::Entrar { apple_id: id, password } => {
-                flujo = None; // cierra el puente anterior: el Apple ID pudo cambiar
+            Command::SignIn { apple_id: id, password } => {
+                flow = None; // close previous bridge: Apple ID may have changed
                 apple_id = id;
-                match Puente::iniciar(&apple_id, &config::dir_sesion(), &config::log_puente()) {
+                match Bridge::start(&apple_id, &config::session_dir(), &config::bridge_log()) {
                     Ok(p) => {
-                        let mut f = FlujoLogin::new(p);
-                        let paso = f.entrar(&password);
-                        flujo = Some(f);
-                        paso
+                        let mut f = LoginFlow::new(p);
+                        let step = f.sign_in(&password);
+                        flow = Some(f);
+                        step
                     }
-                    Err(e) => Paso::Reintentar(format!("{e:#}")),
+                    Err(e) => Step::Retry(format!("{e:#}")),
                 }
             }
-            Orden::Codigo(c) => match flujo.as_mut() {
-                Some(f) => f.verificar(&c),
-                None => Paso::Fallo(t(T::LogEmpezar).into()),
+            Command::Code(c) => match flow.as_mut() {
+                Some(f) => f.verify(&c),
+                None => Step::Failed(t(T::LogEmpezar).into()),
             },
         };
-        if paso == Paso::Hecho {
-            let guardado = Config::cargar().and_then(|mut cfg| {
-                cfg.apple_id = Some(apple_id.clone());
-                cfg.guardar()
+        if step == Step::Done {
+            let saved = Config::load().and_then(|mut cfg| {
+                cfg.add_account(&apple_id);
+                cfg.save()
             });
-            if let Err(e) = guardado {
-                paso = Paso::Fallo(tf(T::LogNoGuardada, &[("e", &format!("{e:#}"))]));
+            if let Err(e) = saved {
+                step = Step::Failed(tf(T::LogNoGuardada, &[("e", &format!("{e:#}"))]));
             }
         }
-        if matches!(paso, Paso::Hecho | Paso::Fallo(_)) {
-            flujo = None;
+        if matches!(step, Step::Done | Step::Failed(_)) {
+            flow = None;
         }
-        let hecho = paso == Paso::Hecho;
-        let _ = tx.send(Respuesta::Paso(paso));
-        aviso.notice();
-        if hecho {
+        let done = step == Step::Done;
+        let _ = tx.send(Reply::Step(step));
+        notice.notice();
+        if done {
             std::thread::sleep(Duration::from_millis(1500));
-            let _ = tx.send(Respuesta::Cerrar);
-            aviso.notice();
+            let _ = tx.send(Reply::Close);
+            notice.notice();
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
-enum Etapa {
-    /// Comprobando si la sesión guardada sigue valiendo.
-    Comprobando,
-    /// La sesión guardada vale: no hace falta la contraseña.
-    YaIniciada,
+enum Stage {
+    /// Checking whether the saved session is still valid.
+    Checking,
+    /// Saved session is valid: no password needed.
+    AlreadySignedIn,
     #[default]
-    Credenciales,
-    Codigo,
+    Credentials,
+    Code,
 }
 
-impl Etapa {
-    /// Las etapas sin campos usan una ventana más baja.
-    fn compacta(self) -> bool {
-        matches!(self, Etapa::Comprobando | Etapa::YaIniciada)
+impl Stage {
+    /// Stages without input fields use a shorter window.
+    fn compact(self) -> bool {
+        matches!(self, Stage::Checking | Stage::AlreadySignedIn)
     }
 }
 
-/// Color de la línea de estado.
+/// Color of the status line.
 #[derive(Clone, Copy, Default)]
-enum Tono {
+enum Tone {
     #[default]
     Info,
     Error,
-    Exito,
+    Success,
 }
 
+// Measurements in pixels at 96 dpi (8 px grid); scaled by monitor DPI.
+const WIDTH: i32 = 400;
+const MARGIN: i32 = 24;
+const ICON_SIZE: i32 = 40;
+const BAR_Y: i32 = 288; // start of bottom button bar
+const BAR_COMPACT_Y: i32 = 128;
+const BAR_HEIGHT: i32 = 64;
+const BUTTON: (i32, i32) = (112, 32);
 
-// Medidas en píxeles a 96 ppp (rejilla de 8 px); se escalan con el DPI del monitor.
-const ANCHO: i32 = 400;
-const MARGEN: i32 = 24;
-const ICONO: i32 = 40;
-const BARRA: i32 = 288; // empieza la barra inferior de botones
-const BARRA_COMPACTA: i32 = 128;
-const ALTO_BARRA: i32 = 64;
-const BOTON: (i32, i32) = (112, 32);
-
-const BLANCO: u32 = rgb(255, 255, 255);
-const GRIS_BARRA: u32 = rgb(243, 243, 243);
-const LINEA: u32 = rgb(229, 229, 229);
-const TEXTO: u32 = rgb(26, 26, 26);
-const TEXTO_SUAVE: u32 = rgb(96, 96, 96);
-const ROJO: u32 = rgb(196, 43, 28);
-const VERDE: u32 = rgb(15, 123, 15);
+const WHITE: u32 = rgb(255, 255, 255);
+const BAR_GRAY: u32 = rgb(243, 243, 243);
+const LINE: u32 = rgb(229, 229, 229);
+const TEXT_COLOR: u32 = rgb(26, 26, 26);
+const TEXT_MUTED: u32 = rgb(96, 96, 96);
+const RED: u32 = rgb(196, 43, 28);
+const GREEN: u32 = rgb(15, 123, 15);
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
 fn hwnd(h: &nwg::ControlHandle) -> HWND {
-    h.hwnd().expect("control con ventana") as HWND
+    h.hwnd().expect("windowed control") as HWND
 }
 
-/// Texto estático de Win32. A diferencia de `nwg::Label`, parte en varias líneas el texto
-/// que no cabe y deja que la ventana elija sus colores (`WM_CTLCOLORSTATIC`).
-struct Texto(HWND);
+/// Win32 static text. Unlike `nwg::Label`, wraps long text across lines
+/// and lets the parent window pick its colors (`WM_CTLCOLORSTATIC`).
+struct StaticText(HWND);
 
-impl Default for Texto {
+impl Default for StaticText {
     fn default() -> Self {
-        Texto(std::ptr::null_mut())
+        StaticText(std::ptr::null_mut())
     }
 }
 
-impl Texto {
-    fn nuevo(padre: HWND, texto: &str) -> Texto {
-        let clase: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let texto: Vec<u16> = texto.encode_utf16().chain([0]).collect();
+impl StaticText {
+    fn new(parent: HWND, text: &str) -> StaticText {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         const SS_NOPREFIX: u32 = 0x80;
         let h = unsafe {
             wm::CreateWindowExW(
                 0,
-                clase.as_ptr(),
-                texto.as_ptr(),
+                class.as_ptr(),
+                text.as_ptr(),
                 wm::WS_CHILD | wm::WS_VISIBLE | SS_NOPREFIX,
                 0,
                 0,
                 0,
                 0,
-                padre,
+                parent,
                 std::ptr::null_mut(),
                 GetModuleHandleW(std::ptr::null()),
                 std::ptr::null(),
             )
         };
-        Texto(h)
+        StaticText(h)
     }
 
-    fn set_text(&self, texto: &str) {
-        let texto: Vec<u16> = texto.encode_utf16().chain([0]).collect();
-        unsafe { wm::SetWindowTextW(self.0, texto.as_ptr()) };
+    fn set_text(&self, text: &str) {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe { wm::SetWindowTextW(self.0, text.as_ptr()) };
     }
 
-    fn set_visible(&self, si: bool) {
-        unsafe { wm::ShowWindow(self.0, if si { wm::SW_SHOW } else { wm::SW_HIDE }) };
+    fn set_visible(&self, yes: bool) {
+        unsafe { wm::ShowWindow(self.0, if yes { wm::SW_SHOW } else { wm::SW_HIDE }) };
     }
 
-    fn set_font(&self, fuente: &nwg::Font) {
-        unsafe { wm::SendMessageW(self.0, wm::WM_SETFONT, fuente.handle as usize, 1) };
+    fn set_font(&self, font: &nwg::Font) {
+        unsafe { wm::SendMessageW(self.0, wm::WM_SETFONT, font.handle as usize, 1) };
     }
 }
 
 #[derive(Default)]
 struct Ui {
-    ventana: nwg::Window,
-    titulo: Texto,
-    subtitulo: Texto,
-    l_id: Texto,
+    window: nwg::Window,
+    title: StaticText,
+    subtitle: StaticText,
+    l_id: StaticText,
     t_id: nwg::TextInput,
-    l_pw: Texto,
+    l_pw: StaticText,
     t_pw: nwg::TextInput,
-    l_codigo: Texto,
-    t_codigo: nwg::TextInput,
-    estado: Texto,
-    b_cancelar: nwg::Button,
-    b_entrar: nwg::Button,
-    b_verificar: nwg::Button,
-    b_cambiar: nwg::Button,
-    b_cerrar: nwg::Button,
-    aviso: nwg::Notice,
-    // Estado visual
-    etapa: Cell<Etapa>,
+    l_code: StaticText,
+    t_code: nwg::TextInput,
+    status: StaticText,
+    b_cancel: nwg::Button,
+    b_sign_in: nwg::Button,
+    b_verify: nwg::Button,
+    b_switch: nwg::Button,
+    b_close: nwg::Button,
+    notice: nwg::Notice,
+    // Visual state
+    stage: Cell<Stage>,
     dpi: Cell<u32>,
-    tono: Cell<Tono>,
-    fuentes: RefCell<Option<(nwg::Font, nwg::Font)>>,
-    icono: Cell<isize>, // HICON de la cabecera
+    tone: Cell<Tone>,
+    fonts: RefCell<Option<(nwg::Font, nwg::Font)>>,
+    icon: Cell<isize>, // header HICON
 }
 
 impl Ui {
-    fn mostrar_etapa(&self, e: Etapa) {
-        let cambia_alto = e.compacta() != self.etapa.get().compacta();
-        let (cred, cod) = (e == Etapa::Credenciales, e == Etapa::Codigo);
-        let (titulo, subtitulo) = match e {
-            Etapa::Comprobando => (t(T::LogComprobando).to_string(), tf(T::LogComprobandoSub, &[("id", &self.t_id.text().trim())])),
-            Etapa::YaIniciada => (t(T::LogYa).to_string(), tf(T::LogYaSub, &[("id", &self.t_id.text().trim())])),
-            Etapa::Credenciales => (t(T::LogTitulo).to_string(), t(T::LogSubCred).to_string()),
-            Etapa::Codigo => (t(T::LogTitulo).to_string(), t(T::LogSubCodigo).to_string()),
+    fn show_stage(&self, e: Stage) {
+        let height_changed = e.compact() != self.stage.get().compact();
+        let (cred, code) = (e == Stage::Credentials, e == Stage::Code);
+        let (title, subtitle) = match e {
+            Stage::Checking => (t(T::LogComprobando).to_string(), tf(T::LogComprobandoSub, &[("id", &self.t_id.text().trim())])),
+            Stage::AlreadySignedIn => (t(T::LogYa).to_string(), tf(T::LogYaSub, &[("id", &self.t_id.text().trim())])),
+            Stage::Credentials => (t(T::LogTitulo).to_string(), t(T::LogSubCred).to_string()),
+            Stage::Code => (t(T::LogTitulo).to_string(), t(T::LogSubCodigo).to_string()),
         };
-        self.titulo.set_text(&titulo);
-        self.subtitulo.set_text(&subtitulo);
+        self.title.set_text(&title);
+        self.subtitle.set_text(&subtitle);
         for c in [&self.l_id, &self.l_pw] {
             c.set_visible(cred);
         }
         for c in [&self.t_id, &self.t_pw] {
             c.set_visible(cred);
         }
-        self.b_entrar.set_visible(cred);
-        self.l_codigo.set_visible(cod);
-        self.t_codigo.set_visible(cod);
-        self.b_verificar.set_visible(cod);
-        self.b_cancelar.set_visible(e != Etapa::YaIniciada);
-        self.b_cambiar.set_visible(e == Etapa::YaIniciada);
-        self.b_cerrar.set_visible(e == Etapa::YaIniciada);
-        self.estado.set_visible(!e.compacta());
-        self.etapa.set(e);
-        self.colocar(self.estado.0, self.sitio_estado());
-        self.colocar(self.subtitulo.0, self.sitio_subtitulo());
-        self.colocar_botones();
-        if cambia_alto {
-            self.dimensionar_y_centrar();
+        self.b_sign_in.set_visible(cred);
+        self.l_code.set_visible(code);
+        self.t_code.set_visible(code);
+        self.b_verify.set_visible(code);
+        self.b_cancel.set_visible(e != Stage::AlreadySignedIn);
+        self.b_switch.set_visible(e == Stage::AlreadySignedIn);
+        self.b_close.set_visible(e == Stage::AlreadySignedIn);
+        self.status.set_visible(!e.compact());
+        self.stage.set(e);
+        self.place(self.status.0, self.status_rect());
+        self.place(self.subtitle.0, self.subtitle_rect());
+        self.place_buttons();
+        if height_changed {
+            self.size_and_center();
         }
-        unsafe { gdi::InvalidateRect(hwnd(&self.ventana.handle), std::ptr::null(), 1) };
+        unsafe { gdi::InvalidateRect(hwnd(&self.window.handle), std::ptr::null(), 1) };
     }
 
-    fn barra(&self) -> i32 {
-        if self.etapa.get().compacta() {
-            BARRA_COMPACTA
+    fn bar_y(&self) -> i32 {
+        if self.stage.get().compact() {
+            BAR_COMPACT_Y
         } else {
-            BARRA
+            BAR_Y
         }
     }
 
-    /// Botones de la barra inferior: el principal a la derecha y el secundario a su izquierda.
-    fn colocar_botones(&self) {
-        let (bw, bh) = BOTON;
-        let by = self.barra() + (ALTO_BARRA - bh) / 2;
-        let primario_x = ANCHO - MARGEN - bw;
-        let ancho_cambiar = 144;
-        for (b, sitio) in [
-            (&self.b_cancelar, (primario_x - 8 - bw, by, bw, bh)),
-            (&self.b_entrar, (primario_x, by, bw, bh)),
-            (&self.b_verificar, (primario_x, by, bw, bh)),
-            (&self.b_cerrar, (primario_x, by, bw, bh)),
-            (&self.b_cambiar, (primario_x - 8 - ancho_cambiar, by, ancho_cambiar, bh)),
+    /// Bottom bar buttons: primary on the right, secondary to its left.
+    fn place_buttons(&self) {
+        let (bw, bh) = BUTTON;
+        let by = self.bar_y() + (BAR_HEIGHT - bh) / 2;
+        let primary_x = WIDTH - MARGIN - bw;
+        let switch_w = 144;
+        for (b, rect) in [
+            (&self.b_cancel, (primary_x - 8 - bw, by, bw, bh)),
+            (&self.b_sign_in, (primary_x, by, bw, bh)),
+            (&self.b_verify, (primary_x, by, bw, bh)),
+            (&self.b_close, (primary_x, by, bw, bh)),
+            (&self.b_switch, (primary_x - 8 - switch_w, by, switch_w, bh)),
         ] {
-            self.colocar(hwnd(&b.handle), sitio);
+            self.place(hwnd(&b.handle), rect);
         }
     }
 
-    fn habilitar(&self, si: bool) {
-        for t in [&self.t_id, &self.t_pw, &self.t_codigo] {
-            t.set_enabled(si);
+    fn set_enabled(&self, yes: bool) {
+        for t in [&self.t_id, &self.t_pw, &self.t_code] {
+            t.set_enabled(yes);
         }
-        self.b_entrar.set_enabled(si);
-        self.b_verificar.set_enabled(si);
+        self.b_sign_in.set_enabled(yes);
+        self.b_verify.set_enabled(yes);
     }
 
-    fn avisar(&self, tono: Tono, texto: &str) {
-        self.tono.set(tono);
-        self.estado.set_text(texto);
+    fn notify(&self, tone: Tone, text: &str) {
+        self.tone.set(tone);
+        self.status.set_text(text);
     }
 
-    fn esc(&self, v: i32) -> i32 {
+    fn scale(&self, v: i32) -> i32 {
         (v * self.dpi.get() as i32 + 48) / 96
     }
 
-    /// El subtítulo admite tres líneas en las etapas sin campos (el Apple ID puede ser largo).
-    fn sitio_subtitulo(&self) -> (i32, i32, i32, i32) {
-        let x = MARGEN + ICONO + 16;
-        (x, 52, ANCHO - MARGEN - x, if self.etapa.get().compacta() { 56 } else { 36 })
+    /// Subtitle allows three lines in stages without fields (Apple ID can be long).
+    fn subtitle_rect(&self) -> (i32, i32, i32, i32) {
+        let x = MARGIN + ICON_SIZE + 16;
+        (x, 52, WIDTH - MARGIN - x, if self.stage.get().compact() { 56 } else { 36 })
     }
 
-    /// La línea de estado va justo debajo del último campo de la etapa.
-    fn sitio_estado(&self) -> (i32, i32, i32, i32) {
-        let y = if self.etapa.get() == Etapa::Credenciales { 226 } else { 168 };
-        (MARGEN, y, ANCHO - 2 * MARGEN, 52)
+    /// Status line sits right below the last input field of the stage.
+    fn status_rect(&self) -> (i32, i32, i32, i32) {
+        let y = if self.stage.get() == Stage::Credentials { 226 } else { 168 };
+        (MARGIN, y, WIDTH - 2 * MARGIN, 52)
     }
 
-    /// Mueve un control a una posición dada en píxeles a 96 ppp.
-    fn colocar(&self, h: HWND, (x, y, w, alto): (i32, i32, i32, i32)) {
-        let (x, y, w, alto) = (self.esc(x), self.esc(y), self.esc(w), self.esc(alto));
-        unsafe { wm::SetWindowPos(h, std::ptr::null_mut(), x, y, w, alto, wm::SWP_NOZORDER | wm::SWP_NOACTIVATE) };
+    /// Moves a control to a position given in 96 dpi pixels.
+    fn place(&self, h: HWND, (x, y, w, height): (i32, i32, i32, i32)) {
+        let (x, y, w, height) = (self.scale(x), self.scale(y), self.scale(w), self.scale(height));
+        unsafe { wm::SetWindowPos(h, std::ptr::null_mut(), x, y, w, height, wm::SWP_NOZORDER | wm::SWP_NOACTIVATE) };
     }
 
-    /// Coloca controles, fuentes e iconos para el DPI actual.
-    fn maquetar(&self, dpi: u32) {
+    /// Lays out controls, fonts, and icons for the current DPI.
+    fn layout(&self, dpi: u32) {
         self.dpi.set(dpi);
-        let normal_px = self.esc(13) as u32;
-        let titulo_px = self.esc(20) as u32;
+        let normal_px = self.scale(13) as u32;
+        let title_px = self.scale(20) as u32;
         let mut normal = nwg::Font::default();
-        let mut titulo = nwg::Font::default();
+        let mut title = nwg::Font::default();
         let _ = nwg::Font::builder().family("Segoe UI").size_absolute(normal_px).build(&mut normal);
-        let _ = nwg::Font::builder().family("Segoe UI Semibold").size_absolute(titulo_px).weight(600).build(&mut titulo);
-        self.titulo.set_font(&titulo);
-        for l in [&self.subtitulo, &self.l_id, &self.l_pw, &self.l_codigo, &self.estado] {
+        let _ = nwg::Font::builder().family("Segoe UI Semibold").size_absolute(title_px).weight(600).build(&mut title);
+        self.title.set_font(&title);
+        for l in [&self.subtitle, &self.l_id, &self.l_pw, &self.l_code, &self.status] {
             l.set_font(&normal);
         }
-        for t in [&self.t_id, &self.t_pw, &self.t_codigo] {
+        for t in [&self.t_id, &self.t_pw, &self.t_code] {
             t.set_font(Some(&normal));
         }
-        for b in [&self.b_cancelar, &self.b_entrar, &self.b_verificar, &self.b_cambiar, &self.b_cerrar] {
+        for b in [&self.b_cancel, &self.b_sign_in, &self.b_verify, &self.b_switch, &self.b_close] {
             b.set_font(Some(&normal));
         }
-        *self.fuentes.borrow_mut() = Some((normal, titulo));
+        *self.fonts.borrow_mut() = Some((normal, title));
 
-        let texto_x = MARGEN + ICONO + 16;
-        let ancho_campo = ANCHO - 2 * MARGEN;
-        let sitios: [(HWND, (i32, i32, i32, i32)); 9] = [
-            (self.titulo.0, (texto_x, 22, ANCHO - MARGEN - texto_x, 28)),
-            (self.subtitulo.0, self.sitio_subtitulo()),
-            (self.l_id.0, (MARGEN, 104, ancho_campo, 20)),
-            (hwnd(&self.t_id.handle), (MARGEN, 126, ancho_campo, 28)),
-            (self.l_pw.0, (MARGEN, 164, ancho_campo, 20)),
-            (hwnd(&self.t_pw.handle), (MARGEN, 186, ancho_campo, 28)),
-            (self.l_codigo.0, (MARGEN, 104, ancho_campo, 20)),
-            (hwnd(&self.t_codigo.handle), (MARGEN, 126, 160, 28)),
-            (self.estado.0, self.sitio_estado()),
+        let text_x = MARGIN + ICON_SIZE + 16;
+        let field_w = WIDTH - 2 * MARGIN;
+        let rects: [(HWND, (i32, i32, i32, i32)); 9] = [
+            (self.title.0, (text_x, 22, WIDTH - MARGIN - text_x, 28)),
+            (self.subtitle.0, self.subtitle_rect()),
+            (self.l_id.0, (MARGIN, 104, field_w, 20)),
+            (hwnd(&self.t_id.handle), (MARGIN, 126, field_w, 28)),
+            (self.l_pw.0, (MARGIN, 164, field_w, 20)),
+            (hwnd(&self.t_pw.handle), (MARGIN, 186, field_w, 28)),
+            (self.l_code.0, (MARGIN, 104, field_w, 20)),
+            (hwnd(&self.t_code.handle), (MARGIN, 126, 160, 28)),
+            (self.status.0, self.status_rect()),
         ];
-        for (h, sitio) in sitios {
-            self.colocar(h, sitio);
+        for (h, rect) in rects {
+            self.place(h, rect);
         }
-        self.colocar_botones();
-        // Un poco de aire a los lados del texto en las cajas.
-        let m = self.esc(4) as isize;
-        for t in [&self.t_id, &self.t_pw, &self.t_codigo] {
+        self.place_buttons();
+        // A bit of breathing room on the sides of text inputs.
+        let m = self.scale(4) as isize;
+        for t in [&self.t_id, &self.t_pw, &self.t_code] {
             unsafe { wm::SendMessageW(hwnd(&t.handle), 0x00D3 /* EM_SETMARGINS */, 3, (m | m << 16) as _) };
         }
 
-        // Iconos de la barra de título, Alt-Tab y cabecera, al tamaño exacto de este DPI.
-        let v = hwnd(&self.ventana.handle);
-        let cargar = |lado: i32| unsafe {
-            wm::LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, wm::IMAGE_ICON, lado, lado, 0)
+        // Title bar, Alt-Tab, and header icons at the exact size for this DPI.
+        let v = hwnd(&self.window.handle);
+        let load = |side: i32| unsafe {
+            wm::LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, wm::IMAGE_ICON, side, side, 0)
         };
         unsafe {
-            for (tipo, metrica) in [(wm::ICON_SMALL, wm::SM_CXSMICON), (wm::ICON_BIG, wm::SM_CXICON)] {
-                let nuevo = cargar(GetSystemMetricsForDpi(metrica, dpi));
-                let viejo = wm::SendMessageW(v, wm::WM_SETICON, tipo as usize, nuevo as isize);
-                if viejo != 0 {
-                    wm::DestroyIcon(viejo as _);
+            for (kind, metric) in [(wm::ICON_SMALL, wm::SM_CXSMICON), (wm::ICON_BIG, wm::SM_CXICON)] {
+                let new_icon = load(GetSystemMetricsForDpi(metric, dpi));
+                let old = wm::SendMessageW(v, wm::WM_SETICON, kind as usize, new_icon as isize);
+                if old != 0 {
+                    wm::DestroyIcon(old as _);
                 }
             }
-            let viejo = self.icono.replace(cargar(self.esc(ICONO)) as isize);
-            if viejo != 0 {
-                wm::DestroyIcon(viejo as _);
+            let old = self.icon.replace(load(self.scale(ICON_SIZE)) as isize);
+            if old != 0 {
+                wm::DestroyIcon(old as _);
             }
             gdi::InvalidateRect(v, std::ptr::null(), 1);
         }
     }
 
-    /// Fija el tamaño del área cliente para el DPI actual y centra la ventana en su monitor.
-    fn dimensionar_y_centrar(&self) {
-        let v = hwnd(&self.ventana.handle);
+    /// Sets the client area size for the current DPI and centers the window on its monitor.
+    fn size_and_center(&self) {
+        let v = hwnd(&self.window.handle);
         unsafe {
-            let estilo = wm::GetWindowLongW(v, wm::GWL_STYLE) as u32;
-            let estilo_ex = wm::GetWindowLongW(v, wm::GWL_EXSTYLE) as u32;
-            let mut r = RECT { left: 0, top: 0, right: self.esc(ANCHO), bottom: self.esc(self.barra() + ALTO_BARRA) };
-            AdjustWindowRectExForDpi(&mut r, estilo, 0, estilo_ex, self.dpi.get());
+            let style = wm::GetWindowLongW(v, wm::GWL_STYLE) as u32;
+            let ex_style = wm::GetWindowLongW(v, wm::GWL_EXSTYLE) as u32;
+            let mut r = RECT { left: 0, top: 0, right: self.scale(WIDTH), bottom: self.scale(self.bar_y() + BAR_HEIGHT) };
+            AdjustWindowRectExForDpi(&mut r, style, 0, ex_style, self.dpi.get());
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let mut info: gdi::MONITORINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
@@ -391,126 +390,127 @@ impl Ui {
         }
     }
 
-    /// Fondo blanco, barra inferior gris con su línea divisoria y el icono de la cabecera.
-    fn pintar_fondo(&self, dc: gdi::HDC) {
-        let v = hwnd(&self.ventana.handle);
+    /// White background, gray bottom bar with its divider line, and the header icon.
+    fn paint_bg(&self, dc: gdi::HDC) {
+        let v = hwnd(&self.window.handle);
         unsafe {
             let mut r: RECT = std::mem::zeroed();
             wm::GetClientRect(v, &mut r);
-            let barra = self.esc(self.barra());
-            let rellenar = |rect: RECT, color: u32| {
-                let pincel = gdi::CreateSolidBrush(color);
-                gdi::FillRect(dc, &rect, pincel);
-                gdi::DeleteObject(pincel);
+            let bar = self.scale(self.bar_y());
+            let fill = |rect: RECT, color: u32| {
+                let brush = gdi::CreateSolidBrush(color);
+                gdi::FillRect(dc, &rect, brush);
+                gdi::DeleteObject(brush);
             };
-            rellenar(RECT { bottom: barra, ..r }, BLANCO);
-            rellenar(RECT { top: barra, ..r }, GRIS_BARRA);
-            rellenar(RECT { top: barra, bottom: barra + self.esc(1).max(1), ..r }, LINEA);
-            let lado = self.esc(ICONO);
-            let p = self.esc(MARGEN);
-            wm::DrawIconEx(dc, p, p, self.icono.get() as _, lado, lado, 0, std::ptr::null_mut(), wm::DI_NORMAL);
+            fill(RECT { bottom: bar, ..r }, WHITE);
+            fill(RECT { top: bar, ..r }, BAR_GRAY);
+            fill(RECT { top: bar, bottom: bar + self.scale(1).max(1), ..r }, LINE);
+            let side = self.scale(ICON_SIZE);
+            let p = self.scale(MARGIN);
+            wm::DrawIconEx(dc, p, p, self.icon.get() as _, side, side, 0, std::ptr::null_mut(), wm::DI_NORMAL);
         }
     }
 
-    /// Colores del texto de las etiquetas (todas sobre fondo blanco).
-    fn color_etiqueta(&self, etiqueta: HWND) -> Option<u32> {
-        let es = |l: &Texto| l.0 == etiqueta;
-        if es(&self.estado) {
-            Some(match self.tono.get() {
-                Tono::Info => TEXTO_SUAVE,
-                Tono::Error => ROJO,
-                Tono::Exito => VERDE,
+    /// Text colors for labels (all on white background).
+    fn label_color(&self, label: HWND) -> Option<u32> {
+        let is = |l: &StaticText| l.0 == label;
+        if is(&self.status) {
+            Some(match self.tone.get() {
+                Tone::Info => TEXT_MUTED,
+                Tone::Error => RED,
+                Tone::Success => GREEN,
             })
-        } else if es(&self.subtitulo) {
-            Some(TEXTO_SUAVE)
-        } else if es(&self.titulo) || es(&self.l_id) || es(&self.l_pw) || es(&self.l_codigo) {
-            Some(TEXTO)
+        } else if is(&self.subtitle) {
+            Some(TEXT_MUTED)
+        } else if is(&self.title) || is(&self.l_id) || is(&self.l_pw) || is(&self.l_code) {
+            Some(TEXT_COLOR)
         } else {
             None
         }
     }
 }
 
-fn construir(ui: &mut Ui, apple_id: &str) -> Result<(), nwg::NwgError> {
+fn build(ui: &mut Ui, apple_id: &str) -> Result<(), nwg::NwgError> {
     nwg::Window::builder()
         .flags(nwg::WindowFlags::WINDOW)
-        .size((ANCHO, BARRA + ALTO_BARRA))
+        .size((WIDTH, BAR_Y + BAR_HEIGHT))
         .title(t(T::LogVentana))
-        .build(&mut ui.ventana)?;
-    let v = &ui.ventana;
-    let padre = hwnd(&v.handle);
-    ui.titulo = Texto::nuevo(padre, t(T::LogTitulo));
-    ui.subtitulo = Texto::nuevo(padre, t(T::LogSubCred));
-    ui.l_id = Texto::nuevo(padre, t(T::LogAppleId));
+        .build(&mut ui.window)?;
+    let v = &ui.window;
+    let parent = hwnd(&v.handle);
+    ui.title = StaticText::new(parent, t(T::LogTitulo));
+    ui.subtitle = StaticText::new(parent, t(T::LogSubCred));
+    ui.l_id = StaticText::new(parent, t(T::LogAppleId));
     nwg::TextInput::builder().text(apple_id).parent(v).build(&mut ui.t_id)?;
-    ui.l_pw = Texto::nuevo(padre, t(T::LogContrasena));
+    ui.l_pw = StaticText::new(parent, t(T::LogContrasena));
     nwg::TextInput::builder().password(Some('●')).parent(v).build(&mut ui.t_pw)?;
-    ui.l_codigo = Texto::nuevo(padre, t(T::LogCodigo));
-    nwg::TextInput::builder().limit(7).parent(v).build(&mut ui.t_codigo)?;
-    ui.estado = Texto::nuevo(padre, "");
-    nwg::Button::builder().text(t(T::LogCancelar)).parent(v).build(&mut ui.b_cancelar)?;
-    nwg::Button::builder().text(t(T::LogEntrar)).parent(v).build(&mut ui.b_entrar)?;
-    nwg::Button::builder().text(t(T::LogVerificar)).parent(v).build(&mut ui.b_verificar)?;
-    nwg::Button::builder().text(t(T::LogCambiar)).parent(v).build(&mut ui.b_cambiar)?;
-    nwg::Button::builder().text(t(T::LogCerrar)).parent(v).build(&mut ui.b_cerrar)?;
-    nwg::Notice::builder().parent(v).build(&mut ui.aviso)?;
-    // Los botones de acción se dibujan como botón predeterminado (Intro).
-    for b in [&ui.b_entrar, &ui.b_verificar, &ui.b_cerrar] {
+    ui.l_code = StaticText::new(parent, t(T::LogCodigo));
+    nwg::TextInput::builder().limit(7).parent(v).build(&mut ui.t_code)?;
+    ui.status = StaticText::new(parent, "");
+    nwg::Button::builder().text(t(T::LogCancelar)).parent(v).build(&mut ui.b_cancel)?;
+    nwg::Button::builder().text(t(T::LogEntrar)).parent(v).build(&mut ui.b_sign_in)?;
+    nwg::Button::builder().text(t(T::LogVerificar)).parent(v).build(&mut ui.b_verify)?;
+    nwg::Button::builder().text(t(T::LogCambiar)).parent(v).build(&mut ui.b_switch)?;
+    nwg::Button::builder().text(t(T::LogCerrar)).parent(v).build(&mut ui.b_close)?;
+    nwg::Notice::builder().parent(v).build(&mut ui.notice)?;
+    // Action buttons are styled as the default push button (Enter).
+    for b in [&ui.b_sign_in, &ui.b_verify, &ui.b_close] {
         unsafe { wm::SendMessageW(hwnd(&b.handle), wm::BM_SETSTYLE, wm::BS_DEFPUSHBUTTON as usize, 1) };
     }
     Ok(())
 }
 
-/// Solo una ventana de inicio de sesión a la vez: si ya hay una, se trae al frente.
-fn instancia_unica() -> bool {
+/// Only one sign-in window at a time: if one already exists, bring it to front.
+fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let sufijo = std::env::var("ICOPIA_DIR").map(|d| format!("-{:x}", d.bytes().fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64)))).unwrap_or_default();
-    let nombre: Vec<u16> = format!("Local\\icopia-login{sufijo}\0").encode_utf16().collect();
+    let suffix = std::env::var("ICOPIA_DIR").map(|d| format!("-{:x}", d.bytes().fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64)))).unwrap_or_default();
+    let name: Vec<u16> = format!("Local\\icopia-login{suffix}\0").encode_utf16().collect();
     unsafe {
-        let h = CreateMutexW(std::ptr::null(), 0, nombre.as_ptr());
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS {
             return true;
         }
-        let titulo: Vec<u16> = t(T::LogVentana).encode_utf16().chain([0]).collect();
-        let otra = wm::FindWindowW(std::ptr::null(), titulo.as_ptr());
-        if !otra.is_null() {
-            wm::ShowWindow(otra, wm::SW_RESTORE);
-            wm::SetForegroundWindow(otra);
+        let title: Vec<u16> = t(T::LogVentana).encode_utf16().chain([0]).collect();
+        let other = wm::FindWindowW(std::ptr::null(), title.as_ptr());
+        if !other.is_null() {
+            wm::ShowWindow(other, wm::SW_RESTORE);
+            wm::SetForegroundWindow(other);
         }
         false
     }
 }
 
 pub fn main() {
-    if !instancia_unica() {
+    if !single_instance() {
         std::process::exit(1);
     }
-    let apple_id = Config::cargar().ok().and_then(|c| c.apple_id).unwrap_or_default();
-    nwg::init().expect("no pude iniciar la interfaz");
+    let force_new = std::env::args().any(|a| a == "--new");
+    let apple_id = if force_new { String::new() } else { Config::load().ok().and_then(|c| c.apple_id).unwrap_or_default() };
+    nwg::init().expect("failed to init UI");
     let mut ui = Ui::default();
-    construir(&mut ui, &apple_id).expect("no pude crear la ventana");
+    build(&mut ui, &apple_id).expect("failed to create window");
     let ui = Rc::new(ui);
 
-    // Pintado propio, colores del texto y cambios de DPI (al mover la ventana de monitor).
+    // Custom painting, label colors, and DPI changes (when moving window across monitors).
     let ui_raw = ui.clone();
-    let crudo = nwg::bind_raw_event_handler(&ui.ventana.handle, 0x1_0000, move |_h, msg, w, l| unsafe {
+    let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x1_0000, move |_h, msg, w, l| unsafe {
         match msg {
             wm::WM_ERASEBKGND => {
-                ui_raw.pintar_fondo(w as gdi::HDC);
+                ui_raw.paint_bg(w as gdi::HDC);
                 Some(1)
             }
             wm::WM_CTLCOLORSTATIC => {
-                let color = ui_raw.color_etiqueta(l as HWND)?;
+                let color = ui_raw.label_color(l as HWND)?;
                 gdi::SetTextColor(w as gdi::HDC, color);
-                gdi::SetBkColor(w as gdi::HDC, BLANCO);
+                gdi::SetBkColor(w as gdi::HDC, WHITE);
                 Some(gdi::GetStockObject(gdi::WHITE_BRUSH) as isize)
             }
             wm::WM_DPICHANGED => {
-                ui_raw.maquetar((w & 0xFFFF) as u32);
+                ui_raw.layout((w & 0xFFFF) as u32);
                 let r = &*(l as *const RECT);
                 wm::SetWindowPos(
-                    hwnd(&ui_raw.ventana.handle),
+                    hwnd(&ui_raw.window.handle),
                     std::ptr::null_mut(),
                     r.left,
                     r.top,
@@ -523,138 +523,138 @@ pub fn main() {
             _ => None,
         }
     })
-    .expect("manejador de la ventana");
+    .expect("window handler");
 
-    let (tx_orden, rx_orden) = mpsc::channel::<Orden>();
-    let (tx_resp, rx_resp) = mpsc::channel::<Respuesta>();
-    let aviso = ui.aviso.sender();
-    std::thread::spawn(move || trabajador(rx_orden, tx_resp, aviso));
+    let (tx_cmd, rx_cmd) = mpsc::channel::<Command>();
+    let (tx_reply, rx_reply) = mpsc::channel::<Reply>();
+    let notice = ui.notice.sender();
+    std::thread::spawn(move || worker(rx_cmd, tx_reply, notice));
 
-    // Con un Apple ID guardado, primero se mira si la sesión sigue valiendo.
-    let inicial = if apple_id.is_empty() { Etapa::Credenciales } else { Etapa::Comprobando };
-    ui.etapa.set(inicial);
-    ui.maquetar(unsafe { GetDpiForWindow(hwnd(&ui.ventana.handle)) });
-    ui.dimensionar_y_centrar();
-    ui.mostrar_etapa(inicial);
-    ui.ventana.set_visible(true);
-    if inicial == Etapa::Comprobando {
-        ui.b_cancelar.set_focus();
-        let _ = tx_orden.send(Orden::Comprobar(apple_id.clone()));
+    // With a saved Apple ID, first check if the session is still valid.
+    let initial = if apple_id.is_empty() { Stage::Credentials } else { Stage::Checking };
+    ui.stage.set(initial);
+    ui.layout(unsafe { GetDpiForWindow(hwnd(&ui.window.handle)) });
+    ui.size_and_center();
+    ui.show_stage(initial);
+    ui.window.set_visible(true);
+    if initial == Stage::Checking {
+        ui.b_cancel.set_focus();
+        let _ = tx_cmd.send(Command::Check(apple_id.clone()));
     } else {
         ui.t_id.set_focus();
     }
 
-    let exito = Rc::new(Cell::new(false));
-    let ocupado = Rc::new(Cell::new(inicial == Etapa::Comprobando));
+    let success = Rc::new(Cell::new(false));
+    let busy = Rc::new(Cell::new(initial == Stage::Checking));
 
-    let enviar = {
-        let (ui, ocupado) = (ui.clone(), ocupado.clone());
+    let submit = {
+        let (ui, busy) = (ui.clone(), busy.clone());
         move || {
-            if ocupado.get() {
+            if busy.get() {
                 return;
             }
-            let orden = match ui.etapa.get() {
-                Etapa::Comprobando | Etapa::YaIniciada => return,
-                Etapa::Credenciales => {
+            let cmd = match ui.stage.get() {
+                Stage::Checking | Stage::AlreadySignedIn => return,
+                Stage::Credentials => {
                     let apple_id = ui.t_id.text().trim().to_string();
                     let password = ui.t_pw.text();
                     if apple_id.is_empty() {
-                        ui.avisar(Tono::Error, t(T::LogFaltaId));
+                        ui.notify(Tone::Error, t(T::LogFaltaId));
                         ui.t_id.set_focus();
                         return;
                     }
                     if password.is_empty() {
-                        ui.avisar(Tono::Error, t(T::LogFaltaPw));
+                        ui.notify(Tone::Error, t(T::LogFaltaPw));
                         ui.t_pw.set_focus();
                         return;
                     }
-                    ui.avisar(Tono::Info, t(T::LogConectando));
-                    Orden::Entrar { apple_id, password }
+                    ui.notify(Tone::Info, t(T::LogConectando));
+                    Command::SignIn { apple_id, password }
                 }
-                Etapa::Codigo => {
-                    let Some(c) = normalizar_codigo(&ui.t_codigo.text()) else {
-                        ui.avisar(Tono::Error, t(T::LogSeisDigitos));
-                        ui.t_codigo.set_focus();
+                Stage::Code => {
+                    let Some(c) = normalize_code(&ui.t_code.text()) else {
+                        ui.notify(Tone::Error, t(T::LogSeisDigitos));
+                        ui.t_code.set_focus();
                         return;
                     };
-                    ui.avisar(Tono::Info, t(T::LogVerificando));
-                    Orden::Codigo(c)
+                    ui.notify(Tone::Info, t(T::LogVerificando));
+                    Command::Code(c)
                 }
             };
-            ocupado.set(true);
-            ui.habilitar(false);
-            let _ = tx_orden.send(orden);
+            busy.set(true);
+            ui.set_enabled(false);
+            let _ = tx_cmd.send(cmd);
         }
     };
 
-    let recibir = {
-        let (ui, ocupado, exito) = (ui.clone(), ocupado.clone(), exito.clone());
+    let receive = {
+        let (ui, busy, success) = (ui.clone(), busy.clone(), success.clone());
         move || {
-            while let Ok(r) = rx_resp.try_recv() {
-                let paso = match r {
-                    Respuesta::Cerrar => {
+            while let Ok(r) = rx_reply.try_recv() {
+                let step = match r {
+                    Reply::Close => {
                         nwg::stop_thread_dispatch();
                         return;
                     }
-                    Respuesta::Sesion(s) => {
-                        if ui.etapa.get() != Etapa::Comprobando {
-                            continue; // el usuario ya eligió otra cosa
+                    Reply::Session(s) => {
+                        if ui.stage.get() != Stage::Checking {
+                            continue; // user already chose something else
                         }
-                        ocupado.set(false);
+                        busy.set(false);
                         match s {
-                            EstadoSesion::Valida => {
-                                exito.set(true);
-                                ui.mostrar_etapa(Etapa::YaIniciada);
-                                ui.b_cerrar.set_focus();
+                            SessionState::Valid => {
+                                success.set(true);
+                                ui.show_stage(Stage::AlreadySignedIn);
+                                ui.b_close.set_focus();
                             }
-                            EstadoSesion::Caducada => {
-                                ui.mostrar_etapa(Etapa::Credenciales);
-                                ui.avisar(Tono::Info, t(T::LogCaducada));
+                            SessionState::Expired => {
+                                ui.show_stage(Stage::Credentials);
+                                ui.notify(Tone::Info, t(T::LogCaducada));
                                 ui.t_pw.set_focus();
                             }
-                            EstadoSesion::Desconocida(m) => {
-                                ui.mostrar_etapa(Etapa::Credenciales);
-                                ui.avisar(Tono::Error, &tf(T::LogNoComprobada, &[("m", &m)]));
+                            SessionState::Unknown(m) => {
+                                ui.show_stage(Stage::Credentials);
+                                ui.notify(Tone::Error, &tf(T::LogNoComprobada, &[("m", &m)]));
                                 ui.t_pw.set_focus();
                             }
                         }
                         continue;
                     }
-                    Respuesta::Paso(p) => p,
+                    Reply::Step(p) => p,
                 };
-                ocupado.set(false);
-                let mut etapa = ui.etapa.get();
-                match paso {
-                    Paso::Hecho => {
-                        exito.set(true);
-                        ocupado.set(true); // ya no se aceptan más órdenes
-                        ui.avisar(Tono::Exito, t(T::LogHecho));
+                busy.set(false);
+                let mut stage = ui.stage.get();
+                match step {
+                    Step::Done => {
+                        success.set(true);
+                        busy.set(true); // no more commands accepted
+                        ui.notify(Tone::Success, t(T::LogHecho));
                         continue;
                     }
-                    Paso::PideCodigo => {
-                        etapa = Etapa::Codigo;
+                    Step::AskCode => {
+                        stage = Stage::Code;
                         ui.t_pw.set_text("");
-                        ui.t_codigo.set_text("");
-                        ui.avisar(Tono::Info, t(T::LogCodigoEnviado));
+                        ui.t_code.set_text("");
+                        ui.notify(Tone::Info, t(T::LogCodigoEnviado));
                     }
-                    Paso::Reintentar(m) => {
-                        ui.avisar(Tono::Error, &m);
-                        match etapa {
-                            Etapa::Codigo => ui.t_codigo.set_text(""),
+                    Step::Retry(m) => {
+                        ui.notify(Tone::Error, &m);
+                        match stage {
+                            Stage::Code => ui.t_code.set_text(""),
                             _ => ui.t_pw.set_text(""),
                         }
                     }
-                    Paso::Fallo(m) => {
-                        etapa = Etapa::Credenciales;
+                    Step::Failed(m) => {
+                        stage = Stage::Credentials;
                         ui.t_pw.set_text("");
-                        ui.t_codigo.set_text("");
-                        ui.avisar(Tono::Error, &m);
+                        ui.t_code.set_text("");
+                        ui.notify(Tone::Error, &m);
                     }
                 }
-                ui.mostrar_etapa(etapa);
-                ui.habilitar(true);
-                match etapa {
-                    Etapa::Codigo => ui.t_codigo.set_focus(),
+                ui.show_stage(stage);
+                ui.set_enabled(true);
+                match stage {
+                    Stage::Code => ui.t_code.set_focus(),
                     _ if ui.t_id.text().trim().is_empty() => ui.t_id.set_focus(),
                     _ => ui.t_pw.set_focus(),
                 }
@@ -662,37 +662,37 @@ pub fn main() {
         }
     };
 
-    let cambiar_cuenta = {
-        let (ui, exito) = (ui.clone(), exito.clone());
+    let switch_account = {
+        let (ui, success) = (ui.clone(), success.clone());
         move || {
-            exito.set(false);
-            ui.mostrar_etapa(Etapa::Credenciales);
-            ui.avisar(Tono::Info, "");
+            success.set(false);
+            ui.show_stage(Stage::Credentials);
+            ui.notify(Tone::Info, "");
             ui.t_id.set_focus();
             unsafe { wm::SendMessageW(hwnd(&ui.t_id.handle), 0x00B1 /* EM_SETSEL */, 0, -1) };
         }
     };
 
     let ui_ev = ui.clone();
-    let manejador = nwg::full_bind_event_handler(&ui.ventana.handle, move |evento, _datos, handle| {
+    let handler = nwg::full_bind_event_handler(&ui.window.handle, move |event, _data, handle| {
         use nwg::Event as E;
-        let ya = ui_ev.etapa.get() == Etapa::YaIniciada;
-        match evento {
-            E::OnWindowClose if handle == ui_ev.ventana.handle => nwg::stop_thread_dispatch(),
+        let already = ui_ev.stage.get() == Stage::AlreadySignedIn;
+        match event {
+            E::OnWindowClose if handle == ui_ev.window.handle => nwg::stop_thread_dispatch(),
             E::OnKeyEsc => nwg::stop_thread_dispatch(),
-            E::OnKeyEnter if handle == ui_ev.b_cancelar.handle || ya && handle != ui_ev.b_cambiar.handle => nwg::stop_thread_dispatch(),
-            E::OnKeyEnter if handle == ui_ev.b_cambiar.handle => cambiar_cuenta(),
-            E::OnKeyEnter => enviar(),
-            E::OnButtonClick if handle == ui_ev.b_cancelar.handle || handle == ui_ev.b_cerrar.handle => nwg::stop_thread_dispatch(),
-            E::OnButtonClick if handle == ui_ev.b_cambiar.handle => cambiar_cuenta(),
-            E::OnButtonClick if handle == ui_ev.b_entrar.handle || handle == ui_ev.b_verificar.handle => enviar(),
-            E::OnNotice if handle == ui_ev.aviso.handle => recibir(),
+            E::OnKeyEnter if handle == ui_ev.b_cancel.handle || already && handle != ui_ev.b_switch.handle => nwg::stop_thread_dispatch(),
+            E::OnKeyEnter if handle == ui_ev.b_switch.handle => switch_account(),
+            E::OnKeyEnter => submit(),
+            E::OnButtonClick if handle == ui_ev.b_cancel.handle || handle == ui_ev.b_close.handle => nwg::stop_thread_dispatch(),
+            E::OnButtonClick if handle == ui_ev.b_switch.handle => switch_account(),
+            E::OnButtonClick if handle == ui_ev.b_sign_in.handle || handle == ui_ev.b_verify.handle => submit(),
+            E::OnNotice if handle == ui_ev.notice.handle => receive(),
             _ => {}
         }
     });
 
     nwg::dispatch_thread_events();
-    nwg::unbind_event_handler(&manejador);
-    let _ = nwg::unbind_raw_event_handler(&crudo);
-    std::process::exit(if exito.get() { 0 } else { 1 });
+    nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&raw);
+    std::process::exit(if success.get() { 0 } else { 1 });
 }

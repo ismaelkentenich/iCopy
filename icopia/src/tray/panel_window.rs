@@ -1,0 +1,1336 @@
+//! Main iCopy window on Windows: native title bar (minimize, maximize, resize, taskbar icon)
+//! with Backup, Accounts, Logs, and Help tabs, and close-to-tray behavior so background backups continue.
+use crate::config::{self, Config};
+use crate::download::BYTES_RECEIVED;
+use crate::logger;
+use crate::platform;
+use crate::release_progress::ReleaseProgress;
+use crate::tray::autostart;
+use crate::tray::hover::Rect;
+use crate::tray::icon::{self, APP};
+use crate::tray::panel::{indicator, is_new_round, primary_action, release_view, view, Measurements, PrimaryAction, ReleaseTone, RoundAverage, Speedometer, View};
+use crate::tray::panel_gdi::{self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, SettingsView, Tab};
+use crate::tray::state::{Phase, UiState};
+use crate::tray::taskbar_progress::{self, TaskbarState};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use tao::event_loop::EventLoopWindowTarget;
+use tao::keyboard::{Key, ModifiersState};
+use tao::platform::windows::WindowExtWindows;
+use tao::window::{Icon as WindowIcon, Window, WindowBuilder, WindowId};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi as gdi;
+
+/// Brings `hwnd` to the foreground even if Windows restricts it to another process: briefly
+/// attaches to the input queue of the foreground thread.
+// `hwnd` is a window handle validated by Windows: an invalid one only makes the call fail.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn bring_to_front(hwnd: HWND) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    unsafe {
+        let mine = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        let attached = other != 0 && other != mine && AttachThreadInput(mine, other, 1) != 0;
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(mine, other, 0);
+        }
+    }
+}
+
+/// Applies the Windows 10/11 dark title bar attribute when dark mode is enabled.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+fn apply_dark_titlebar(hwnd: HWND, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let val: i32 = i32::from(dark);
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &val as *const _ as _, 4);
+    }
+}
+
+/// What the user requested from the main window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// The primary button (Pause, Resume, Check now, or Sign in).
+    Primary(PrimaryAction),
+    OpenFolder,
+    /// Open the "Free up iCloud space" wizard.
+    Release,
+    /// Open the "Free up iCloud space" wizard pre-configured with a preset from the Free up tab.
+    ReleasePreset(FreePreset),
+    /// Restore a past deletion session from iCloud's "Recently Deleted".
+    RestoreSession(String),
+    /// Run a full local verification of all copied files.
+    VerifyAll,
+    /// Pick a custom folder (e.g. external HD) and verify copies there (read-only).
+    VerifyFolder,
+    /// Add a new iCloud account (opens login window with empty Apple ID).
+    AddAccount,
+    /// Switch active iCloud account to one already saved.
+    SwitchAccount(String),
+    /// Sign out of the active iCloud account (clears local session tokens; keeps photos).
+    Logout,
+    /// Pick a new base destination folder.
+    ChangeDest,
+    /// Settings were saved in the Settings tab (sync tray menu & engine).
+    SettingsChanged,
+    /// Scan iCloud account without downloading to discover available years/months.
+    ScanAccount,
+}
+
+const MAX_LOG_LINES: usize = 300;
+
+fn load_accounts_view() -> AccountsView {
+    let cfg = Config::load().unwrap_or_default();
+    AccountsView {
+        active: cfg.apple_id.clone(),
+        accounts: cfg.all_accounts(),
+        base_dest: cfg.account_dest().or(cfg.dest).map(|d| d.display().to_string()),
+        sync_all: cfg.sync_all_accounts,
+    }
+}
+
+fn active_log_path(source: LogSource) -> Option<PathBuf> {
+    match source {
+        LogSource::App => {
+            let cfg = Config::load().ok()?;
+            let data_dir = cfg.account_dest()?.join(".icopia");
+            logger::latest_app_log(&data_dir)
+        }
+        LogSource::Bridge => {
+            let p = config::bridge_log();
+            p.exists().then_some(p)
+        }
+    }
+}
+
+fn active_logs_dir(source: LogSource) -> PathBuf {
+    match source {
+        LogSource::App => Config::load()
+            .ok()
+            .and_then(|c| c.account_dest())
+            .map(|d| d.join(".icopia").join("logs"))
+            .filter(|p| p.exists() || std::fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(config::app_dir),
+        LogSource::Bridge => config::app_dir(),
+    }
+}
+
+fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported: bool) -> LogsView {
+    let path = active_log_path(source);
+    let lines = path.as_deref().map(|p| logger::read_tail(p, MAX_LOG_LINES)).unwrap_or_default();
+    LogsView {
+        source,
+        path: path.map(|p| p.display().to_string()),
+        lines,
+        scroll: prev_scroll,
+        copied,
+        exported,
+    }
+}
+
+fn load_free_space_view() -> FreeSpaceView {
+    let cfg = Config::load().unwrap_or_default();
+    let Some(dest) = cfg.account_dest() else {
+        return FreeSpaceView::default();
+    };
+    let data_dir = dest.join(".icopia");
+    let has_deleted_csv = data_dir.join("borrados.csv").exists();
+    let db = data_dir.join("registro.db");
+    let (inv, recent_deletions) = if db.exists() {
+        crate::registry::Registry::open_readonly(&db)
+            .ok()
+            .map(|r| (r.release_inventory().unwrap_or_default(), r.delete_sessions(2).unwrap_or_default()))
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let now = chrono::Utc::now().timestamp();
+    let all = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now);
+    let k6m = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(180), now);
+    let k1y = crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(365), now);
+    let (periods_spec, periods_items, periods_bytes) = match cfg.parsed_backup_periods() {
+        Ok(Some(set)) => {
+            let s = crate::criteria::select(&inv, &crate::criteria::Criteria::Months(set), now);
+            (cfg.effective_backup_periods().map(str::to_string), s.items, s.bytes)
+        }
+        _ => (None, 0, 0),
+    };
+    FreeSpaceView {
+        all_items: all.items,
+        all_bytes: all.bytes,
+        photos_count: all.photos,
+        photos_bytes: all.photo_bytes,
+        videos_count: all.videos,
+        videos_bytes: all.video_bytes,
+        periods_spec,
+        periods_items,
+        periods_bytes,
+        keep_6m_items: k6m.items,
+        keep_6m_bytes: k6m.bytes,
+        keep_1y_items: k1y.items,
+        keep_1y_bytes: k1y.bytes,
+        has_deleted_csv,
+        recent_deletions,
+        confirm_restore: None,
+        verifying: None,
+        scroll: 0,
+    }
+}
+
+fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
+    let Some(path) = Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia").join("registro.db")) else {
+        return Vec::new();
+    };
+    if !path.exists() {
+        return Vec::new();
+    }
+    crate::registry::Registry::open_readonly(&path)
+        .ok()
+        .and_then(|r| r.available_periods().ok())
+        .unwrap_or_default()
+}
+
+fn load_settings_view() -> SettingsView {
+    let cfg = Config::load().unwrap_or_default();
+    let periods = cfg.effective_backup_periods().unwrap_or_default().to_string();
+    let use_periods = !periods.trim().is_empty();
+    SettingsView {
+        auto_check: cfg.auto_check,
+        interval_hours: cfg.interval_hours,
+        auto_save: cfg.auto_save,
+        concurrency: cfg.concurrency,
+        use_periods,
+        periods_input: periods,
+        periods_focused: false,
+        available_periods: load_available_periods(),
+        expanded_year: None,
+        media_filter: cfg.media_filter,
+        min_free_gb: cfg.min_free_gb,
+        quiet_hours: cfg.quiet_hours,
+        verify_interval_days: cfg.verify_interval_days,
+        free_alert_gb: cfg.free_alert_gb,
+        notify_mode: cfg.notify_mode,
+        domain: cfg.domain,
+        language: cfg.language,
+        autostart: autostart::is_enabled(),
+        auto_update: cfg.auto_update,
+        saved_flash: false,
+        scroll: 0,
+    }
+}
+
+fn append_period_token(current: &mut String, token: &str) {
+    let trimmed = current.trim_end_matches([',', ' ']);
+    if trimmed.is_empty() {
+        *current = token.to_string();
+    } else if !trimmed.split(',').any(|p| p.trim() == token) {
+        *current = format!("{trimmed}, {token}");
+    }
+}
+
+pub struct Panel {
+    window: Window,
+    canvas: Option<Canvas>,
+    scale: f32,
+    logical_w: i32,
+    logical_h: i32,
+    dark: bool,
+    tab: Tab,
+    accounts: AccountsView,
+    free: FreeSpaceView,
+    settings: SettingsView,
+    settings_saved_at: Option<Instant>,
+    logs: LogsView,
+    logs_copied_at: Option<Instant>,
+    logs_exported_at: Option<Instant>,
+    modifiers: ModifiersState,
+    hover: Option<Hit>,
+    /// Element pressed down (click counts on release over the same element).
+    pressed: Option<Hit>,
+    /// True while dragging a scrollbar thumb with the left mouse button.
+    dragging_scroll: bool,
+    /// Last mouse position (96 dpi pixels).
+    cursor: (f64, f64),
+    positioned: bool,
+    speedometer: Speedometer,
+    /// Listing rate (items seen per second).
+    list_rate: Speedometer,
+    round_avg: RoundAverage,
+    last_sample: Option<Instant>,
+    t0: Instant,
+    /// Latest "free up space" progress read from the registry.
+    release: Option<ReleaseProgress>,
+    /// Current footer layout (minimum height at 96 dpi and whether release button is shown).
+    footer: panel_gdi::Footer,
+}
+
+impl Panel {
+    pub fn new<T>(target: &EventLoopWindowTarget<T>) -> Panel {
+        let win_icon = WindowIcon::from_rgba(icon::paint(32, APP), 32, 32).ok();
+        let min_h = (panel_gdi::HEIGHT + panel_gdi::TAB_BAR_H).max(604);
+        let window = WindowBuilder::new()
+            .with_title("iCopy")
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_maximizable(true)
+            .with_minimizable(true)
+            .with_visible(false)
+            .with_always_on_top(false)
+            .with_window_icon(win_icon)
+            .with_min_inner_size(LogicalSize::new(580.0, min_h as f64))
+            .with_inner_size(LogicalSize::new(panel_gdi::DEFAULT_WIDTH as f64, panel_gdi::DEFAULT_HEIGHT as f64))
+            .build(target)
+            .expect("main window");
+        let dark = panel_gdi::dark_theme();
+        apply_dark_titlebar(window.hwnd() as HWND, dark);
+        Panel {
+            window,
+            canvas: None,
+            scale: 1.0,
+            logical_w: panel_gdi::DEFAULT_WIDTH,
+            logical_h: panel_gdi::DEFAULT_HEIGHT,
+            dark,
+            tab: Tab::Backup,
+            accounts: load_accounts_view(),
+            free: load_free_space_view(),
+            settings: load_settings_view(),
+            settings_saved_at: None,
+            logs: LogsView::default(),
+            logs_copied_at: None,
+            logs_exported_at: None,
+            modifiers: ModifiersState::empty(),
+            hover: None,
+            pressed: None,
+            dragging_scroll: false,
+            cursor: (-1.0, -1.0),
+            positioned: false,
+            speedometer: Speedometer::default(),
+            list_rate: Speedometer::default(),
+            round_avg: RoundAverage::default(),
+            last_sample: None,
+            t0: Instant::now(),
+            release: None,
+            footer: panel_gdi::Footer::default(),
+        }
+    }
+
+    /// Reloads accounts & destination info from `config.json`.
+    pub fn reload_accounts(&mut self) {
+        self.accounts = load_accounts_view();
+    }
+
+    /// Reloads settings from `config.json` and Windows autostart state.
+    pub fn reload_settings(&mut self) {
+        self.settings = load_settings_view();
+    }
+
+    fn save_settings(&mut self) -> bool {
+        if self.settings.use_periods {
+            let trimmed = self.settings.periods_input.trim();
+            if trimmed.is_empty() || crate::criteria::parse_periods(trimmed).is_err() {
+                return false;
+            }
+        }
+        let mut cfg = Config::load().unwrap_or_default();
+        cfg.auto_check = self.settings.auto_check;
+        cfg.interval_hours = self.settings.interval_hours;
+        cfg.auto_save = self.settings.auto_save;
+        cfg.concurrency = self.settings.concurrency;
+        cfg.media_filter = self.settings.media_filter;
+        cfg.min_free_gb = self.settings.min_free_gb;
+        cfg.quiet_hours = self.settings.quiet_hours.clone();
+        cfg.verify_interval_days = self.settings.verify_interval_days;
+        cfg.free_alert_gb = self.settings.free_alert_gb;
+        cfg.notify_mode = self.settings.notify_mode;
+        cfg.domain = self.settings.domain;
+        cfg.language = self.settings.language.clone();
+        cfg.auto_update = self.settings.auto_update;
+        let new_periods = if self.settings.use_periods {
+            Some(self.settings.periods_input.trim().to_string())
+        } else {
+            None
+        };
+        if let Some(id) = cfg.apple_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let key = id.to_lowercase();
+            let entry = cfg.account_overrides.entry(key).or_default();
+            entry.backup_periods = new_periods.clone();
+        }
+        cfg.backup_periods = new_periods;
+        cfg.apply_language();
+        let _ = cfg.save();
+        let _ = autostart::set_enabled(self.settings.autostart);
+        self.settings_saved_at = Some(Instant::now());
+        self.settings.saved_flash = true;
+        true
+    }
+
+    /// Reloads process logs for the currently selected log source.
+    pub fn reload_logs(&mut self) {
+        let copied = self.logs_copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if !copied {
+            self.logs_copied_at = None;
+        }
+        let exported = self.logs_exported_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if !exported {
+            self.logs_exported_at = None;
+        }
+        let visible = panel_gdi::logs_visible_lines(self.logical_h);
+        let mut next = load_logs_view(self.logs.source, self.logs.scroll, copied, exported);
+        let max_scroll = next.lines.len().saturating_sub(visible);
+        next.scroll = next.scroll.min(max_scroll);
+        self.logs = next;
+    }
+
+    fn copy_logs(&mut self) {
+        if self.logs.lines.is_empty() {
+            return;
+        }
+        let text = self.logs.lines.join("\r\n");
+        if platform::copy_to_clipboard(&text) {
+            self.logs_copied_at = Some(Instant::now());
+            self.logs.copied = true;
+        }
+    }
+
+    /// New "free up space" progress (or `None`): shown on the next repaint.
+    pub fn set_release(&mut self, p: Option<ReleaseProgress>) {
+        self.release = p;
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.window.hwnd() as HWND) != 0 }
+    }
+
+    fn is_minimized(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(self.window.hwnd() as HWND) != 0 }
+    }
+
+    fn seconds(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    /// Kept for tray event compatibility (hover no longer auto-pops the main window).
+    pub fn icon_notice(&mut self, _anchor: (i32, i32)) {}
+
+    /// Kept for tray event compatibility.
+    pub fn icon_left(&mut self) {}
+
+    /// Kept for event loop compatibility (main window does not auto-close on outside clicks).
+    pub fn poll_mouse(&mut self, _state: &UiState, _icon: Option<Rect>) {}
+
+    pub fn mouse_pending(&self) -> bool {
+        false
+    }
+
+    /// Samples the downloaded bytes counter (for speed), at most twice per second.
+    pub fn sample(&mut self) {
+        let now = Instant::now();
+        if self.last_sample.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500)) {
+            return;
+        }
+        self.last_sample = Some(now);
+        self.speedometer.record(now.duration_since(self.t0).as_secs_f64(), BYTES_RECEIVED.load(Ordering::Relaxed));
+    }
+
+    /// A new engine state arrived: when starting a round, speed is measured from zero.
+    pub fn state_changed(&mut self, before: &UiState, after: &UiState) {
+        let t = self.seconds();
+        let bytes = BYTES_RECEIVED.load(Ordering::Relaxed);
+        if is_new_round(before, after) {
+            self.speedometer.reset();
+            self.list_rate.reset();
+            self.round_avg.start(t, bytes);
+            self.last_sample = None;
+            self.sample();
+        } else if before.working() && !after.working() {
+            self.round_avg.finish(t, bytes);
+        }
+        if let Phase::Listing { seen } = after.phase {
+            self.list_rate.record(t, seen as u64);
+        }
+    }
+
+    /// Centers the window on the primary monitor the first time it is shown.
+    fn center_once(&mut self) {
+        if self.positioned {
+            return;
+        }
+        self.positioned = true;
+        if let Some(monitor) = self.window.current_monitor().or_else(|| self.window.primary_monitor()) {
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            let wsize = self.window.outer_size();
+            let x = mpos.x + (msize.width as i32 - wsize.width as i32) / 2;
+            let y = mpos.y + (msize.height as i32 - wsize.height as i32) / 2;
+            self.window.set_outer_position(PhysicalPosition::new(x.max(mpos.x), y.max(mpos.y)));
+        }
+    }
+
+    /// Click on the tray icon: opens/restores the main window and brings it to front.
+    pub fn toggle(&mut self, _anchor: (i32, i32), state: &UiState) {
+        if !self.is_visible() || self.is_minimized() {
+            self.show_window(state);
+        } else {
+            bring_to_front(self.window.hwnd() as HWND);
+        }
+    }
+
+    /// Shows or restores the main window and focuses it.
+    pub fn show_window(&mut self, state: &UiState) {
+        self.reload_accounts();
+        if self.tab == Tab::Logs {
+            self.reload_logs();
+        }
+        self.footer = panel_gdi::footer(&self.current_view(state));
+        self.update_min_size();
+        self.center_once();
+        self.dark = panel_gdi::dark_theme();
+        let hwnd = self.window.hwnd() as HWND;
+        apply_dark_titlebar(hwnd, self.dark);
+        self.hover = None;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE, SW_SHOW};
+        unsafe {
+            ShowWindow(hwnd, if self.is_minimized() { SW_RESTORE } else { SW_SHOW });
+        }
+        bring_to_front(hwnd);
+        self.paint(state);
+        self.blit();
+    }
+
+    /// Hides the window to the system tray (backups keep running in the background).
+    pub fn hide(&mut self) {
+        if self.is_visible() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            unsafe { ShowWindow(self.window.hwnd() as HWND, SW_HIDE) };
+            taskbar_progress::set_progress(self.window.hwnd() as HWND, TaskbarState::None, 0, 0);
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.dragging_scroll = false;
+    }
+
+    fn update_min_size(&self) {
+        let min_h = (self.footer.height + panel_gdi::TAB_BAR_H).max(604);
+        self.window.set_min_inner_size(Some(LogicalSize::new(580.0, min_h as f64)));
+    }
+
+    /// How often to repaint while open (the "Live" dot pulses; the indeterminate
+    /// release bar moves).
+    pub fn interval(&self, state: &UiState) -> Duration {
+        if self.tab != Tab::Backup {
+            return Duration::from_secs(1);
+        }
+        let animate_release = self
+            .release
+            .as_ref()
+            .and_then(|p| release_view(p, chrono::Utc::now().timestamp()))
+            .is_some_and(|v| v.fraction.is_none());
+        if indicator(state).pulses() || animate_release {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
+    /// Repaints the content and blits it to the screen.
+    pub fn refresh(&mut self, state: &UiState) {
+        if self.is_visible() && !self.is_minimized() {
+            match self.tab {
+                Tab::Backup | Tab::Accounts => self.reload_accounts(),
+                Tab::FreeSpace => {
+                    let prev_confirm = self.free.confirm_restore;
+                    let prev_scroll = self.free.scroll;
+                    self.free = load_free_space_view();
+                    self.free.confirm_restore = prev_confirm.filter(|&i| i < self.free.recent_deletions.len());
+                    let max_f = panel_gdi::free_max_scroll(
+                        self.free.presets().len(),
+                        self.free.recent_deletions.len(),
+                        self.logical_h,
+                    );
+                    self.free.scroll = prev_scroll.clamp(0, max_f);
+                    self.free.verifying = match state.phase {
+                        Phase::Verifying { done, total } => Some((done, total)),
+                        _ => None,
+                    };
+                }
+                Tab::Settings => {
+                    let flash = self.settings_saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    if !flash {
+                        self.settings_saved_at = None;
+                    }
+                    self.settings.saved_flash = flash;
+                    self.settings.available_periods = load_available_periods();
+                }
+                Tab::Logs => self.reload_logs(),
+                Tab::Help => {}
+            }
+            let f = panel_gdi::footer(&self.current_view(state));
+            if f != self.footer {
+                let height_changed = f.height != self.footer.height;
+                self.footer = f;
+                if height_changed {
+                    self.update_min_size();
+                }
+                self.hover = None;
+            }
+            let dark = panel_gdi::dark_theme();
+            if dark != self.dark {
+                self.dark = dark;
+                apply_dark_titlebar(self.window.hwnd() as HWND, dark);
+            }
+            self.paint(state);
+            self.blit();
+        }
+    }
+
+    fn paint(&mut self, state: &UiState) {
+        let (w, h) = unsafe {
+            let mut r = std::mem::zeroed();
+            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.window.hwnd() as HWND, &mut r);
+            self.scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window.hwnd() as HWND).max(96) as f32 / 96.0;
+            (r.right, r.bottom)
+        };
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        self.logical_w = (w as f32 / self.scale).round() as i32;
+        self.logical_h = (h as f32 / self.scale).round() as i32;
+        if self.canvas.as_ref().is_none_or(|l| l.width != w || l.height != h) {
+            self.canvas = Some(Canvas::new(w, h));
+        }
+        let pulse = (self.t0.elapsed().as_secs_f32() / 1.6).fract();
+        let v = self.current_view(state);
+        let l = self.canvas.as_mut().expect("canvas");
+        panel_gdi::paint_window(l, self.tab, &v, &self.accounts, &self.free, &self.settings, &self.logs, self.dark, self.scale, self.hover, pulse);
+        // Update main window taskbar progress overlay.
+        let hwnd = self.window.hwnd() as HWND;
+        if state.working() {
+            match v.fraction {
+                Some(fr) => taskbar_progress::set_progress(hwnd, TaskbarState::Normal, (fr.clamp(0.0, 1.0) * 1000.0).round() as u64, 1000),
+                None => taskbar_progress::set_progress(hwnd, TaskbarState::Indeterminate, 0, 0),
+            }
+        } else if matches!(state.phase, Phase::Paused) {
+            taskbar_progress::set_progress(hwnd, TaskbarState::Paused, 1, 1);
+        } else {
+            taskbar_progress::set_progress(hwnd, TaskbarState::None, 0, 0);
+        }
+    }
+
+    fn current_view(&self, state: &UiState) -> View {
+        let measurements = Measurements {
+            bytes_per_sec: self.speedometer.bytes_per_sec(),
+            items_per_sec: self.list_rate.bytes_per_sec(),
+            last_round_avg: self.round_avg.average(),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let mut v = view(state, measurements, now);
+        v.release = self.release.as_ref().and_then(|p| release_view(p, now));
+        // While freeing space, the button is redundant (one is already running).
+        v.release_button &= v.release.as_ref().is_none_or(|l| l.tone != ReleaseTone::Active);
+        v
+    }
+
+    fn blit(&self) {
+        let Some(l) = &self.canvas else { return };
+        unsafe {
+            let hwnd = self.window.hwnd() as HWND;
+            let dc = gdi::GetDC(hwnd);
+            gdi::BitBlt(dc, 0, 0, l.width, l.height, l.dc(), 0, 0, gdi::SRCCOPY);
+            gdi::ReleaseDC(hwnd, dc);
+        }
+    }
+
+    fn hit(&self) -> Option<Hit> {
+        panel_gdi::hit_at(
+            self.cursor.0,
+            self.cursor.1,
+            self.tab,
+            self.footer,
+            self.accounts.accounts.len(),
+            self.accounts.active.is_some(),
+            &self.free,
+            &self.settings,
+            &self.logs,
+            self.logical_w,
+            self.logical_h,
+        )
+    }
+
+    fn clamp_scrolls(&mut self) {
+        let max_s = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+        self.settings.scroll = self.settings.scroll.clamp(0, max_s);
+        let max_f = panel_gdi::free_max_scroll(
+            self.free.presets().len(),
+            self.free.recent_deletions.len(),
+            self.logical_h,
+        );
+        self.free.scroll = self.free.scroll.clamp(0, max_f);
+        let max_l = self.logs.lines.len().saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
+        self.logs.scroll = self.logs.scroll.min(max_l);
+    }
+
+    fn scroll_to_y(&mut self, y: f64) -> bool {
+        let Some((_, top, _, bottom)) = panel_gdi::scrollbar_track_rect(
+            self.tab,
+            &self.free,
+            &self.settings,
+            &self.logs,
+            self.logical_w,
+            self.logical_h,
+        ) else {
+            return false;
+        };
+        let span = (bottom - top).max(1) as f64;
+        let ratio = ((y - top as f64) / span).clamp(0.0, 1.0);
+        match self.tab {
+            Tab::Settings => {
+                let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                let next = (ratio * max_sc as f64).round() as i32;
+                let changed = next != self.settings.scroll;
+                self.settings.scroll = next;
+                changed
+            }
+            Tab::FreeSpace => {
+                let max_sc = panel_gdi::free_max_scroll(
+                    self.free.presets().len(),
+                    self.free.recent_deletions.len(),
+                    self.logical_h,
+                );
+                let next = (ratio * max_sc as f64).round() as i32;
+                let changed = next != self.free.scroll;
+                self.free.scroll = next;
+                changed
+            }
+            Tab::Logs => {
+                let visible = panel_gdi::logs_visible_lines(self.logical_h);
+                let max_sc = self.logs.lines.len().saturating_sub(visible);
+                let next = ((1.0 - ratio) * max_sc as f64).round() as usize;
+                let changed = next != self.logs.scroll;
+                self.logs.scroll = next;
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    fn scroll_by_key(&mut self, key: &Key) -> bool {
+        match self.tab {
+            Tab::Settings if !self.settings.periods_focused => {
+                let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                if max_sc <= 0 {
+                    return false;
+                }
+                let page = (self.logical_h - panel_gdi::TAB_BAR_H - 120).max(160);
+                let next = match key {
+                    Key::ArrowUp => (self.settings.scroll - 48).clamp(0, max_sc),
+                    Key::ArrowDown => (self.settings.scroll + 48).clamp(0, max_sc),
+                    Key::PageUp => (self.settings.scroll - page).clamp(0, max_sc),
+                    Key::PageDown => (self.settings.scroll + page).clamp(0, max_sc),
+                    Key::Home => 0,
+                    Key::End => max_sc,
+                    _ => return false,
+                };
+                let changed = next != self.settings.scroll;
+                self.settings.scroll = next;
+                changed
+            }
+            Tab::FreeSpace => {
+                let max_sc = panel_gdi::free_max_scroll(
+                    self.free.presets().len(),
+                    self.free.recent_deletions.len(),
+                    self.logical_h,
+                );
+                if max_sc <= 0 {
+                    return false;
+                }
+                let page = (self.logical_h - panel_gdi::TAB_BAR_H - 120).max(160);
+                let next = match key {
+                    Key::ArrowUp => (self.free.scroll - 48).clamp(0, max_sc),
+                    Key::ArrowDown => (self.free.scroll + 48).clamp(0, max_sc),
+                    Key::PageUp => (self.free.scroll - page).clamp(0, max_sc),
+                    Key::PageDown => (self.free.scroll + page).clamp(0, max_sc),
+                    Key::Home => 0,
+                    Key::End => max_sc,
+                    _ => return false,
+                };
+                let changed = next != self.free.scroll;
+                self.free.scroll = next;
+                changed
+            }
+            Tab::Logs => {
+                let visible = panel_gdi::logs_visible_lines(self.logical_h);
+                let max_sc = self.logs.lines.len().saturating_sub(visible);
+                if max_sc == 0 {
+                    return false;
+                }
+                let page = visible.saturating_sub(2).max(1);
+                let next = match key {
+                    Key::ArrowUp => self.logs.scroll.saturating_add(3).min(max_sc),
+                    Key::ArrowDown => self.logs.scroll.saturating_sub(3),
+                    Key::PageUp => self.logs.scroll.saturating_add(page).min(max_sc),
+                    Key::PageDown => self.logs.scroll.saturating_sub(page),
+                    Key::Home => max_sc,
+                    Key::End => 0,
+                    _ => return false,
+                };
+                let changed = next != self.logs.scroll;
+                self.logs.scroll = next;
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// Handles a window event. Returns the requested action, if any.
+    pub fn event(&mut self, e: &WindowEvent, state: &UiState) -> Option<Action> {
+        match e {
+            // Closing the window hides it to the tray so background backups continue.
+            WindowEvent::CloseRequested => self.hide(),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    self.logical_w = (size.width as f32 / self.scale).round() as i32;
+                    self.logical_h = (size.height as f32 / self.scale).round() as i32;
+                    self.clamp_scrolls();
+                    self.paint(state);
+                    self.blit();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = *m,
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && event.logical_key == Key::Escape => self.hide(),
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::Settings && self.settings.periods_focused && event.state == ElementState::Pressed =>
+            {
+                match &event.logical_key {
+                    Key::Backspace => {
+                        self.settings.periods_input.pop();
+                        self.paint(state);
+                        self.blit();
+                    }
+                    Key::Enter => {
+                        self.settings.periods_focused = false;
+                        if self.save_settings() {
+                            self.paint(state);
+                            self.blit();
+                            return Some(Action::SettingsChanged);
+                        }
+                        self.paint(state);
+                        self.blit();
+                    }
+                    Key::Character(c) if self.modifiers.control_key() && c.eq_ignore_ascii_case("v") => {
+                        if let Some(clip) = platform::read_clipboard() {
+                            for ch in clip.chars() {
+                                if self.settings.periods_input.len() < 120
+                                    && (ch.is_ascii_digit() || matches!(ch, '-' | ',' | '.' | ' '))
+                                {
+                                    self.settings.periods_input.push(ch);
+                                }
+                            }
+                            self.paint(state);
+                            self.blit();
+                        }
+                    }
+                    Key::Character(s) if !self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                        for ch in s.chars() {
+                            if self.settings.periods_input.len() < 120
+                                && (ch.is_ascii_digit() || matches!(ch, '-' | ',' | '.' | ' '))
+                            {
+                                self.settings.periods_input.push(ch);
+                            }
+                        }
+                        self.paint(state);
+                        self.blit();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::Logs
+                    && event.state == ElementState::Pressed
+                    && self.modifiers.control_key()
+                    && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c")) =>
+            {
+                self.copy_logs();
+                self.paint(state);
+                self.blit();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && self.scroll_by_key(&event.logical_key) =>
+            {
+                self.paint(state);
+                self.blit();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x / self.scale as f64, position.y / self.scale as f64);
+                if self.dragging_scroll {
+                    self.hover = Some(Hit::Scrollbar);
+                    if self.scroll_to_y(self.cursor.1) {
+                        self.paint(state);
+                        self.blit();
+                    }
+                    return None;
+                }
+                let h = self.hit();
+                if h != self.hover {
+                    self.hover = h;
+                    self.refresh(state);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if !self.dragging_scroll && self.hover.take().is_some() {
+                    self.refresh(state);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.tab == Tab::Settings => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y as f64 * 48.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                    _ => 0.0,
+                };
+                if dy != 0.0 {
+                    let max_sc = panel_gdi::settings_max_scroll(self.settings.use_periods, self.logical_h);
+                    let next = (self.settings.scroll - dy.round() as i32).clamp(0, max_sc);
+                    if next != self.settings.scroll {
+                        self.settings.scroll = next;
+                        self.paint(state);
+                        self.blit();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.tab == Tab::FreeSpace => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y as f64 * 48.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                    _ => 0.0,
+                };
+                if dy != 0.0 {
+                    let max_sc = panel_gdi::free_max_scroll(
+                        self.free.presets().len(),
+                        self.free.recent_deletions.len(),
+                        self.logical_h,
+                    );
+                    let next = (self.free.scroll - dy.round() as i32).clamp(0, max_sc);
+                    if next != self.free.scroll {
+                        self.free.scroll = next;
+                        self.paint(state);
+                        self.blit();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.tab == Tab::Logs => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y as f64 * 3.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y / 17.0,
+                    _ => 0.0,
+                };
+                if dy != 0.0 {
+                    let visible = panel_gdi::logs_visible_lines(self.logical_h);
+                    let max_scroll = self.logs.lines.len().saturating_sub(visible);
+                    let step = dy.abs().round().max(1.0) as usize;
+                    let next = if dy > 0.0 {
+                        self.logs.scroll.saturating_add(step).min(max_scroll)
+                    } else {
+                        self.logs.scroll.saturating_sub(step)
+                    };
+                    if next != self.logs.scroll {
+                        self.logs.scroll = next;
+                        self.paint(state);
+                        self.blit();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let h = self.hit();
+                if h == Some(Hit::Scrollbar) {
+                    self.dragging_scroll = true;
+                    self.hover = Some(Hit::Scrollbar);
+                    self.pressed = None;
+                    if self.scroll_to_y(self.cursor.1) {
+                        self.paint(state);
+                        self.blit();
+                    }
+                } else {
+                    self.pressed = h;
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if self.dragging_scroll {
+                    self.dragging_scroll = false;
+                    self.hover = self.hit();
+                    self.paint(state);
+                    self.blit();
+                    return None;
+                }
+                let released = self.hit();
+                if self.tab == Tab::Settings && released != Some(Hit::SetPeriodsInput) && self.settings.periods_focused {
+                    self.settings.periods_focused = false;
+                }
+                let clicked = self.pressed.take().filter(|&h| Some(h) == released)?;
+                match clicked {
+                    Hit::Scrollbar => return None,
+                    Hit::Tab(tab) => {
+                        if tab != self.tab {
+                            self.tab = tab;
+                            if tab == Tab::Accounts {
+                                self.reload_accounts();
+                            } else if tab == Tab::FreeSpace {
+                                self.free = load_free_space_view();
+                            } else if tab == Tab::Settings {
+                                self.reload_settings();
+                            } else if tab == Tab::Logs {
+                                self.logs.scroll = 0;
+                                self.reload_logs();
+                            }
+                            self.hover = self.hit();
+                            self.refresh(state);
+                        }
+                        return None;
+                    }
+                    Hit::SetAutoCheck => {
+                        self.settings.auto_check = !self.settings.auto_check;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetInterval => {
+                        const STEPS: [u64; 6] = [1, 2, 4, 6, 12, 24];
+                        let next = STEPS.iter().position(|&h| h == self.settings.interval_hours).map_or(2, |i| (i + 1) % STEPS.len());
+                        self.settings.interval_hours = STEPS[next];
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetAutoSave => {
+                        self.settings.auto_save = !self.settings.auto_save;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetConcurrency => {
+                        const STEPS: [usize; 5] = [1, 2, 3, 5, 8];
+                        let next = STEPS.iter().position(|&n| n == self.settings.concurrency).map_or(2, |i| (i + 1) % STEPS.len());
+                        self.settings.concurrency = STEPS[next];
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetScopeAll => {
+                        self.settings.use_periods = false;
+                        self.settings.periods_focused = false;
+                        self.clamp_scrolls();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetScopePeriods => {
+                        self.settings.use_periods = true;
+                        self.settings.periods_focused = true;
+                        self.clamp_scrolls();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetPeriodsInput => {
+                        self.settings.periods_focused = true;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetPeriodQuick(idx) => {
+                        use chrono::Datelike;
+                        let now = chrono::Local::now();
+                        let y = now.year();
+                        let m = now.month();
+                        match idx {
+                            0 => append_period_token(&mut self.settings.periods_input, &y.to_string()),
+                            1 => append_period_token(&mut self.settings.periods_input, &(y - 1).to_string()),
+                            2 => {
+                                let (sy, sm) = if m > 2 { (y, m - 2) } else { (y - 1, m + 10) };
+                                append_period_token(&mut self.settings.periods_input, &format!("{sy:04}-{sm:02}..{y:04}-{m:02}"));
+                            }
+                            _ => self.settings.periods_input.clear(),
+                        }
+                        self.settings.periods_focused = true;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetCheckNow => {
+                        return Some(Action::ScanAccount);
+                    }
+                    Hit::SetToggleYear(yr) => {
+                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input).unwrap_or_default();
+                        let avail_m = self.settings.available_months_in(yr);
+                        let all_selected = !avail_m.is_empty() && avail_m.iter().all(|(m, _, _)| set.contains(&(yr, *m)));
+                        if all_selected {
+                            for m in 1..=12 {
+                                set.remove(&(yr, m));
+                            }
+                        } else {
+                            for m in 1..=12 {
+                                set.insert((yr, m));
+                            }
+                        }
+                        self.settings.periods_input = crate::criteria::format_periods(&set);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetExpandYear(yr) => {
+                        self.settings.expanded_year = Some(yr);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetBackToYears => {
+                        self.settings.expanded_year = None;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetToggleMonth(yr, m) => {
+                        let mut set = crate::criteria::parse_periods(&self.settings.periods_input).unwrap_or_default();
+                        if !set.remove(&(yr, m)) {
+                            set.insert((yr, m));
+                        }
+                        self.settings.periods_input = crate::criteria::format_periods(&set);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetMediaFilter => {
+                        use crate::config::MediaFilter as M;
+                        self.settings.media_filter = match self.settings.media_filter {
+                            M::All => M::PhotosOnly,
+                            M::PhotosOnly => M::VideosOnly,
+                            M::VideosOnly => M::SkipLiveMov,
+                            M::SkipLiveMov => M::All,
+                        };
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetMinFreeGb => {
+                        const STEPS: [u64; 5] = [0, 5, 10, 20, 50];
+                        let next = STEPS.iter().position(|&v| v == self.settings.min_free_gb).map_or(1, |i| (i + 1) % STEPS.len());
+                        self.settings.min_free_gb = STEPS[next];
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetQuietHours => {
+                        const PRESETS: [Option<&str>; 4] = [None, Some("09:00-18:00"), Some("22:00-07:00"), Some("08:00-20:00")];
+                        let cur = self.settings.quiet_hours.as_deref();
+                        let next = PRESETS.iter().position(|&p| p == cur).map_or(1, |i| (i + 1) % PRESETS.len());
+                        self.settings.quiet_hours = PRESETS[next].map(str::to_string);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetVerifyDays => {
+                        const STEPS: [u32; 4] = [0, 7, 30, 90];
+                        let next = STEPS.iter().position(|&v| v == self.settings.verify_interval_days).map_or(1, |i| (i + 1) % STEPS.len());
+                        self.settings.verify_interval_days = STEPS[next];
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetFreeAlertGb => {
+                        const STEPS: [u64; 5] = [0, 5, 10, 25, 50];
+                        let next = STEPS.iter().position(|&v| v == self.settings.free_alert_gb).map_or(1, |i| (i + 1) % STEPS.len());
+                        self.settings.free_alert_gb = STEPS[next];
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetNotifyMode => {
+                        use crate::config::NotifyMode as N;
+                        self.settings.notify_mode = match self.settings.notify_mode {
+                            N::All => N::ErrorsOnly,
+                            N::ErrorsOnly => N::Off,
+                            N::Off => N::All,
+                        };
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetDomain => {
+                        self.settings.domain = match self.settings.domain {
+                            crate::config::Domain::Com => crate::config::Domain::Cn,
+                            crate::config::Domain::Cn => crate::config::Domain::Com,
+                        };
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetLanguage => {
+                        const LANGS: [Option<&str>; 4] = [None, Some("en"), Some("pt"), Some("es")];
+                        let cur = self.settings.language.as_deref();
+                        let next = LANGS.iter().position(|&l| l == cur).map_or(1, |i| (i + 1) % LANGS.len());
+                        self.settings.language = LANGS[next].map(str::to_string);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetAutostart => {
+                        self.settings.autostart = !self.settings.autostart;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetAutoUpdate => {
+                        self.settings.auto_update = !self.settings.auto_update;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SettingsSave => {
+                        if self.save_settings() {
+                            self.paint(state);
+                            self.blit();
+                            return Some(Action::SettingsChanged);
+                        }
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SettingsReset => {
+                        let def = Config::default();
+                        self.settings.auto_check = def.auto_check;
+                        self.settings.interval_hours = def.interval_hours;
+                        self.settings.auto_save = def.auto_save;
+                        self.settings.concurrency = def.concurrency;
+                        self.settings.use_periods = false;
+                        self.settings.periods_input.clear();
+                        self.settings.periods_focused = false;
+                        self.settings.media_filter = def.media_filter;
+                        self.settings.min_free_gb = def.min_free_gb;
+                        self.settings.quiet_hours = def.quiet_hours;
+                        self.settings.verify_interval_days = def.verify_interval_days;
+                        self.settings.free_alert_gb = def.free_alert_gb;
+                        self.settings.notify_mode = def.notify_mode;
+                        self.settings.domain = def.domain;
+                        self.settings.language = def.language;
+                        self.settings.auto_update = def.auto_update;
+                        self.settings.scroll = 0;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::AccountsSyncAll => {
+                        let mut c = Config::load().unwrap_or_default();
+                        c.sync_all_accounts = !c.sync_all_accounts;
+                        let _ = c.save();
+                        self.reload_accounts();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::BackupButton(Button::Pause) => return Some(Action::Primary(primary_action(state))),
+                    Hit::BackupButton(Button::Folder) | Hit::HelpOpenFolder => return Some(Action::OpenFolder),
+                    Hit::BackupButton(Button::Release) => return Some(Action::Release),
+                    Hit::AddAccount => return Some(Action::AddAccount),
+                    Hit::SignInActive => return Some(Action::Primary(PrimaryAction::SignIn)),
+                    Hit::LogoutActive => return Some(Action::Logout),
+                    Hit::ChangeDest => return Some(Action::ChangeDest),
+                    Hit::FreePresetRow(preset) => return Some(Action::ReleasePreset(preset)),
+                    Hit::FreeRestore(idx) => {
+                        if self.free.confirm_restore == Some(idx) {
+                            self.free.confirm_restore = None;
+                            if let Some(sess) = self.free.recent_deletions.get(idx).map(|s| s.session.clone()) {
+                                self.paint(state);
+                                self.blit();
+                                return Some(Action::RestoreSession(sess));
+                            }
+                        } else {
+                            self.free.confirm_restore = Some(idx);
+                            self.paint(state);
+                            self.blit();
+                        }
+                        return None;
+                    }
+                    Hit::FreeOpenWizard => return Some(Action::Release),
+                    Hit::FreeVerifyAll => return Some(Action::VerifyAll),
+                    Hit::FreeVerifyFolder => return Some(Action::VerifyFolder),
+                    Hit::FreeViewDeleted => {
+                        if let Some(dest) = Config::load().ok().and_then(|c| c.account_dest()) {
+                            let csv = dest.join(".icopia").join("borrados.csv");
+                            if csv.exists() {
+                                platform::open(&csv);
+                            } else if dest.exists() {
+                                platform::open(&dest);
+                            }
+                        }
+                        return None;
+                    }
+                    Hit::LogsSource(src) => {
+                        if src != self.logs.source {
+                            self.logs.source = src;
+                            self.logs.scroll = 0;
+                            self.reload_logs();
+                            self.refresh(state);
+                        }
+                        return None;
+                    }
+                    Hit::LogsRefresh => {
+                        self.logs.scroll = 0;
+                        self.reload_logs();
+                        self.refresh(state);
+                        return None;
+                    }
+                    Hit::LogsCopy => {
+                        self.copy_logs();
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::LogsExportZip => {
+                        if crate::diag::export_bundle(&config::app_dir()).is_ok() {
+                            self.logs_exported_at = Some(Instant::now());
+                            self.logs.exported = true;
+                            platform::open(&config::app_dir());
+                        }
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::LogsOpenFolder => {
+                        platform::open(&active_logs_dir(self.logs.source));
+                        return None;
+                    }
+                    Hit::LogsClear => {
+                        if let Some(p) = active_log_path(self.logs.source) {
+                            let _ = logger::clear_file(&p);
+                        }
+                        self.logs.scroll = 0;
+                        self.reload_logs();
+                        self.refresh(state);
+                        return None;
+                    }
+                    Hit::AccountRow(i) => {
+                        if let Some(acc) = self.accounts.accounts.get(i).cloned() {
+                            if self.accounts.active.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(&acc)) {
+                                return Some(Action::SwitchAccount(acc));
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}

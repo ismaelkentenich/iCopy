@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Solo para compilaciones de desarrollo (firma ad-hoc): las bibliotecas internas de PyInstaller
-     tienen otro Team ID y, con hardened runtime, macOS no las cargaría sin esta excepción. -->
+<!-- Development builds only (ad-hoc signing): PyInstaller's bundled libraries have a different
+     Team ID and, with hardened runtime, macOS would refuse to load them without this exception. -->
 <plist version="1.0">
 <dict>
     <key>com.apple.security.cs.disable-library-validation</key>

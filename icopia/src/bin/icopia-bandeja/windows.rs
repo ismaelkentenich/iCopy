@@ -1,20 +1,23 @@
 use anyhow::Context;
-use icopia::bandeja::asistente::{Accion as AccionAsistente, Asistente, Paso, Revision};
-use icopia::bandeja::asistente_ventana::VentanaAsistente;
-use icopia::bandeja::estado::{EstadoUi, EventoUi, Fase};
-use icopia::actualizar::{self, momento_tranquilo, Momento};
-use icopia::bandeja::hilo_actualizar::{self, EventoActualizacion};
-use icopia::i18n::{t, tf, T};
-use icopia::liberar::ControlBorrado;
-use icopia::bandeja::panel::Principal;
-use icopia::bandeja::hover::Rect;
-use icopia::bandeja::panel_ventana::{Accion, Panel};
-use icopia::bandeja::hilo_motor::{self, Orden};
-use icopia::bandeja::{autoarranque, avisos, icono};
+use icopia::bridge::Bridge;
 use icopia::config::{self, Config};
-use icopia::fuente::FuenteIcloud;
-use icopia::progreso_liberar::{self, ProgresoLiberar};
-use icopia::puente::Puente;
+use icopia::i18n::{t, tf, T};
+use icopia::platform;
+use icopia::registry::Registry;
+use icopia::release::DeleteControl;
+use icopia::release_progress::{self, ReleaseProgress};
+use icopia::source::IcloudSource;
+use icopia::tray::engine_thread::{self, Command};
+use icopia::tray::hover::Rect;
+use icopia::tray::panel::PrimaryAction;
+use icopia::tray::panel_gdi::FreePreset;
+use icopia::tray::panel_window::{bring_to_front, Action, Panel};
+use icopia::tray::state::{Color, Phase, UiEvent, UiState};
+use icopia::tray::update_thread::{self, UpdateEvent};
+use icopia::tray::wizard::{Action as WizardAction, Mode as WizardMode, ReviewState, Step, Wizard};
+use icopia::tray::wizard_window::WizardWindow;
+use icopia::tray::{autostart, icon, notifications};
+use icopia::updater::{self, quiet_moment, Moment};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,632 +26,767 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// Eventos del bucle principal.
+/// Main loop events.
 enum Ev {
-    Ui(EventoUi),
-    Bandeja(TrayIconEvent),
-    /// Lectura fresca del registro: totales (solo con el panel abierto) y avance de "liberar espacio".
-    Lectura { progreso: Option<icopia::registro::Progreso>, liberar: Option<ProgresoLiberar> },
-    Actualizacion(EventoActualizacion),
-    /// El instalador terminó (código de salida). Si fue bien, normalmente ya nos habrá cerrado.
-    InstaladorTermino(Option<i32>),
+    Ui(UiEvent),
+    Tray(TrayIconEvent),
+    /// Fresh registry read: totals (only when panel is open) and "free up space" progress.
+    Read { progress: Option<icopia::registry::Progress>, release: Option<ReleaseProgress> },
+    Update(UpdateEvent),
+    /// Installer finished (exit code). If successful, it will normally have closed us already.
+    InstallerFinished(Option<i32>),
 }
 
-/// Procesos hijos con ventana propia abiertos ahora (la de inicio de sesión): una actualización
-/// automática no debe cerrárselos a la persona.
-static HIJOS_ABIERTOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Child processes with their own window currently open (sign-in): an automatic update
+/// must not close them on the user.
+static OPEN_CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Menú contextual del icono. Para que se cierre al hacer clic fuera, su ventana dueña tiene que
-/// estar en primer plano antes de TrackPopupMenu, y después hay que enviarle WM_NULL
+/// Icon context menu. To close when clicking outside, its owner window must be
+/// brought to the foreground before TrackPopupMenu, and WM_NULL must be sent afterwards
 /// (https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-trackpopupmenu).
-fn mostrar_menu(menu: &Menu, dueno: isize) {
+fn show_menu(menu: &Menu, owner: isize) {
     use tray_icon::menu::ContextMenu;
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, TrackPopupMenu, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL};
-    let hwnd = dueno as windows_sys::Win32::Foundation::HWND;
+    let hwnd = owner as windows_sys::Win32::Foundation::HWND;
     unsafe {
         let mut p = POINT { x: 0, y: 0 };
         GetCursorPos(&mut p);
-        icopia::bandeja::panel_ventana::traer_al_frente(hwnd);
+        bring_to_front(hwnd);
         TrackPopupMenu(menu.hpopupmenu() as _, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
 }
 
-fn centro_de(r: &tray_icon::Rect) -> (i32, i32) {
+fn center_of(r: &tray_icon::Rect) -> (i32, i32) {
     (r.position.x as i32 + r.size.width as i32 / 2, r.position.y as i32 + r.size.height as i32 / 2)
 }
 
-/// Relee el registro (solo lectura, en su hilo): cada segundo con el panel abierto, para que los
-/// totales nunca sean un dato viejo; cada 5 s con él cerrado, solo el avance de "liberar espacio"
-/// (lo escribe otro proceso) para el tooltip.
-fn sondear_registro(abierto: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<Ev>) {
+/// Polls the registry (read-only, on its own thread): every second while the panel is open,
+/// so totals are never stale; every 5 s while closed, only "free up space" progress
+/// (written by another process) for the tooltip.
+fn poll_registry(open: Arc<AtomicBool>, proxy: tao::event_loop::EventLoopProxy<Ev>) {
     std::thread::spawn(move || {
-        let mut abierta: Option<(std::path::PathBuf, icopia::registro::Registro)> = None;
-        let mut vuelta = 0u64;
+        let mut opened: Option<(std::path::PathBuf, Registry)> = None;
+        let mut tick = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            vuelta += 1;
-            // Panel o asistente abiertos: lectura completa cada segundo.
-            let panel = abierto.load(Ordering::Relaxed);
-            if !panel && !vuelta.is_multiple_of(5) {
+            tick += 1;
+            // Panel or wizard open: full read every second.
+            let panel = open.load(Ordering::Relaxed);
+            if !panel && !tick.is_multiple_of(5) {
                 continue;
             }
-            let Some(ruta) = Config::cargar().ok().and_then(|c| c.destino).map(|d| d.join(".icopia").join("registro.db")) else { continue };
-            if abierta.as_ref().is_none_or(|(r, _)| *r != ruta) {
-                abierta = ruta.exists().then(|| icopia::registro::Registro::abrir_lectura(&ruta).ok().map(|reg| (ruta, reg))).flatten();
+            let Some(path) = Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia").join("registro.db")) else { continue };
+            if opened.as_ref().is_none_or(|(r, _)| *r != path) {
+                opened = path.exists().then(|| Registry::open_readonly(&path).ok().map(|reg| (path, reg))).flatten();
             }
-            let Some((_, reg)) = abierta.as_ref() else { continue };
-            let progreso = if panel { reg.progreso().ok() } else { None };
-            let liberar = progreso_liberar::leer(reg);
-            if proxy.send_event(Ev::Lectura { progreso, liberar }).is_err() {
+            let Some((_, reg)) = opened.as_ref() else { continue };
+            let progress = if panel { reg.progress().ok() } else { None };
+            let release = release_progress::read(reg);
+            if proxy.send_event(Ev::Read { progress, release }).is_err() {
                 return;
             }
         }
     });
 }
 
-/// Tooltip del icono: mientras se libera espacio, ese avance; si no, el estado de la copia.
-fn texto_tooltip(estado: &EstadoUi, liberar: Option<&ProgresoLiberar>) -> String {
-    let ahora = chrono::Utc::now().timestamp();
-    match liberar.and_then(|p| icopia::bandeja::panel::texto_bandeja_liberar(p, ahora)) {
+/// Icon tooltip: while freeing space, that progress; otherwise, the backup state.
+fn tooltip_text(state: &UiState, release: Option<&ReleaseProgress>) -> String {
+    let now = chrono::Utc::now().timestamp();
+    match release.and_then(|p| icopia::tray::panel::release_tray_text(p, now)) {
         Some(t) => format!("icopia — {t}"),
-        None => format!("icopia — {}", estado.texto()),
+        None => format!("icopia — {}", state.text()),
     }
 }
 
-
-fn icono_de(color: icopia::bandeja::estado::Color) -> Icon {
+fn icon_for(color: Color) -> Icon {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
-    // Tamaño de icono pequeño del sistema (16 px al 100 %, 24 al 150 %…): así se ve nítido.
-    let lado = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
-    let (rgba, w, h) = icono::rgba(color, lado);
-    Icon::from_rgba(rgba, w, h).expect("icono válido")
+    // Small system icon size (16 px at 100%, 24 at 150%…): looks crisp.
+    let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
+    let (rgba, w, h) = icon::rgba(color, side);
+    Icon::from_rgba(rgba, w, h).expect("valid icon")
 }
 
-/// Ejecuta `cmd` en otro hilo, pausando la copia mientras dure y reanudándola al acabar.
-fn lanzar_pausando(mut cmd: std::process::Command, tx: &mpsc::Sender<Orden>, cancelar: &AtomicBool, ya_pausado: bool) {
-    if !ya_pausado {
-        // Primero la orden y luego `cancelar`: así el hilo del motor no puede perder la pausa.
-        let _ = tx.send(Orden::Pausar);
-        cancelar.store(true, Ordering::SeqCst);
+/// Runs `cmd` on another thread, pausing backup while it runs and resuming when done.
+fn launch_pausing(mut cmd: std::process::Command, tx: &mpsc::Sender<Command>, cancel: &AtomicBool, already_paused: bool) {
+    if !already_paused {
+        // Command first, then `cancel`: so the engine thread cannot miss the pause.
+        let _ = tx.send(Command::Pause);
+        cancel.store(true, Ordering::SeqCst);
     }
     let tx = tx.clone();
-    HIJOS_ABIERTOS.fetch_add(1, Ordering::SeqCst);
+    OPEN_CHILDREN.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
         let _ = cmd.status();
-        HIJOS_ABIERTOS.fetch_sub(1, Ordering::SeqCst);
-        if !ya_pausado {
-            let _ = tx.send(Orden::Reanudar);
+        OPEN_CHILDREN.fetch_sub(1, Ordering::SeqCst);
+        if !already_paused {
+            let _ = tx.send(Command::Resume);
         }
     });
 }
 
-/// Abre la ventana de inicio de sesión (`icopia-login.exe`), pausando la copia mientras tanto.
-fn lanzar_login(tx: &mpsc::Sender<Orden>, cancelar: &AtomicBool, ya_pausado: bool) {
-    lanzar_pausando(std::process::Command::new(icopia::plataforma::exe_junto("icopia-login")), tx, cancelar, ya_pausado);
+/// Opens the sign-in window (`icopia-login.exe`), pausing backup in the meantime.
+/// When `new_account` is true, starts with an empty Apple ID field to add another account.
+fn launch_login(tx: &mpsc::Sender<Command>, cancel: &AtomicBool, already_paused: bool, new_account: bool) {
+    let mut cmd = std::process::Command::new(platform::sibling_exe("icopia-login"));
+    if new_account {
+        cmd.arg("--new");
+    }
+    launch_pausing(cmd, tx, cancel, already_paused);
 }
 
 pub fn main() {
-    let Some(_instancia) = icopia::plataforma::instancia_unica("bandeja") else {
+    let Some(_instance) = platform::single_instance("bandeja") else {
         return;
     };
-    let mut cfg = Config::cargar().unwrap_or_default();
-    if cfg.destino.is_none() {
+    let mut cfg = Config::load().unwrap_or_default();
+    cfg.apply_language();
+    if cfg.dest.is_none() {
         if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgDestino)).pick_folder() {
-            cfg.destino = Some(p);
-            let _ = cfg.guardar();
+            cfg.dest = Some(p);
+            let _ = cfg.save();
         }
     }
 
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = Mutex::new(event_loop.create_proxy());
-    let proxy_bandeja = Mutex::new(event_loop.create_proxy());
-    let panel_abierto = Arc::new(AtomicBool::new(false));
-    sondear_registro(panel_abierto.clone(), event_loop.create_proxy());
+    let proxy_tray = Mutex::new(event_loop.create_proxy());
+    let panel_open = Arc::new(AtomicBool::new(false));
+    poll_registry(panel_open.clone(), event_loop.create_proxy());
     TrayIconEvent::set_event_handler(Some(move |e| {
-        let _ = proxy_bandeja.lock().unwrap().send_event(Ev::Bandeja(e));
+        let _ = proxy_tray.lock().unwrap().send_event(Ev::Tray(e));
     }));
-    let (tx, rx) = mpsc::channel::<Orden>();
-    let cancelar = Arc::new(AtomicBool::new(false));
-    // Pausar o cancelar un borrado en marcha (el motor está ocupado: no pasa por la cola).
-    let control = Arc::new(ControlBorrado::default());
-    hilo_motor::lanzar_con(
+    let (tx, rx) = mpsc::channel::<Command>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Pause or cancel an active deletion (engine is busy: bypasses the queue).
+    let control = Arc::new(DeleteControl::default());
+    engine_thread::spawn_with(
         rx,
-        cancelar.clone(),
+        cancel.clone(),
         control.clone(),
-        Box::new(|| Config::cargar().unwrap_or_default()),
+        Box::new(|| Config::load().unwrap_or_default()),
         Box::new(|cfg: &Config| {
-            let id = cfg.apple_id.as_deref().context("sin Apple ID")?;
-            Ok(Box::new(Puente::iniciar(id, &config::dir_sesion(), &config::log_puente())?) as Box<dyn FuenteIcloud>)
+            let id = cfg.apple_id.as_deref().context("no Apple ID")?;
+            Ok(Box::new(Bridge::start(id, &config::session_dir(), &config::bridge_log())?) as Box<dyn IcloudSource>)
         }),
         Box::new(move |e| {
             let _ = proxy.lock().unwrap().send_event(Ev::Ui(e));
         }),
     );
-    // Actualizaciones: un hilo busca y descarga (verificando la firma); el bucle decide cuándo instalar.
-    let (tx_buscar, rx_buscar) = mpsc::channel::<()>();
-    let actualizaciones_permitidas = actualizar::permitidas();
-    if actualizaciones_permitidas {
-        let proxy_act = Mutex::new(event_loop.create_proxy());
-        hilo_actualizar::lanzar(rx_buscar, config::dir_app().join("actualizaciones"), move |e| {
-            let _ = proxy_act.lock().unwrap().send_event(Ev::Actualizacion(e));
+    // Updates: a thread checks and downloads (verifying signature); the loop decides when to install.
+    let (tx_check, rx_check) = mpsc::channel::<()>();
+    let updates_allowed = updater::allowed();
+    if updates_allowed {
+        let proxy_upd = Mutex::new(event_loop.create_proxy());
+        update_thread::spawn(rx_check, config::app_dir().join("actualizaciones"), move |e| {
+            let _ = proxy_upd.lock().unwrap().send_event(Ev::Update(e));
         });
     }
-    // Sin Apple ID se pide iniciar sesión ya. Con uno, la primera ronda del motor (en su hilo)
-    // comprueba la sesión y, si caducó, se abre la ventana desde el bucle (una vez por caducidad).
-    let mut login_abierto = cfg.apple_id.is_none();
-    if login_abierto {
-        lanzar_login(&tx, &cancelar, false);
+    // Without an Apple ID, prompt sign-in right away. With one, the first engine round (on its thread)
+    // checks the session and, if expired, the loop opens the window (once per expiration).
+    let mut login_open = cfg.apple_id.is_none();
+    if login_open {
+        launch_login(&tx, &cancel, false, false);
     }
 
     let i_version = MenuItem::new(format!("iCopy {}", env!("CARGO_PKG_VERSION")), false, None);
-    let i_estado = MenuItem::new(t(T::MenuIniciando), false, None);
-    let i_copiar = MenuItem::new(t(T::MenuCopiar), true, None);
-    let i_pausa = MenuItem::new(t(T::MenuPausar), true, None);
-    let i_verificar = MenuItem::new(t(T::MenuVerificar), true, None);
-    let i_liberar = MenuItem::new(t(T::MenuLiberar), true, None);
-    let i_abrir = MenuItem::new(t(T::MenuAbrir), true, None);
-    let i_destino = MenuItem::new(t(T::MenuDestino), true, None);
+    let i_show = MenuItem::new(t(T::MenuAbrirApp), true, None);
+    let i_state = MenuItem::new(t(T::MenuIniciando), false, None);
+    let i_copy = MenuItem::new(t(T::MenuCopiar), true, None);
+    let i_pause = MenuItem::new(t(T::MenuPausar), true, None);
+    let i_verify = MenuItem::new(t(T::MenuVerificar), true, None);
+    let i_verify_dir = MenuItem::new(t(T::MenuVerificarCarpeta), true, None);
+    let i_release = MenuItem::new(t(T::MenuLiberar), true, None);
+    let i_open = MenuItem::new(t(T::MenuAbrir), true, None);
+    let i_dest = MenuItem::new(t(T::MenuDestino), true, None);
     let i_login = MenuItem::new(t(T::MenuSesion), true, None);
-    let i_auto = CheckMenuItem::new(t(T::MenuAuto), true, autoarranque::activo(), None);
-    let i_act_auto = CheckMenuItem::new(t(T::MenuActAuto), actualizaciones_permitidas, cfg.actualizar_auto, None);
-    let i_buscar = MenuItem::new(t(T::MenuBuscarAct), actualizaciones_permitidas, None);
-    let i_salir = MenuItem::new(t(T::MenuSalir), true, None);
+    let i_add_account = MenuItem::new(t(T::MenuAnadirCuenta), true, None);
+    let i_logout = MenuItem::new(t(T::MenuCerrarSesion), true, None);
+    let i_auto = CheckMenuItem::new(t(T::MenuAuto), true, autostart::is_enabled(), None);
+    let i_upd_auto = CheckMenuItem::new(t(T::MenuActAuto), updates_allowed, cfg.auto_update, None);
+    let i_check = MenuItem::new(t(T::MenuBuscarAct), updates_allowed, None);
+    let i_quit = MenuItem::new(t(T::MenuSalir), true, None);
     let menu = Menu::new();
     menu.append_items(&[
         &i_version,
         &PredefinedMenuItem::separator(),
-        &i_estado,
+        &i_show,
+        &i_state,
         &PredefinedMenuItem::separator(),
-        &i_copiar,
-        &i_pausa,
-        &i_verificar,
-        &i_liberar,
+        &i_copy,
+        &i_pause,
+        &i_verify,
+        &i_verify_dir,
+        &i_release,
         &PredefinedMenuItem::separator(),
-        &i_abrir,
-        &i_destino,
+        &i_open,
+        &i_dest,
         &i_login,
+        &i_add_account,
+        &i_logout,
         &i_auto,
-        &i_act_auto,
-        &i_buscar,
+        &i_upd_auto,
+        &i_check,
         &PredefinedMenuItem::separator(),
-        &i_salir,
+        &i_quit,
     ])
-    .expect("menú");
+    .expect("menu");
 
-    // El menú lo mostramos nosotros (no tray-icon) para poder cerrarlo bien al hacer clic fuera.
-    let mut dueno_menu: Option<tao::window::Window> = None;
+    // We show the menu ourselves (not tray-icon) so it closes cleanly when clicking outside.
+    let mut menu_owner: Option<tao::window::Window> = None;
     let mut tray: Option<TrayIcon> = None;
     let mut panel: Option<Panel> = None;
-    let mut estado = EstadoUi::sin_datos(Fase::Inactiva);
-    let mut pausado = false;
-    let mut ultimo_refresco = Instant::now();
+    let mut state = UiState::no_data(Phase::Idle);
+    let mut paused = false;
+    let mut last_refresh = Instant::now();
     let mut tooltip = String::from("icopia");
-    let mut liberar: Option<ProgresoLiberar> = None;
-    let mut asistente: Option<VentanaAsistente> = None;
-    let mut ultimo_asistente = Instant::now();
-    // Actualización lista para instalar (versión, paquete), la última versión avisada y el control del reintento.
-    let mut pendiente: Option<(String, std::path::PathBuf)> = None;
-    let mut avisada: Option<String> = None;
-    let mut instalar_ahora: Option<std::path::PathBuf> = None;
-    let mut fallo_al_instalar = false;
-    // Instalador en marcha: `Some(estaba_pausado)` para dejar la copia como estaba si falla.
-    let mut instalando: Option<bool> = None;
-    let mut salir_tras_instalar = false;
-    let proxy_instalador = event_loop.create_proxy();
-    let mut ultimo_chequeo_act = Instant::now();
-    // Abre (o trae al frente) el asistente de liberar espacio con el inventario actual del registro.
-    let abrir_asistente = |asistente: &mut Option<VentanaAsistente>, destino_ev: &tao::event_loop::EventLoopWindowTarget<Ev>, liberar: &Option<ProgresoLiberar>| {
-        let inventario = || {
-            Config::cargar()
+    let mut release: Option<ReleaseProgress> = None;
+    let mut wizard: Option<WizardWindow> = None;
+    let mut last_wizard = Instant::now();
+    // Update ready to install (version, package), last notified version, and retry control.
+    let mut pending: Option<(String, std::path::PathBuf)> = None;
+    let mut notified: Option<String> = None;
+    let mut install_now: Option<std::path::PathBuf> = None;
+    let mut install_failed = false;
+    // Installer running: `Some(was_paused)` to restore backup state if it fails.
+    let mut installing: Option<bool> = None;
+    let mut quit_after_install = false;
+    let proxy_installer = event_loop.create_proxy();
+    let mut last_upd_check = Instant::now();
+    // Opens (or brings to front) the free-up-space wizard with the current registry inventory.
+    let open_wizard = |wizard: &mut Option<WizardWindow>, ev_target: &tao::event_loop::EventLoopWindowTarget<Ev>, release: &Option<ReleaseProgress>| {
+        let inventory = || {
+            Config::load()
                 .ok()
-                .and_then(|c| c.destino)
+                .and_then(|c| c.account_dest())
                 .map(|d| d.join(".icopia").join("registro.db"))
                 .filter(|r| r.exists())
-                .and_then(|r| icopia::registro::Registro::abrir_lectura(&r).ok())
-                .and_then(|r| r.inventario_liberar().ok())
+                .and_then(|r| Registry::open_readonly(&r).ok())
+                .and_then(|r| r.release_inventory().ok())
                 .unwrap_or_default()
         };
-        let ahora = chrono::Utc::now().timestamp();
-        match asistente {
+        let now = chrono::Utc::now().timestamp();
+        match wizard {
             Some(a) => {
-                // Un borrado en marcha (o una revisión) se sigue viendo; si no, se empieza de nuevo.
-                let en_curso = a.modelo.ocupado() || a.modelo.paso == Paso::Revisar && a.modelo.revision == Revision::EnCurso;
-                if !a.visible() && !en_curso {
-                    a.modelo.reiniciar(inventario(), ahora);
+                // An active deletion (or review) stays visible; otherwise, start fresh.
+                let active = a.model.busy() || a.model.step == Step::Review && a.model.review == ReviewState::InProgress;
+                if !a.is_visible() && !active {
+                    a.model.reset(inventory(), now);
                 }
             }
-            None => *asistente = Some(VentanaAsistente::nueva(destino_ev, Asistente::nuevo(inventario(), ahora))),
+            None => *wizard = Some(WizardWindow::new(ev_target, Wizard::new(inventory(), now))),
         }
-        let a = asistente.as_mut().expect("asistente");
-        a.modelo.progreso = liberar.clone();
-        a.mostrar();
+        let a = wizard.as_mut().expect("wizard");
+        a.model.progress = release.clone();
+        a.show();
     };
-    let (tx_as, cancelar_as, control_as) = (tx.clone(), cancelar.clone(), control.clone());
-    let abrir_carpeta_as = abrir_carpeta_fn;
-    // Lo que pide el asistente.
-    let atender = move |acc: AccionAsistente, a: &mut VentanaAsistente| match acc {
-        AccionAsistente::Revisar(c) => {
-            // Primero se corta la ronda en curso (si la hay); el motor lo vuelve a poner a cero.
-            cancelar_as.store(true, Ordering::SeqCst);
-            let _ = tx_as.send(Orden::LiberarRevisar(c));
+    let (tx_wiz, cancel_wiz, control_wiz) = (tx.clone(), cancel.clone(), control.clone());
+    let open_folder_wiz = open_folder_fn;
+    // Handle wizard requests.
+    let handle_wizard = move |act: WizardAction, a: &mut WizardWindow| match act {
+        WizardAction::Review(c) => {
+            // Stop the current round first (if any); the engine resets it to false.
+            cancel_wiz.store(true, Ordering::SeqCst);
+            let _ = tx_wiz.send(Command::ReleaseReview(c));
         }
-        AccionAsistente::CancelarRevision => cancelar_as.store(true, Ordering::SeqCst),
-        AccionAsistente::Descartar => {
-            let _ = tx_as.send(Orden::LiberarDescartar);
+        WizardAction::CancelReview => cancel_wiz.store(true, Ordering::SeqCst),
+        WizardAction::Discard => {
+            let _ = tx_wiz.send(Command::ReleaseDiscard);
         }
-        AccionAsistente::Ejecutar => {
-            control_as.pausa.store(false, Ordering::SeqCst);
-            control_as.cancelar.store(false, Ordering::SeqCst);
-            let _ = tx_as.send(Orden::LiberarEjecutar);
+        WizardAction::Execute => {
+            control_wiz.pause.store(false, Ordering::SeqCst);
+            control_wiz.cancel.store(false, Ordering::SeqCst);
+            let _ = tx_wiz.send(Command::ReleaseExecute);
         }
-        AccionAsistente::Pausar(si) => control_as.pausa.store(si, Ordering::SeqCst),
-        AccionAsistente::CancelarBorrado => control_as.cancelar.store(true, Ordering::SeqCst),
-        AccionAsistente::AbrirArchivo(ruta) => {
-            icopia::plataforma::abrir(&ruta);
+        WizardAction::Pause(yes) => control_wiz.pause.store(yes, Ordering::SeqCst),
+        WizardAction::CancelDelete => control_wiz.cancel.store(true, Ordering::SeqCst),
+        WizardAction::OpenFile(path) => {
+            platform::open(&path);
         }
-        AccionAsistente::AbrirCarpeta => abrir_carpeta_as(),
-        AccionAsistente::Restaurar(sesion) => {
-            let _ = tx_as.send(Orden::LiberarRestaurar(sesion));
+        WizardAction::OpenUrl(url) => {
+            let _ = std::process::Command::new("explorer").arg(&url).spawn();
         }
-        AccionAsistente::Cerrar => {
-            // Sin borrar nada todavía: se cancela la revisión o se olvida el plan.
-            match (&a.modelo.paso, &a.modelo.revision) {
-                (Paso::Revisar, Revision::EnCurso) => cancelar_as.store(true, Ordering::SeqCst),
-                (Paso::Revisar | Paso::Confirmar, Revision::Lista(_)) => {
-                    let _ = tx_as.send(Orden::LiberarDescartar);
+        WizardAction::HideToTray => {
+            a.hide();
+        }
+        WizardAction::OpenFolder => open_folder_wiz(),
+        WizardAction::Restore(session) => {
+            let _ = tx_wiz.send(Command::ReleaseRestore(session));
+        }
+        WizardAction::Close => {
+            // Nothing deleted yet: cancel review or discard plan.
+            match (&a.model.step, &a.model.review) {
+                (Step::Review, ReviewState::InProgress) => cancel_wiz.store(true, Ordering::SeqCst),
+                (Step::Review | Step::Confirm, ReviewState::Ready(_)) => {
+                    let _ = tx_wiz.send(Command::ReleaseDiscard);
                 }
                 _ => {}
             }
-            if !a.modelo.ocupado() {
-                a.modelo.paso = Paso::Elegir;
+            if !a.model.busy() {
+                a.model.step = Step::Choose;
             }
-            a.ocultar();
+            a.hide();
         }
     };
-    let mut tooltip_puesto: Option<String> = Some(tooltip.clone());
+    let mut set_tooltip: Option<String> = Some(tooltip.clone());
 
-    let (tx_pausa, cancelar_pausa) = (tx.clone(), cancelar.clone());
-    let alternar_pausa = move |pausado: &mut bool, i_pausa: &MenuItem| {
-        if *pausado {
-            *pausado = false;
-            i_pausa.set_text(t(T::MenuPausar));
-            let _ = tx_pausa.send(Orden::Reanudar);
+    let (tx_pause, cancel_pause) = (tx.clone(), cancel.clone());
+    let toggle_pause = move |paused: &mut bool, i_pause: &MenuItem| {
+        if *paused {
+            *paused = false;
+            i_pause.set_text(t(T::MenuPausar));
+            let _ = tx_pause.send(Command::Resume);
         } else {
-            *pausado = true;
-            i_pausa.set_text(t(T::MenuReanudar));
-            let _ = tx_pausa.send(Orden::Pausar);
-            cancelar_pausa.store(true, Ordering::SeqCst);
+            *paused = true;
+            i_pause.set_text(t(T::MenuReanudar));
+            let _ = tx_pause.send(Command::Pause);
+            cancel_pause.store(true, Ordering::SeqCst);
         }
     };
-    fn abrir_carpeta_fn() {
-        if let Some(d) = Config::cargar().ok().and_then(|c| c.destino) {
-            icopia::plataforma::abrir(&d);
+    fn open_folder_fn() {
+        if let Ok(c) = Config::load() {
+            if let Some(d) = c.account_dest().filter(|d| d.is_dir()).or(c.dest) {
+                platform::open(&d);
+            }
         }
     }
-    let abrir_carpeta = abrir_carpeta_fn;
+    let open_folder = open_folder_fn;
 
-    event_loop.run(move |event, destino_ev, control_flow| {
-        let mut espera = Duration::from_millis(200);
+    event_loop.run(move |event, ev_target, control_flow| {
+        let mut wait = Duration::from_millis(200);
         match event {
             Event::NewEvents(StartCause::Init) => {
                 tray = Some(
                     TrayIconBuilder::new()
                         .with_menu_on_left_click(false)
                         .with_tooltip("icopia")
-                        .with_icon(icono_de(icopia::bandeja::estado::Color::Gris))
+                        .with_icon(icon_for(Color::Gray))
                         .build()
-                        .expect("icono de bandeja"),
+                        .expect("tray icon"),
                 );
-                panel = Some(Panel::nuevo(destino_ev));
-                let dueno = tao::window::WindowBuilder::new()
+                let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--oculto");
+                let mut main_panel = Panel::new(ev_target);
+                if !start_minimized {
+                    main_panel.show_window(&state);
+                }
+                panel = Some(main_panel);
+                let owner = tao::window::WindowBuilder::new()
                     .with_visible(false)
                     .with_decorations(false)
                     .with_title("icopia-menu")
-                    .build(destino_ev)
-                    .expect("ventana del menú");
+                    .build(ev_target)
+                    .expect("menu window");
                 {
                     use tao::platform::windows::WindowExtWindows;
                     use tray_icon::menu::ContextMenu;
-                    // Los WM_COMMAND del menú llegan a esta ventana y muda los convierte en MenuEvent.
-                    unsafe { menu.attach_menu_subclass_for_hwnd(dueno.hwnd()) };
+                    // Menu WM_COMMAND messages arrive at this window and muda converts them to MenuEvent.
+                    unsafe { menu.attach_menu_subclass_for_hwnd(owner.hwnd()) };
                 }
-                dueno_menu = Some(dueno);
+                menu_owner = Some(owner);
             }
-            Event::UserEvent(Ev::Ui(EventoUi::Estado(e))) => {
-                let t = e.texto();
-                i_estado.set_text(&t);
+            Event::UserEvent(Ev::Ui(UiEvent::State(e))) => {
+                let txt = e.text();
+                i_state.set_text(&txt);
                 if let Some(tr) = &tray {
-                    if e.color() != estado.color() || estado.fase == Fase::Inactiva && estado.total == 0 {
-                        let _ = tr.set_icon(Some(icono_de(e.color())));
+                    if e.color() != state.color() || state.phase == Phase::Idle && state.total == 0 {
+                        let _ = tr.set_icon(Some(icon_for(e.color())));
                     }
                 }
-                match e.fase {
-                    Fase::SesionCaducada if !login_abierto => {
-                        login_abierto = true;
-                        lanzar_login(&tx, &cancelar, pausado);
+                match e.phase {
+                    Phase::SessionExpired if !login_open => {
+                        login_open = true;
+                        launch_login(&tx, &cancel, paused, false);
                     }
-                    // Solo listando o copiando hay prueba de que la sesión vuelve a valer.
-                    Fase::Listando { .. } | Fase::Copiando { .. } => login_abierto = false,
+                    // Only listing or copying proves the session is valid again.
+                    Phase::Listing { .. } | Phase::Copying { .. } => login_open = false,
                     _ => {}
                 }
                 if let Some(p) = panel.as_mut() {
-                    p.cambio_de_estado(&estado, &e);
+                    p.reload_accounts();
+                    p.state_changed(&state, &e);
                 }
-                estado = e;
-                tooltip = texto_tooltip(&estado, liberar.as_ref());
+                state = e;
+                tooltip = tooltip_text(&state, release.as_ref());
             }
-            Event::UserEvent(Ev::Lectura { progreso, liberar: l }) => {
-                if let Some(p) = progreso {
-                    estado.actualizar_progreso(&p);
+            Event::UserEvent(Ev::Read { progress, release: l }) => {
+                if let Some(p) = progress {
+                    state.update_progress(&p);
                 }
-                liberar = l;
-                tooltip = texto_tooltip(&estado, liberar.as_ref());
-                if let Some(a) = asistente.as_mut() {
-                    a.modelo.progreso = liberar.clone();
+                release = l;
+                tooltip = tooltip_text(&state, release.as_ref());
+                if let Some(a) = wizard.as_mut() {
+                    a.model.progress = release.clone();
                 }
                 if let Some(p) = panel.as_mut() {
-                    p.poner_liberar(liberar.clone());
+                    p.set_release(release.clone());
                 }
             }
-            Event::UserEvent(Ev::Actualizacion(ev)) => match ev {
-                EventoActualizacion::Lista { version, paquete } => {
-                    i_buscar.set_text(tf(T::MenuActualizarA, &[("v", &version)]));
-                    pendiente = Some((version.clone(), paquete));
-                    fallo_al_instalar = false;
-                    // Un solo aviso por versión, aunque se vuelva a buscar.
-                    if avisada.as_deref() != Some(version.as_str()) {
-                        let auto = Config::cargar().map(|c| c.actualizar_auto).unwrap_or(true);
-                        let texto = tf(if auto { T::AvActLista } else { T::AvActListaManual }, &[("v", &version)]);
-                        avisos::mostrar(t(T::AvActTitulo), &texto);
-                        avisada = Some(version);
+            Event::UserEvent(Ev::Update(ev)) => match ev {
+                UpdateEvent::Ready { version, package } => {
+                    i_check.set_text(tf(T::MenuActualizarA, &[("v", &version)]));
+                    pending = Some((version.clone(), package));
+                    install_failed = false;
+                    // One notification per version, even if checked again.
+                    if notified.as_deref() != Some(version.as_str()) {
+                        let auto = Config::load().map(|c| c.auto_update).unwrap_or(true);
+                        let text = tf(if auto { T::AvActLista } else { T::AvActListaManual }, &[("v", &version)]);
+                        notifications::show(t(T::AvActTitulo), &text);
+                        notified = Some(version);
                     }
                 }
-                EventoActualizacion::AlDia if instalando.is_some() => {}
-                EventoActualizacion::AlDia =>avisos::mostrar(t(T::AvActTitulo), &tf(T::AvActAlDia, &[("v", &actualizar::VERSION)])),
-                EventoActualizacion::Error(e) => avisos::mostrar(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &e)])),
+                UpdateEvent::UpToDate if installing.is_some() => {}
+                UpdateEvent::UpToDate => notifications::show(t(T::AvActTitulo), &tf(T::AvActAlDia, &[("v", &updater::VERSION)])),
+                UpdateEvent::Error(e) => notifications::show(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &e)])),
             },
-            Event::UserEvent(Ev::InstaladorTermino(codigo)) => {
-                let estaba_pausado = instalando.take().unwrap_or(false);
-                if codigo == Some(0) {
-                    // Fue bien pero seguimos vivos (no debería pasar: el instalador nos cierra): salir.
-                    salir_tras_instalar = true;
+            Event::UserEvent(Ev::InstallerFinished(code)) => {
+                let was_paused = installing.take().unwrap_or(false);
+                if code == Some(0) {
+                    // Succeeded, yet we are still alive (should not happen: installer closes us): quit.
+                    quit_after_install = true;
                 } else {
-                    if !estaba_pausado {
-                        let _ = tx.send(Orden::Reanudar);
+                    if !was_paused {
+                        let _ = tx.send(Command::Resume);
                     }
-                    fallo_al_instalar = true;
-                    let v = pendiente.as_ref().map(|p| p.0.clone()).unwrap_or_default();
-                    avisos::mostrar(t(T::AvActTitulo), &tf(T::AvActFalloInstalar, &[("v", &v)]));
+                    install_failed = true;
+                    let v = pending.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                    notifications::show(t(T::AvActTitulo), &tf(T::AvActFalloInstalar, &[("v", &v)]));
                 }
             }
-            Event::UserEvent(Ev::Ui(EventoUi::Aviso { titulo, texto })) => avisos::mostrar(&titulo, &texto),
-            Event::UserEvent(Ev::Ui(EventoUi::Liberar(e))) => {
-                if let Some(a) = asistente.as_mut() {
-                    a.modelo.evento(e);
-                    a.refrescar();
+            Event::UserEvent(Ev::Ui(UiEvent::Notice { title, text })) => notifications::show(&title, &text),
+            Event::UserEvent(Ev::Ui(UiEvent::Release(e))) => {
+                if let Some(a) = wizard.as_mut() {
+                    a.model.event(e);
+                    a.refresh();
                 }
             }
-            Event::UserEvent(Ev::Bandeja(TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. })) => {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. })) => {
                 if let Some(p) = panel.as_mut() {
-                    p.aviso_icono(centro_de(&rect));
+                    p.icon_notice(center_of(&rect));
                 }
             }
-            Event::UserEvent(Ev::Bandeja(TrayIconEvent::Leave { .. })) => {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Leave { .. })) => {
                 if let Some(p) = panel.as_mut() {
-                    p.salio_icono();
+                    p.icon_left();
                 }
             }
-            Event::UserEvent(Ev::Bandeja(TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. })) => {
-                if let Some(p) = panel.as_mut() {
-                    p.ocultar();
-                }
-                if let Some(d) = &dueno_menu {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. })) => {
+                if let Some(d) = &menu_owner {
                     use tao::platform::windows::WindowExtWindows;
-                    mostrar_menu(&menu, d.hwnd());
+                    show_menu(&menu, d.hwnd());
                 }
             }
-            Event::UserEvent(Ev::Bandeja(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) => {
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) => {
                 if let Some(p) = panel.as_mut() {
-                    p.alternar(centro_de(&rect), &estado);
+                    p.toggle(center_of(&rect), &state);
                 }
             }
             Event::WindowEvent { window_id, event, .. } if panel.as_ref().is_some_and(|p| p.id() == window_id) => {
                 let p = panel.as_mut().expect("panel");
-                match p.evento(&event, &estado) {
-                    Some(Accion::Principal(accion @ (Principal::Pausar | Principal::Reanudar))) => {
-                        if pausado == (accion == Principal::Reanudar) {
-                            alternar_pausa(&mut pausado, &i_pausa);
-                        } else if accion == Principal::Reanudar {
-                            let _ = tx.send(Orden::Reanudar);
+                match p.event(&event, &state) {
+                    Some(Action::Primary(action @ (PrimaryAction::Pause | PrimaryAction::Resume))) => {
+                        if paused == (action == PrimaryAction::Resume) {
+                            toggle_pause(&mut paused, &i_pause);
+                        } else if action == PrimaryAction::Resume {
+                            let _ = tx.send(Command::Resume);
                         }
-                        p.refrescar(&estado);
+                        p.refresh(&state);
                     }
-                    Some(Accion::Principal(Principal::RevisarAhora)) => {
-                        pausado = false;
-                        i_pausa.set_text(t(T::MenuPausar));
-                        let _ = tx.send(Orden::CopiarAhora);
+                    Some(Action::Primary(PrimaryAction::CheckNow)) => {
+                        paused = false;
+                        i_pause.set_text(t(T::MenuPausar));
+                        let _ = tx.send(Command::CopyNow);
                     }
-                    Some(Accion::Principal(Principal::IniciarSesion)) => {
-                        p.ocultar();
-                        lanzar_login(&tx, &cancelar, pausado);
+                    Some(Action::Primary(PrimaryAction::SignIn)) => {
+                        launch_login(&tx, &cancel, paused, false);
                     }
-                    Some(Accion::AbrirCarpeta) => {
-                        p.ocultar();
-                        abrir_carpeta();
+                    Some(Action::AddAccount) => {
+                        launch_login(&tx, &cancel, paused, true);
                     }
-                    Some(Accion::Liberar) => {
-                        p.ocultar();
-                        abrir_asistente(&mut asistente, destino_ev, &liberar);
+                    Some(Action::SwitchAccount(email)) => {
+                        let mut c = Config::load().unwrap_or_default();
+                        c.add_account(&email);
+                        let _ = c.save();
+                        login_open = false;
+                        paused = false;
+                        i_pause.set_text(t(T::MenuPausar));
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Command::CopyNow);
+                        p.reload_accounts();
+                        p.refresh(&state);
+                    }
+                    Some(Action::Logout) => {
+                        let mut c = Config::load().unwrap_or_default();
+                        if let Some(id) = c.apple_id.clone() {
+                            config::clear_session_for(&id);
+                            c.remove_account(&id);
+                            let _ = c.save();
+                        }
+                        cancel.store(true, Ordering::SeqCst);
+                        if c.apple_id.is_some() {
+                            login_open = false;
+                            let _ = tx.send(Command::CopyNow);
+                        } else {
+                            // Stay signed out without auto-popping the login dialog.
+                            login_open = true;
+                            let _ = tx.send(Command::CopyNow);
+                        }
+                        p.reload_accounts();
+                        p.refresh(&state);
+                    }
+                    Some(Action::ChangeDest) => {
+                        if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
+                            let mut c = Config::load().unwrap_or_default();
+                            c.dest = Some(dir);
+                            let _ = c.save();
+                            cancel.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Command::CopyNow);
+                            p.reload_accounts();
+                            p.refresh(&state);
+                        }
+                    }
+                    Some(Action::SettingsChanged) => {
+                        let c = Config::load().unwrap_or_default();
+                        i_auto.set_checked(autostart::is_enabled());
+                        i_upd_auto.set_checked(c.auto_update);
+                        if c.auto_check && !paused {
+                            cancel.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Command::CopyNow);
+                        }
+                    }
+                    Some(Action::ScanAccount) => {
+                        paused = false;
+                        i_pause.set_text(t(T::MenuPausar));
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Command::ScanOnly);
+                    }
+                    Some(Action::OpenFolder) => {
+                        open_folder();
+                    }
+                    Some(Action::Release) => {
+                        open_wizard(&mut wizard, ev_target, &release);
+                    }
+                    Some(Action::ReleasePreset(preset)) => {
+                        open_wizard(&mut wizard, ev_target, &release);
+                        if let Some(a) = wizard.as_mut() {
+                            match preset {
+                                FreePreset::AllDownloaded => a.model.apply_preset(WizardMode::Days, 0, None, false),
+                                FreePreset::VideosOnly => a.model.apply_preset(WizardMode::Days, 0, None, true),
+                                FreePreset::DownloadedPeriods => {
+                                    let periods = Config::load().ok().and_then(|c| c.parsed_backup_periods().ok()).flatten();
+                                    a.model.apply_preset(WizardMode::Years, 0, periods, false);
+                                }
+                                FreePreset::Keep6Months => a.model.apply_preset(WizardMode::Days, 2, None, false),
+                                FreePreset::Keep1Year => a.model.apply_preset(WizardMode::Days, 3, None, false),
+                                FreePreset::CustomPeriods => a.model.apply_preset(WizardMode::Years, 0, None, false),
+                            }
+                            a.refresh();
+                        }
+                    }
+                    Some(Action::VerifyAll) => {
+                        let _ = tx.send(Command::Verify);
+                    }
+                    Some(Action::VerifyFolder) => {
+                        if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgVerificarCarpeta)).pick_folder() {
+                            let _ = tx.send(Command::VerifyIn(dir));
+                        }
+                    }
+                    Some(Action::RestoreSession(session)) => {
+                        let _ = tx.send(Command::ReleaseRestore(session));
                     }
                     None => {}
                 }
                 if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-                    p.refrescar(&estado);
+                    p.refresh(&state);
                 }
             }
-            Event::WindowEvent { window_id, event, .. } if asistente.as_ref().is_some_and(|a| a.id() == window_id) => {
-                let a = asistente.as_mut().expect("asistente");
-                if let Some(acc) = a.evento(&event) {
-                    atender(acc, a);
+            Event::WindowEvent { window_id, event, .. } if wizard.as_ref().is_some_and(|a| a.id() == window_id) => {
+                let a = wizard.as_mut().expect("wizard");
+                if let Some(act) = a.event(&event) {
+                    handle_wizard(act, a);
                 }
             }
-            Event::RedrawRequested(id) if asistente.as_ref().is_some_and(|a| a.id() == id) => {
-                if let Some(a) = asistente.as_mut() {
-                    a.refrescar();
+            Event::RedrawRequested(id) if wizard.as_ref().is_some_and(|a| a.id() == id) => {
+                if let Some(a) = wizard.as_mut() {
+                    a.refresh();
                 }
             }
             Event::RedrawRequested(id) if panel.as_ref().is_some_and(|p| p.id() == id) => {
                 if let Some(p) = panel.as_mut() {
-                    p.refrescar(&estado);
+                    p.refresh(&state);
                 }
             }
             _ => {}
         }
         if let Some(p) = panel.as_mut() {
-            p.vigilar_raton(&estado, tray.as_ref().and_then(|t| t.rect()).map(|r| Rect {
-                x0: r.position.x as i32,
-                y0: r.position.y as i32,
-                x1: r.position.x as i32 + r.size.width as i32,
-                y1: r.position.y as i32 + r.size.height as i32,
-            }));
-            if p.raton_pendiente() {
-                espera = espera.min(Duration::from_millis(50));
+            p.poll_mouse(
+                &state,
+                tray.as_ref().and_then(|t| t.rect()).map(|r| Rect {
+                    x0: r.position.x as i32,
+                    y0: r.position.y as i32,
+                    x1: r.position.x as i32 + r.size.width as i32,
+                    y1: r.position.y as i32 + r.size.height as i32,
+                }),
+            );
+            if p.mouse_pending() {
+                wait = wait.min(Duration::from_millis(50));
             }
-            // Con el panel abierto no se muestra el tooltip (se solaparían).
-            let quiero = if p.visible() { None } else { Some(tooltip.clone()) };
-            if quiero != tooltip_puesto {
+            let want = Some(tooltip.clone());
+            if want != set_tooltip {
                 if let Some(tr) = &tray {
-                    let _ = tr.set_tooltip(quiero.as_deref());
+                    let _ = tr.set_tooltip(want.as_deref());
                 }
-                tooltip_puesto = quiero;
+                set_tooltip = want;
             }
-            panel_abierto.store(p.visible() || asistente.as_ref().is_some_and(|a| a.visible()), Ordering::Relaxed);
-            p.muestrear();
-            if p.visible() {
-                let cada = p.intervalo(&estado);
-                if ultimo_refresco.elapsed() >= cada {
-                    ultimo_refresco = Instant::now();
-                    p.refrescar(&estado);
+            panel_open.store(p.is_visible() || wizard.as_ref().is_some_and(|a| a.is_visible()), Ordering::Relaxed);
+            p.sample();
+            if p.is_visible() {
+                let every = p.interval(&state);
+                if last_refresh.elapsed() >= every {
+                    last_refresh = Instant::now();
+                    p.refresh(&state);
                 }
-                espera = espera.min(cada);
+                wait = wait.min(every);
             }
         }
-        if let Some(a) = asistente.as_mut().filter(|a| a.visible()) {
-            if let Some(acc) = a.tick() {
-                atender(acc, a);
+        if let Some(a) = wizard.as_mut().filter(|a| a.is_visible()) {
+            if let Some(act) = a.tick() {
+                handle_wizard(act, a);
             }
-            let cada = a.intervalo();
-            if ultimo_asistente.elapsed() >= cada {
-                ultimo_asistente = Instant::now();
-                a.refrescar();
+            let every = a.interval();
+            if last_wizard.elapsed() >= every {
+                last_wizard = Instant::now();
+                a.refresh();
             }
-            espera = espera.min(cada);
+            wait = wait.min(every);
         }
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + espera);
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + wait);
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             let id = ev.id;
-            if id == *i_copiar.id() {
-                pausado = false;
-                i_pausa.set_text(t(T::MenuPausar));
-                let _ = tx.send(Orden::CopiarAhora);
-            } else if id == *i_pausa.id() {
-                alternar_pausa(&mut pausado, &i_pausa);
-            } else if id == *i_verificar.id() {
-                let _ = tx.send(Orden::Verificar);
-            } else if id == *i_liberar.id() {
+            if id == *i_show.id() {
                 if let Some(p) = panel.as_mut() {
-                    p.ocultar();
+                    p.show_window(&state);
                 }
-                abrir_asistente(&mut asistente, destino_ev, &liberar);
+            } else if id == *i_copy.id() {
+                paused = false;
+                i_pause.set_text(t(T::MenuPausar));
+                let _ = tx.send(Command::CopyNow);
+            } else if id == *i_pause.id() {
+                toggle_pause(&mut paused, &i_pause);
+            } else if id == *i_verify.id() {
+                let _ = tx.send(Command::Verify);
+            } else if id == *i_verify_dir.id() {
+                if let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgVerificarCarpeta)).pick_folder() {
+                    let _ = tx.send(Command::VerifyIn(dir));
+                }
+            } else if id == *i_release.id() {
+                if let Some(p) = panel.as_mut() {
+                    p.hide();
+                }
+                open_wizard(&mut wizard, ev_target, &release);
             } else if id == *i_login.id() {
-                lanzar_login(&tx, &cancelar, pausado);
-            } else if id == *i_abrir.id() {
-                abrir_carpeta();
-            } else if id == *i_destino.id() {
+                launch_login(&tx, &cancel, paused, false);
+            } else if id == *i_add_account.id() {
+                launch_login(&tx, &cancel, paused, true);
+            } else if id == *i_logout.id() {
+                let mut c = Config::load().unwrap_or_default();
+                if let Some(acc) = c.apple_id.clone() {
+                    config::clear_session_for(&acc);
+                    c.remove_account(&acc);
+                    let _ = c.save();
+                }
+                cancel.store(true, Ordering::SeqCst);
+                login_open = c.apple_id.is_none();
+                let _ = tx.send(Command::CopyNow);
+                if let Some(p) = panel.as_mut() {
+                    p.reload_accounts();
+                    p.refresh(&state);
+                }
+            } else if id == *i_open.id() {
+                open_folder();
+            } else if id == *i_dest.id() {
                 if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
-                    let mut c = Config::cargar().unwrap_or_default();
-                    c.destino = Some(p);
-                    let _ = c.guardar();
-                    cancelar.store(true, Ordering::SeqCst);
-                    let _ = tx.send(Orden::CopiarAhora);
+                    let mut c = Config::load().unwrap_or_default();
+                    c.dest = Some(p);
+                    let _ = c.save();
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Command::CopyNow);
                 }
             } else if id == *i_auto.id() {
-                let _ = autoarranque::fijar(i_auto.is_checked());
-            } else if id == *i_act_auto.id() {
-                let mut c = Config::cargar().unwrap_or_default();
-                c.actualizar_auto = i_act_auto.is_checked();
-                let _ = c.guardar();
-            } else if id == *i_buscar.id() {
-                match &pendiente {
-                    // Ya descargada y verificada: instalar (la copia, si la hay, se reanuda sola después)...
-                    Some(_) if instalando.is_some() => {}
-                    Some((_, paquete)) => {
-                        if hilo_actualizar::liberando(liberar.as_ref(), chrono::Utc::now().timestamp()) {
-                            // ...salvo mientras se borra en iCloud.
-                            avisos::mostrar(t(T::AvActTitulo), t(T::AvActLiberando));
+                let _ = autostart::set_enabled(i_auto.is_checked());
+            } else if id == *i_upd_auto.id() {
+                let mut c = Config::load().unwrap_or_default();
+                c.auto_update = i_upd_auto.is_checked();
+                let _ = c.save();
+            } else if id == *i_check.id() {
+                match &pending {
+                    // Already downloaded and verified: install (backup, if any, resumes on its own afterwards)...
+                    Some(_) if installing.is_some() => {}
+                    Some((_, package)) => {
+                        if update_thread::is_releasing(release.as_ref(), chrono::Utc::now().timestamp()) {
+                            // ...except while deleting in iCloud.
+                            notifications::show(t(T::AvActTitulo), t(T::AvActLiberando));
                         } else {
-                            instalar_ahora = Some(paquete.clone());
+                            install_now = Some(package.clone());
                         }
                     }
                     None => {
-                        let _ = tx_buscar.send(());
+                        let _ = tx_check.send(());
                     }
                 }
-            } else if id == *i_salir.id() {
-                cancelar.store(true, Ordering::SeqCst);
-                let _ = tx.send(Orden::Salir);
+            } else if id == *i_quit.id() {
+                cancel.store(true, Ordering::SeqCst);
+                let _ = tx.send(Command::Quit);
                 tray.take();
                 *control_flow = ControlFlow::Exit;
             }
         }
-        // Instalación automática: solo cuando no hay nada en marcha ni ventanas abiertas.
-        if instalar_ahora.is_none() && instalando.is_none() && !fallo_al_instalar && ultimo_chequeo_act.elapsed() >= Duration::from_secs(5) {
-            ultimo_chequeo_act = Instant::now();
-            if let Some((_, paquete)) = &pendiente {
-                if Config::cargar().map(|c| c.actualizar_auto).unwrap_or(true) {
-                    let momento = Momento {
-                        copiando: matches!(estado.fase, Fase::Listando { .. } | Fase::Copiando { .. } | Fase::Verificando { .. }),
-                        pausado,
-                        liberando: hilo_actualizar::liberando(liberar.as_ref(), chrono::Utc::now().timestamp()),
-                        ventana_abierta: HIJOS_ABIERTOS.load(Ordering::SeqCst) > 0
-                            || asistente.as_ref().is_some_and(|a| a.visible() || a.modelo.ocupado()),
+        // Automatic install: only when nothing is running and no windows are open.
+        if install_now.is_none() && installing.is_none() && !install_failed && last_upd_check.elapsed() >= Duration::from_secs(5) {
+            last_upd_check = Instant::now();
+            if let Some((_, package)) = &pending {
+                if Config::load().map(|c| c.auto_update).unwrap_or(true) {
+                    let moment = Moment {
+                        copying: matches!(state.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. }),
+                        paused,
+                        releasing: update_thread::is_releasing(release.as_ref(), chrono::Utc::now().timestamp()),
+                        window_open: OPEN_CHILDREN.load(Ordering::SeqCst) > 0
+                            || wizard.as_ref().is_some_and(|a| a.is_visible() || a.model.busy()),
                     };
-                    if momento_tranquilo(momento) {
-                        instalar_ahora = Some(paquete.clone());
+                    if quiet_moment(moment) {
+                        install_now = Some(package.clone());
                     }
                 }
             }
         }
-        if let Some(paquete) = instalar_ahora.take() {
-            // La copia se pausa (como al abrir el login) y la app NO se cierra: el instalador la cierra,
-            // reemplaza los archivos y la vuelve a abrir. Si falla, seguimos vivos, se reanuda y se avisa.
-            if !pausado {
-                let _ = tx.send(Orden::Pausar);
-                cancelar.store(true, Ordering::SeqCst);
+        if let Some(package) = install_now.take() {
+            // Backup is paused (just like when opening login) and the app does NOT exit: the installer
+            // closes it, replaces the files, and relaunches it. If it fails, we stay alive, resume, and notify.
+            if !paused {
+                let _ = tx.send(Command::Pause);
+                cancel.store(true, Ordering::SeqCst);
             }
-            match actualizar::aplicar(&paquete) {
-                Ok(mut hijo) => {
-                    instalando = Some(pausado);
-                    let proxy = proxy_instalador.clone();
+            match updater::apply(&package) {
+                Ok(mut child) => {
+                    installing = Some(paused);
+                    let proxy = proxy_installer.clone();
                     std::thread::spawn(move || {
-                        let codigo = hijo.wait().ok().and_then(|s| s.code());
-                        let _ = proxy.send_event(Ev::InstaladorTermino(codigo));
+                        let code = child.wait().ok().and_then(|s| s.code());
+                        let _ = proxy.send_event(Ev::InstallerFinished(code));
                     });
                 }
                 Err(e) => {
-                    if !pausado {
-                        let _ = tx.send(Orden::Reanudar);
+                    if !paused {
+                        let _ = tx.send(Command::Resume);
                     }
-                    fallo_al_instalar = true;
-                    avisos::mostrar(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &format!("{e:#}"))]));
+                    install_failed = true;
+                    notifications::show(t(T::AvActTitulo), &tf(T::AvActError, &[("e", &format!("{e:#}"))]));
                 }
             }
         }
-        if salir_tras_instalar {
-            cancelar.store(true, Ordering::SeqCst);
-            let _ = tx.send(Orden::Salir);
+        if quit_after_install {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = tx.send(Command::Quit);
             tray.take();
             *control_flow = ControlFlow::Exit;
         }

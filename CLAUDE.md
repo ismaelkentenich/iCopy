@@ -1,5 +1,5 @@
 # CLAUDE.md
 
-Las instrucciones para agentes de IA de este repo están en [AGENTS.md](AGENTS.md): léelo antes de
-cambiar nada. Lo esencial: nunca subas Apple IDs, sesiones, `config.json` ni `registro.db`, y nunca
-ejecutes `liberar`/`borrar` contra una cuenta real sin confirmación humana explícita.
+Instructions for AI agents in this repo are in [AGENTS.md](AGENTS.md): read it before changing
+anything. The essentials: never commit Apple IDs, sessions, `config.json`, or `registro.db`, and never
+run `liberar`/`borrar` against a real account without explicit human confirmation.

@@ -1,57 +1,58 @@
-# AGENTS.md — instrucciones para agentes de IA
+# AGENTS.md — instructions for AI agents
 
-Guía para agentes de programación (Claude Code, Codex, Copilot, Cursor…) que trabajen en este repo.
-El código, los comentarios, los mensajes de la interfaz y los de commit están **en español**: mantenlo así.
+Guide for coding agents (Claude Code, Codex, Copilot, Cursor…) working in this repo.
+Code, comments, UI strings, and commit messages are in **English** (or Spanish/English in `i18n.rs` where both languages are required).
 
-## Qué es
+## What this is
 
-iCopy (crate y binarios `icopia`): app de bandeja de Windows que copia todos los originales de iCloud
-Fotos a una carpeta local, los verifica y, solo con confirmación explícita, libera espacio en iCloud.
-Diseño completo: `docs/superpowers/specs/2026-11-07-icopia-design.md`. Visión general: `README.md`.
+iCopy (crate and binaries `icopia`): Windows tray app (and macOS menu bar app in beta) that copies
+all originals from iCloud Photos to a local folder, verifies them, and—only with explicit confirmation—frees
+up space in iCloud.
+Full design doc: `docs/superpowers/specs/2026-11-07-icopia-design.md`. Overview: `README.md`.
 
-## Estructura
+## Structure
 
 ```
-icopia/                 crate Rust (lib + 3 binarios)
+icopia/                 Rust crate (lib + 3 binaries)
   src/main.rs           CLI `icopia` (destino, login, diagnostico, copiar, estado, verificar, liberar, restaurar)
-  src/bin/icopia-bandeja/    app: main.rs elige windows.rs (bandeja: menú, panel, avisos) o macos.rs
-                             (barra de menús: estado en el menú, sin panel ni «liberar» todavía)
-  src/bin/icopia-login/      inicio de sesión: windows.rs (controles nativos) o macos.rs (webview con
-                             recursos/web/login.html; los textos los pone Rust desde i18n.rs)
-  src/plataforma.rs          nombres de ejecutables, abrir carpetas, instancia única (por sistema)
-  src/motor.rs          rondas: listar, descargar, verificar, renovar enlaces caducados
-  src/descarga.rs       HTTP (reqwest), .part, reanudación por Range
-  src/verificar.rs      tamaño + estructura de contenedor + SHA-256
-  src/registro.rs       SQLite (WAL) en <destino>\.icopia\registro.db
-  src/liberar.rs        plan de borrado, borrado por lotes (ritmo/esperas ante Apple), restaurar
-  src/criterio.rs       qué se libera: conservar N días (mín. 30) o años de captura
-  src/progreso_liberar.rs  avance del borrado en el registro (meta `liberar_progreso`) para la bandeja
-  src/i18n.rs           textos en español e inglés (todas las claves en los dos idiomas)
-  src/puente.rs         cliente del puente Python (JSON por líneas, stdin/stdout)
-  src/actualizar.rs     actualizaciones: elegir versión en GitHub Releases, firma ed25519, descargar, aplicar
-  src/bandeja/hilo_actualizar.rs  hilo que busca/descarga; decide si hay un liberar vivo
-  src/bandeja/          estado, panel (vista + dibujo GDI), asistente de liberar (modelo, dibujo,
-                        ventana; el trabajo lo hace hilo_liberar en el hilo del motor), icono, avisos
-  examples/             panel_demo, panel_social, asistente_demo, generar_icono (renders sin datos reales)
-  tests/                integración con iCloud falso (tests/datos/puente_falso.py + HTTP local)
-puente/                 puente Python sobre pyicloud_ipd (icloudpd, versión fija)
-  puente_icloud.py, tests/, build.ps1 (PyInstaller → dist/puente-icloud.exe)
-docs/social/            imágenes del README y su generador (generar.py)
-instalar.ps1            compila e instala en %LOCALAPPDATA%\Programs\icopia (desarrollo)
-empaquetar.ps1          genera dist\iCopy-Setup-X.Y.Z.exe con instalador\icopy.iss (Inno Setup 6)
-empaquetar-mac.sh       genera dist/iCopy.app, iCopy-X.Y.Z-macos-arm64.zip (actualizador) y .dmg;
-                        --firmar (Developer ID desde un .p12) y --notarizar (API de App Store Connect)
-puente/build-mac.sh     puente con PyInstaller, firmado con hardened runtime y prueba de humo
-instalador/macos/       Info.plist (plantilla) y permisos (entitlements) del puente
-instalador/             script de Inno Setup (por usuario, sin administrador)
-.github/workflows/      ci.yml (clippy + pruebas en cada push) y publicar.yml (etiqueta vX.Y.Z → release firmada)
-CHANGELOG.md            cambios por versión (Keep a Changelog, SemVer)
+  src/bin/icopia-bandeja/    app: main.rs picks windows.rs (tray: menu, panel, notifications) or macos.rs
+                             (menu bar: status in menu, no panel or "free up space" yet)
+  src/bin/icopia-login/      sign-in: windows.rs (native controls) or macos.rs (webview with
+                             recursos/web/login.html; Rust injects strings from i18n.rs)
+  src/plataforma.rs          executable names, opening folders, single-instance lock (per OS)
+  src/motor.rs          rounds: list, download, verify, renew expired links
+  src/descarga.rs       HTTP (reqwest), .part, Range resume
+  src/verificar.rs      size + container structure + SHA-256
+  src/registro.rs       SQLite (WAL) at <dest>\.icopia\registro.db
+  src/liberar.rs        deletion plan, batched deletion (rate-limiting/backoff for Apple), restore
+  src/criterio.rs       what gets freed: keep N days (min 30) or capture years
+  src/progreso_liberar.rs  deletion progress in registry (meta `liberar_progreso`) for the tray
+  src/i18n.rs           Spanish and English strings (all keys in both languages)
+  src/puente.rs         Python bridge client (JSON lines, stdin/stdout)
+  src/actualizar.rs     updates: pick version on GitHub Releases, ed25519 signature, download, apply
+  src/bandeja/hilo_actualizar.rs  thread that checks/downloads; checks if a deletion is active
+  src/bandeja/          state, panel (view + GDI drawing), free-up wizard (model, drawing,
+                        window; work runs in hilo_liberar on the engine thread), icon, notifications
+  examples/             panel_demo, panel_social, asistente_demo, generar_icono (renders without real data)
+  tests/                integration tests with fake iCloud (tests/datos/puente_falso.py + local HTTP)
+puente/                 Python bridge on top of pyicloud_ipd (icloudpd, pinned version)
+  icloud_bridge.py, tests/test_bridge.py, build.ps1 (PyInstaller → dist/puente-icloud.exe)
+docs/social/            README images and their generator (generar.py)
+instalar.ps1            builds and installs to %LOCALAPPDATA%\Programs\icopia (development)
+empaquetar.ps1          generates dist\iCopy-Setup-X.Y.Z.exe with instalador\icopy.iss (Inno Setup 6)
+empaquetar-mac.sh       generates dist/iCopy.app, iCopy-X.Y.Z-macos-arm64.zip (updater) and .dmg;
+                        --firmar (Developer ID from a .p12) and --notarizar (App Store Connect API)
+puente/build-mac.sh     bridge with PyInstaller, signed with hardened runtime and smoke test
+instalador/macos/       Info.plist (template) and bridge entitlements
+instalador/             Inno Setup script (per-user, no admin)
+.github/workflows/      ci.yml (clippy + tests on every push) and publicar.yml (tag vX.Y.Z → signed release)
+CHANGELOG.md            changes per version (Keep a Changelog, SemVer)
 ```
 
-## Comandos
+## Commands
 
 ```powershell
-# Preparar el puente (una vez)
+# Set up the bridge (once)
 py -3.11 -m venv puente\.venv
 puente\.venv\Scripts\pip install -r puente\requirements.txt
 
@@ -59,92 +60,95 @@ cargo build --manifest-path icopia\Cargo.toml
 cargo test  --manifest-path icopia\Cargo.toml
 cargo clippy --manifest-path icopia\Cargo.toml --all-targets
 puente\.venv\Scripts\python -m pytest puente\tests
-cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.5   # ver el panel sin bandeja
+cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.5   # preview panel without tray
 ```
 
-- Las pruebas no necesitan cuenta de Apple: usan un puente simulado y un servidor HTTP local.
-- Para probar la bandeja sin tocar la instalación real, usa una carpeta temporal en `ICOPIA_DIR`
-  (sustituye a `%APPDATA%\icopia`) y un puente falso.
-- **No ejecutes `instalar.ps1`** salvo que la persona lo pida: mata los procesos instalados y los reemplaza.
+- Tests do not need an Apple account: they use a mock bridge and a local HTTP server.
+- To test the tray without touching the real installation, set `ICOPIA_DIR` to a temporary folder
+  (replaces `%APPDATA%\icopia`) and use a fake bridge.
+- **Do not run `instalar.ps1`** unless the user asks: it kills installed processes and replaces them.
 
-## Reglas de seguridad (obligatorias)
+## Security rules (mandatory)
 
-1. **Nunca subas al repo** Apple IDs, correos, contraseñas, códigos 2FA, cookies o archivos de sesión,
-   `config.json`, `registro.db` (ni `*.db-wal`/`*.db-shm`), logs, `borrados.csv` ni fotos de nadie.
-   En pruebas usa datos inventados (`yo@ejemplo.com`).
-2. **Nunca ejecutes `icopia liberar`/`icopia restaurar`** ni "Liberar espacio en iCloud…" (ni los comandos `borrar`/`restaurar` del puente)
-   contra una cuenta real sin confirmación humana explícita en ese momento. Borra fotos de iCloud.
-3. No toques la configuración, la sesión ni la carpeta destino reales de la persona salvo que lo pida.
-4. No debilites las garantías: verificación antes de dar por bueno, re-verificación antes de borrar,
-   confirmación explícita (`BORRAR` o casilla + mantener pulsado), conservar al menos 30 días, nunca la Fototeca Compartida, nunca borrar del PC.
-   Cualquier cambio en `liberar.rs`, `criterio.rs`, `verificar.rs` o el borrado del puente necesita pruebas.
-5. Textos nuevos de la interfaz: en `i18n.rs`, en español **y** en inglés (la prueba lo exige). Para ver
-   el asistente sin bandeja: `cargo run --example asistente_demo -- salida.png 1.5 oscuro anios en`.
+1. **Never commit to the repo** Apple IDs, emails, passwords, 2FA codes, cookies or session files,
+   `config.json`, `registro.db` (nor `*.db-wal`/`*.db-shm`), logs, `borrados.csv`, or anyone's photos.
+   In tests, use dummy data (`yo@ejemplo.com`).
+2. **Never run `icopia liberar`/`icopia restaurar`** or "Free up iCloud space…" (nor the bridge's
+   `borrar`/`restaurar` commands) against a real account without explicit human confirmation at that
+   moment. It deletes photos from iCloud.
+3. Do not touch the user's real configuration, session, or destination folder unless asked.
+4. Do not weaken safety guarantees: verification before marking good, re-verification before deleting,
+   explicit confirmation (`BORRAR` or checkbox + hold), keep at least 30 days, never touch Shared Library,
+   never delete from the PC. Any change to `liberar.rs`, `criterio.rs`, `verificar.rs`, or bridge deletion
+   requires tests.
+5. New UI strings: in `i18n.rs`, in both Spanish **and** English (enforced by tests). To preview the
+   wizard without the tray: `cargo run --example asistente_demo -- salida.png 1.5 oscuro anios en`.
 
-## Dónde va el Apple ID de la persona
+## Where the user's Apple ID goes
 
-**No va en el repo ni en ningún archivo del código.** Se introduce en tiempo de ejecución:
+**It never goes in the repo or any code file.** It is entered at runtime:
 
-- en la ventana de inicio de sesión (`icopia-login.exe`, o menú *Iniciar sesión en iCloud…*), o
-- con `icopia login` en la terminal.
+- in the sign-in window (`icopia-login.exe`, or menu *Sign in to iCloud…*), or
+- via `icopia login` in the terminal.
 
-Se guarda en `%APPDATA%\icopia\config.json` (campo `apple_id`, junto a `destino`, `mantener_dias`,
-`concurrencia`, `intervalo_horas`). La sesión de iCloud (cookies) queda en `%APPDATA%\icopia\sesion\`.
-La contraseña **no se guarda** nunca.
+It is saved in `%APPDATA%\icopia\config.json` (`apple_id` field, alongside `destino`, `mantener_dias`,
+`concurrencia`, `intervalo_horas`). The iCloud session (cookies) is stored in `%APPDATA%\icopia\sesion\`.
+The password is **never** saved.
 
-Si estás instalando o configurando iCopy para alguien: **pregúntale su Apple ID** y deja que **escriba
-él mismo la contraseña y el código de 6 dígitos** que aparece en su iPhone. No pidas ni manejes la
-contraseña ni el código, no los pongas en scripts, variables de entorno ni en el historial de la terminal.
-Si su cuenta tiene Protección avanzada de datos, debe activar en el iPhone "Acceder a datos de iCloud en la web".
+If you are installing or setting up iCopy for someone: **ask for their Apple ID** and let them **enter
+the password and the 6-digit code** shown on their iPhone themselves. Do not ask for or handle the
+password or code, and never put them in scripts, environment variables, or terminal history.
+If their account has Advanced Data Protection enabled, they must enable "Access iCloud Data on the Web"
+on their iPhone.
 
-## Publicar una versión
+## Releasing a version
 
-La versión vive **solo** en `icopia/Cargo.toml`. Para publicar `X.Y.Z`:
+The version lives **only** in `icopia/Cargo.toml`. To release `X.Y.Z`:
 
-1. Sube `version` en `icopia/Cargo.toml`; mueve lo de *Sin publicar* a una sección `## [X.Y.Z] - fecha`
-   del `CHANGELOG.md` (la publicación falla si no existe).
-2. `cargo clippy --all-targets -- -D warnings`, `cargo test` y `pytest puente\tests` en verde.
-3. Commit, etiqueta `vX.Y.Z` (con `-` en el nombre, p. ej. `v0.3.0-rc.1`, sale como *pre-release* y
-   las instalaciones **no** la reciben) y `git push origin vX.Y.Z`. Publicar es público e irreversible
-   para quien ya actualizó: **pide confirmación a la persona** antes de empujar la etiqueta.
-4. `publicar.yml` prueba, empaqueta, firma (secreto `ICOPY_CLAVE_FIRMA`) y crea la release con el
-   `.exe` y su `.sig`. Las instalaciones se actualizan solas leyendo `releases/latest`.
+1. Bump `version` in `icopia/Cargo.toml`; move items from *Unreleased* into a `## [X.Y.Z] - date`
+   section in `CHANGELOG.md` (the release workflow fails if it doesn't exist).
+2. `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `pytest puente\tests` passing.
+3. Commit, tag `vX.Y.Z` (with `-` in the name, e.g. `v0.3.0-rc.1`, it is published as a *pre-release* and
+   existing installations will **not** receive it), and `git push origin vX.Y.Z`. Publishing is public and
+   irreversible for anyone who already updated: **ask the user for confirmation** before pushing the tag.
+4. `publicar.yml` runs tests, packages, signs (secret `ICOPY_CLAVE_FIRMA`), and creates the release with
+   the `.exe` and its `.sig` / `.sig2`. Installations self-update by reading `releases/latest`.
 
-**La clave privada de firma** (`%USERPROFILE%\.icopy\clave-firma-actualizaciones.txt`, y el secreto de
-GitHub) **nunca** va al repo, a logs, a variables de entorno persistentes ni a la salida de comandos. La
-pública está en `icopia/recursos/clave_actualizaciones.pub`; si cambia, las instalaciones existentes dejan
-de aceptar actualizaciones. Las compilaciones desde `target\` no se actualizan solas
-(`ICOPIA_URL_ACTUALIZACIONES` apunta a un servidor de pruebas).
+**The private signing key** (`%USERPROFILE%\.icopy\clave-firma-actualizaciones.txt`, and the GitHub secret)
+**never** goes into the repo, logs, persistent environment variables, or command output. The public key
+is in `icopia/recursos/clave_actualizaciones.pub`; if it changes, existing installations stop accepting
+updates. Builds from `target\` do not self-update (`ICOPIA_URL_ACTUALIZACIONES` points to a test server).
 
-La CI usa el Rust *stable* actual, que puede ser más nuevo que el local: si falla `clippy` por un lint
-nuevo, corrígelo (también con `cargo +<versión> clippy`). Las pruebas de integración ven el idioma real del
-sistema: no compares textos de la interfaz en un solo idioma.
+CI uses current Rust *stable*, which may be newer than local: if `clippy` fails on a new lint, fix it
+(you can also check with `cargo +<version> clippy`). Integration tests see the real system language:
+do not assert UI text in only one language.
 
 ## macOS
 
-- Se programa en Windows y se compila y prueba en el Mac mini por SSH (`~/Projects/iCopy`, rama de
-  trabajo con `git pull`). En los comandos SSH: `export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"`.
-  El clippy del Mac (Rust estable reciente) es más estricto: prueba también `cargo +1.98.0 clippy` en Windows.
-- Las rutas relativas se guardan en el registro **siempre con `\`**; para tocar el disco usa
-  `layout::en_disco(destino, rel)`. Nunca `destino.join(rel)`.
-- Probar apps gráficas desde SSH: `.app` → `open -n --env VAR=… ruta/iCopy.app`; binario suelto → un
-  LaunchAgent temporal en `/tmp` con `EnvironmentVariables`, `launchctl bootstrap gui/$(id -u) <plist>`
-  y `launchctl bootout` al terminar. Siempre con `ICOPIA_DIR` de prueba y el puente falso.
-- Firma: equipo Apple **YYNWA2QYGF**. El certificado Developer ID, su clave, el `.p12` y la clave `.p8`
-  de notarización están en el Mac en `~/icopia-firma/` (no copiarlos a ningún otro sitio). Para firmar
-  en local: `ICOPY_MAC_P12=… ICOPY_MAC_P12_PASS=… ./empaquetar-mac.sh --firmar`.
-  **Nunca** toques la lista de llaveros del usuario a mano (`security list-keychains -s`); el script la
-  restaura sola.
-- Actualizaciones en Mac: `actualizar::macos` sustituye el bundle tras comprobar la firma v2, la firma de
-  Apple y el Team ID; deja la anterior en `.iCopy-vieja.app` (se borra al arrancar) y se relanza.
+- Development happens on Windows and is built/tested on the Mac mini over SSH (`~/Projects/iCopy`,
+  working branch with `git pull`). In SSH commands: `export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"`.
+  Clippy on the Mac (recent Rust stable) is stricter: also test `cargo +1.98.0 clippy` on Windows.
+- Relative paths are **always stored with `\`** in the registry; to touch disk, use
+  `layout::en_disco(destino, rel)`. Never `destino.join(rel)`.
+- Testing GUI apps over SSH: `.app` → `open -n --env VAR=… path/iCopy.app`; standalone binary → a
+  temporary LaunchAgent in `/tmp` with `EnvironmentVariables`, `launchctl bootstrap gui/$(id -u) <plist>`,
+  and `launchctl bootout` when done. Always use a test `ICOPIA_DIR` and the mock bridge.
+- Signing: Apple Team ID **YYNWA2QYGF**. The Developer ID certificate, its key, the `.p12`, and the
+  `.p8` notarization key are on the Mac in `~/icopia-firma/` (do not copy them anywhere else). To sign
+  locally: `ICOPY_MAC_P12=… ICOPY_MAC_P12_PASS=… ./empaquetar-mac.sh --firmar`.
+  **Never** edit the user's keychain search list manually (`security list-keychains -s`); the script
+  restores it automatically.
+- Updates on Mac: `actualizar::macos` replaces the bundle after verifying the v2 signature, Apple's
+  signature, and the Team ID; it leaves the previous version in `.iCopy-vieja.app` (deleted on startup)
+  and relaunches.
 
-## Ramas y etiquetas
+## Branches and tags
 
-Ninguna rama se llama como una etiqueta (`vX.Y.Z`): Git no sabría qué empujar.
+No branch may share a name with a tag (`vX.Y.Z`): Git wouldn't know which ref to push.
 
 ## Commits
 
-- Mensajes en español, cortos y en imperativo o descriptivos (mira `git log`).
-- Usa **tu propia identidad de git**. Si no quieres exponer tu correo, usa el *noreply* de GitHub
-  (`<id>+<usuario>@users.noreply.github.com`). Nunca hagas commits con la identidad de otra persona.
-- Antes de cada commit, revisa el diff buscando datos personales (correos, rutas con nombres, Apple IDs).
+- Short, imperative or descriptive commit messages (see `git log`).
+- Use **your own git identity**. If you don't want to expose your email, use GitHub's *noreply*
+  (`<id>+<user>@users.noreply.github.com`). Never commit with someone else's identity.
+- Before each commit, review the diff for personal data (emails, paths with usernames, Apple IDs).
