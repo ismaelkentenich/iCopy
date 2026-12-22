@@ -30,18 +30,21 @@ pub struct PendingPlan {
 
 /// How often progress is refreshed while waiting for confirmation.
 pub const HEARTBEAT: Duration = Duration::from_secs(20);
-/// An unconfirmed plan expires (iCloud or disk may have changed).
-pub const PLAN_EXPIRY: Duration = Duration::from_secs(30 * 60);
 
 impl PendingPlan {
-    /// Refreshes progress; `false` if the plan expired (and discards it).
-    pub fn heartbeat(&self) -> bool {
-        if self.since.elapsed() >= PLAN_EXPIRY {
-            let _ = self.registry.lock().unwrap().delete_meta(release_progress::KEY);
-            return false;
-        }
+    pub fn expired(&self, expiry: Duration) -> bool {
+        self.since.elapsed() >= expiry
+    }
+
+    pub fn heartbeat(&self) {
         release_progress::heartbeat(&self.registry);
-        true
+    }
+
+    /// Discards a plan that was not confirmed in time and tells the wizard.
+    pub fn expire(self, emit: &(dyn Fn(UiEvent) + Sync)) {
+        logger::write(&self.dest.join(".icopia"), "RELEASE plan expired without confirmation; nothing deleted");
+        self.discard();
+        emit_release(emit, ReleaseEvent::PlanExpired);
     }
 
     pub fn discard(self) {
@@ -184,6 +187,14 @@ pub fn review(
     }
     emit_release(emit, ReleaseEvent::Plan(summary));
     (!plan.ready.is_empty()).then(|| PendingPlan { dest, registry, source, plan, since: Instant::now() })
+}
+
+/// Confirmation received without a plan (it had already expired): never leave the wizard waiting.
+pub fn no_plan(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync)) {
+    if let Some(d) = cfg.account_dest().filter(|d| d.is_dir()) {
+        logger::write(&d.join(".icopia"), "RELEASE confirmed without a valid plan; nothing deleted");
+    }
+    emit_release(emit, ReleaseEvent::PlanExpired);
 }
 
 /// Deletes the confirmed plan. `control` allows pausing or cancelling from the UI.

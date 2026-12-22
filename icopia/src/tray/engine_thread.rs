@@ -35,6 +35,7 @@ pub enum Command {
     Resume,
     Verify,
     VerifyPeriods,
+    ResetAndVerify,
     /// Read-only verification against a custom folder (e.g. an external HD where copies were moved).
     VerifyIn(std::path::PathBuf),
     Quit,
@@ -217,16 +218,21 @@ fn event_loop(
                 plan = release_thread::review(&load_config(), cancel, open_source, emit, &c);
                 if plan.is_some() {
                     normal_wait.get_or_insert(wait);
-                    wait = Some(release_thread::HEARTBEAT);
+                    wait = Some(release_thread::HEARTBEAT.min(control.policy.plan_expiry));
                 }
                 continue;
             }
             Some(Command::ReleaseExecute) => {
-                if let Some(p) = plan.take() {
-                    control.pause.store(false, Ordering::SeqCst);
-                    control.cancel.store(false, Ordering::SeqCst);
-                    release_thread::execute(p, control, emit);
-                    emit_summary(&load_config(), Phase::Idle, emit);
+                match plan.take() {
+                    // The heartbeat may not have run yet: never delete with an expired plan.
+                    Some(p) if p.expired(control.policy.plan_expiry) => p.expire(emit),
+                    Some(p) => {
+                        control.pause.store(false, Ordering::SeqCst);
+                        control.cancel.store(false, Ordering::SeqCst);
+                        release_thread::execute(p, control, emit);
+                        emit_summary(&load_config(), Phase::Idle, emit);
+                    }
+                    None => release_thread::no_plan(&load_config(), emit),
                 }
                 wait = normal_wait.take().unwrap_or(wait);
                 continue;
@@ -245,9 +251,11 @@ fn event_loop(
             }
             // Waiting for confirmation: no rounds; refresh progress (or expire the plan).
             None if plan.is_some() => {
-                if !plan.as_ref().is_some_and(|p| p.heartbeat()) {
-                    plan = None;
+                if let Some(p) = plan.take_if(|p| p.expired(control.policy.plan_expiry)) {
+                    p.expire(emit);
                     wait = normal_wait.take().unwrap_or(wait);
+                } else if let Some(p) = &plan {
+                    p.heartbeat();
                 }
                 continue;
             }
@@ -277,6 +285,14 @@ fn event_loop(
             Some(Command::VerifyPeriods) => {
                 match begin_cancellable(&rx, cancel, &mut deferred) {
                     Gate::Go => verify_scoped(&load_config(), cancel, emit, true),
+                    Gate::Skip => {}
+                    Gate::Disconnected => return,
+                }
+                continue;
+            }
+            Some(Command::ResetAndVerify) => {
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => reset_and_verify(&load_config(), cancel, emit),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
                 }
@@ -317,6 +333,7 @@ fn event_loop(
                     }
                     Ok(Command::Verify) => verify(&load_config(), cancel, emit),
                     Ok(Command::VerifyPeriods) => verify_scoped(&load_config(), cancel, emit, true),
+                    Ok(Command::ResetAndVerify) => reset_and_verify(&load_config(), cancel, emit),
                     Ok(Command::VerifyIn(folder)) => {
                         verify_in_folder(&load_config(), &folder, cancel, emit)
                     }
@@ -765,6 +782,20 @@ fn one_round(
 }
 
 fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    verify_scoped(cfg, cancel, emit, false);
+}
+
+fn reset_and_verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    if let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) {
+        let data_dir = dest.join(".icopia");
+        if let Ok(Some(_lock)) = lock::try_acquire(&data_dir) {
+            if let Ok(mut reg) = open_registry(&dest) {
+                let _ = reg.save_meta("ultima_verificacion", "");
+                let _ = reg.save_meta("last_stage_summary", "");
+                logger::write(&data_dir, "INFO verification cache/history cleared; starting full revalidation");
+            }
+        }
+    }
     verify_scoped(cfg, cancel, emit, false);
 }
 

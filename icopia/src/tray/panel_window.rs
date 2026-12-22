@@ -82,6 +82,8 @@ pub enum Action {
     RestoreSession(String),
     /// Run a full local verification of all copied files.
     VerifyAll,
+    /// Clear verification history/cache and re-verify all downloaded copies.
+    ResetAndVerify,
     /// Pick a custom folder (e.g. external HD) and verify copies there (read-only).
     VerifyFolder,
     /// Add a new iCloud account (opens login window with empty Apple ID).
@@ -116,7 +118,7 @@ fn load_accounts_view() -> AccountsView {
 
 fn active_log_path(source: LogSource) -> Option<PathBuf> {
     match source {
-        LogSource::Summary => None,
+        LogSource::Metrics | LogSource::Summary => None,
         LogSource::App => {
             let cfg = Config::load().ok()?;
             let data_dir = cfg.account_dest()?.join(".icopia");
@@ -131,7 +133,7 @@ fn active_log_path(source: LogSource) -> Option<PathBuf> {
 
 fn active_logs_dir(source: LogSource) -> PathBuf {
     match source {
-        LogSource::App | LogSource::Summary => Config::load()
+        LogSource::App | LogSource::Metrics | LogSource::Summary => Config::load()
             .ok()
             .and_then(|c| c.account_dest())
             .map(|d| d.join(".icopia").join("logs"))
@@ -141,12 +143,45 @@ fn active_logs_dir(source: LogSource) -> PathBuf {
     }
 }
 
+fn library_metrics() -> anyhow::Result<Vec<String>> {
+    use crate::i18n::{t, tf, T};
+    let cfg = Config::load()?;
+    let empty = || vec![t(T::MetricsEmpty).to_owned()];
+    let Some(dest) = cfg.account_dest() else { return Ok(empty()) };
+    let db = dest.join(".icopia").join("registro.db");
+    if !db.is_file() { return Ok(empty()); }
+    let reg = crate::registry::Registry::open_readonly(&db)?;
+    let Some(mark) = reg.list_mark()? else { return Ok(empty()) };
+    let scope = cfg.parsed_backup_periods().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let summary = reg.summary()?;
+    let months = reg.available_periods()?;
+    let selected = months.iter().filter(|m| scope.as_ref().is_none_or(|s| s.contains(&(m.year, m.month))));
+    let (total, pending) = selected.fold((0, 0), |(a,b), m| (a + m.total,b + m.pending));
+    let date = chrono::DateTime::from_timestamp(mark, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+    let library: u64 = months.iter().map(|m| m.total).sum();
+    let mut lines = vec![
+        tf(T::MetricsInventory, &[("date", &date), ("n", &library)]),
+        tf(T::MetricsLocal, &[("saved", &summary.complete_assets), ("deleted", &summary.deleted_icloud)]),
+        String::new(), t(T::MetricsScope).into(),
+        tf(T::MetricsCounts, &[("total", &total), ("saved", &(total - pending)), ("pending", &pending)]),
+        String::new(), t(T::MetricsMonths).into(),
+    ];
+    for m in months {
+        let marker = if scope.as_ref().is_none_or(|s| s.contains(&(m.year, m.month))) { "*" } else { " " };
+        lines.push(format!("{marker} {:04}-{:02}   {}", m.year, m.month, tf(T::MetricsCounts, &[("total", &m.total), ("saved", &(m.total-m.pending)), ("pending", &m.pending)])));
+    }
+    Ok(lines)
+}
+
 fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported: bool) -> LogsView {
     let path = active_log_path(source);
     let mut lines = path
         .as_deref()
         .map(|p| logger::read_tail(p, MAX_LOG_LINES))
         .unwrap_or_default();
+    if source == LogSource::Metrics {
+        lines = library_metrics().unwrap_or_else(|e| vec![e.to_string()]);
+    }
     if source == LogSource::Summary {
         lines = Config::load().ok().and_then(|c| c.account_dest())
             .and_then(|d| crate::registry::Registry::open_readonly(&d.join(".icopia").join("registro.db")).ok())
@@ -631,7 +666,7 @@ impl Panel {
         let visible = panel_gdi::logs_visible_lines(self.logical_h);
         let mut next = load_logs_view(self.logs.source, self.logs.scroll, copied, exported);
         let max_scroll = next.lines.len().saturating_sub(visible);
-        next.scroll = next.scroll.min(max_scroll);
+        next.scroll = if next.source == LogSource::Metrics && self.logs.lines != next.lines { max_scroll } else { next.scroll.min(max_scroll) };
         self.logs = next;
     }
 
@@ -1731,6 +1766,7 @@ impl Panel {
                     }
                     Hit::FreeOpenWizard => return Some(Action::Release),
                     Hit::FreeVerifyAll => return Some(Action::VerifyAll),
+                    Hit::FreeResetAndVerify => return Some(Action::ResetAndVerify),
                     Hit::FreeVerifyFolder => return Some(Action::VerifyFolder),
                     Hit::FreeViewDeleted => {
                         if let Some(dest) = Config::load().ok().and_then(|c| c.account_dest()) {

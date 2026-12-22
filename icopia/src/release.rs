@@ -65,6 +65,8 @@ pub struct Policy {
     /// Extra passes for items returning "retry", and pause before each pass.
     pub retry_passes: u32,
     pub retry_pause: Duration,
+    /// An unconfirmed plan expires after this long (iCloud or disk may have changed).
+    pub plan_expiry: Duration,
 }
 
 impl Default for Policy {
@@ -77,6 +79,7 @@ impl Default for Policy {
             max_waits: 10,
             retry_passes: 3,
             retry_pause: Duration::from_secs(20),
+            plan_expiry: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -92,6 +95,7 @@ impl Policy {
             max_waits: 3,
             retry_passes: 2,
             retry_pause: Duration::from_millis(1),
+            plan_expiry: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -267,16 +271,33 @@ pub fn execute_with(
         first = false;
         let batch: Vec<usize> = (0..BATCH_SIZE).map_while(|_| queue.pop_front()).collect();
         let ids: Vec<String> = batch.iter().map(|&i| ready[i].asset_id.clone()).collect();
-        let r = match source.delete(&ids) {
+        crate::logger::write(&dest.join(".icopia"), &format!("RELEASE {session}: requesting batch of {} items; {done} processed", ids.len()));
+        // The bridge can wait for Apple longer than the panel's stale-progress timeout.
+        // Only the calling thread sends the request; the companion updates liveness.
+        let response = std::thread::scope(|scope| {
+            let (finished, signal) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    signal.recv_timeout(Duration::from_secs(15))
+                {
+                    crate::release_progress::heartbeat(registry);
+                }
+            });
+            let response = source.delete(&ids);
+            drop(finished);
+            response
+        });
+        let r = match response {
             Ok(r) => r,
             Err(e) if is_limit(&e) => crate::source::DeleteResult { deleted: vec![], failed: ids.iter().map(|i| (i.clone(), APPLE_LIMIT.into())).collect() },
             Err(e) => {
-                let e = anyhow!("deleting in iCloud: {e}");
+                let e = anyhow!("No confirmation for the current iCloud batch ({} items): {e}", ids.len());
                 tracker.fail(&format!("{e:#}"));
                 return Err(e);
             }
         };
         let when = chrono::Local::now().to_rfc3339();
+        crate::logger::write(&dest.join(".icopia"), &format!("RELEASE {session}: batch response: {} confirmed, {} other results", r.deleted.len(), r.failed.len()));
         // Already deleted in iCloud: record as much as possible and a logging failure does not stop the rest.
         for id in &r.deleted {
             let Some(&i) = batch.iter().find(|&&i| &ready[i].asset_id == id) else { continue };

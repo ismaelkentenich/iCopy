@@ -313,8 +313,8 @@ impl Ui {
         let title_px = self.scale(20) as u32;
         let mut normal = nwg::Font::default();
         let mut title = nwg::Font::default();
-        let _ = nwg::Font::builder().family("Segoe UI").size_absolute(normal_px).build(&mut normal);
-        let _ = nwg::Font::builder().family("Segoe UI Semibold").size_absolute(title_px).weight(600).build(&mut title);
+        let _ = nwg::Font::builder().family(icopia::ui_font::family()).size_absolute(normal_px).build(&mut normal);
+        let _ = nwg::Font::builder().family(icopia::ui_font::family()).size_absolute(title_px).weight(600).build(&mut title);
         self.title.set_font(&title);
         for l in [&self.subtitle, &self.l_id, &self.l_pw, &self.l_code, &self.status] {
             l.set_font(&normal);

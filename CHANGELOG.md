@@ -5,6 +5,19 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Redesigned window: white cards on a soft background, a green highlight card per tab, a gauge with how much
+  of your library is on this PC, and a chart of your library by year (saved vs. only in iCloud).
+- New typeface: Inter, embedded in the app (nothing is installed on your PC).
+- Rewritten texts in Spanish, English, and Portuguese: shorter, friendlier, and free of technical terms.
+  "Your photos are safe" is only shown when every file is copied and verified.
+- The app is now fully translated into Portuguese; many texts used to appear in Spanish or English.
+- The window repaints faster, so scrolling and progress updates use less CPU.
+
+### Fixed
+- Free up iCloud space: if the review expires (30 minutes without confirming), the wizard now says so and
+  asks you to review again. Previously it still let you confirm and stayed on "Running" without deleting anything.
+
 ## [0.3.0] - 2026-11-10
 
 ### Added

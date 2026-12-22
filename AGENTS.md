@@ -33,7 +33,7 @@ icopia/                 Rust crate (lib + 3 binaries)
   src/bandeja/hilo_actualizar.rs  thread that checks/downloads; checks if a deletion is active
   src/bandeja/          state, panel (view + GDI drawing), free-up wizard (model, drawing,
                         window; work runs in hilo_liberar on the engine thread), icon, notifications
-  examples/             panel_demo, panel_social, asistente_demo, generar_icono (renders without real data)
+  examples/             panel_demo, window_demo, panel_social, asistente_demo, generar_icono (renders without real data)
   tests/                integration tests with fake iCloud (tests/datos/puente_falso.py + local HTTP)
 puente/                 Python bridge on top of pyicloud_ipd (icloudpd, pinned version)
   icloud_bridge.py, tests/test_bridge.py, build.ps1 (PyInstaller → dist/puente-icloud.exe)

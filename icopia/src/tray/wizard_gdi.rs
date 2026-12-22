@@ -6,7 +6,7 @@ use crate::tray::panel::{bytes_dec, release_view, ReleaseTone, ReleaseView};
 use crate::tray::panel_gdi::{text, text_width, wrapped_text, Align, Canvas, Font, Palette, Rgb, DARK, LIGHT};
 use crate::tray::wizard::{
     preset_text, Control, HoldButton, Mode, PeriodAction, Rect, RestoreState, ReviewState, Step, Wizard, CONTENT_Y,
-    FOOTER_Y, M, WIDTH,
+    M, WIDTH,
 };
 
 /// Glyphs from "Segoe MDL2 Assets".
@@ -49,11 +49,9 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
     let usable_w = (WIDTH - 2 * M) as f32 * scale;
     let x0 = e(M);
 
-    // Background, header divider under steps, and footer.
+    // Background and header divider under steps.
     l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
     l.box_fill(0.0, e(98), w, scale.round().max(1.0), 0.0, p.line, 1.0);
-    l.box_fill(0.0, e(FOOTER_Y), w, h - e(FOOTER_Y), 0.0, p.footer, 1.0);
-    l.box_fill(0.0, e(FOOTER_Y), w, scale.round().max(1.0), 0.0, p.line, 1.0);
 
     // Top 5-step progress indicator with connecting lines and clickable hover pill.
     let step_font = |step: Step| if step == a.step { &f.semi_sm } else { &f.sm };
@@ -104,7 +102,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
         let (x, y, ww, hh) = er(*r);
         let radius = match c {
             Control::Preset(_) | Control::TargetPreset(_) | Control::MediaFilter(_) => hh / 2.0,
-            Control::Hold | Control::Understood => e(8),
+            Control::Hold | Control::Understood => e(12),
             Control::Primary
             | Control::Secondary
             | Control::ViewList
@@ -112,7 +110,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             | Control::HideToTray
             | Control::ViewDeleted
             | Control::Restore
-            | Control::OpenIcloudPhotos => e(5),
+            | Control::OpenIcloudPhotos => hh / 2.0,
             _ => e(6),
         };
         let (g, s) = (e(2).round().max(2.0), e(2).round().max(2.0));
@@ -121,12 +119,12 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
     }
 
     let card = |l: &mut Canvas, y: i32, height: i32| {
-        l.box_fill(x0, e(y), usable_w, e(height), e(8), p.card_border, 1.0);
-        l.box_fill(x0 + 1.0, e(y) + 1.0, usable_w - 2.0, e(height) - 2.0, e(7), p.card, 1.0);
+        l.box_fill(x0, e(y), usable_w, e(height), e(14), p.card_border, 1.0);
+        l.box_fill(x0 + 1.0, e(y) + 1.0, usable_w - 2.0, e(height) - 2.0, e(13), p.card, 1.0);
     };
     let card_striped = |l: &mut Canvas, y: i32, height: i32, stripe: Rgb| {
         card(l, y, height);
-        l.box_fill(x0 + 1.0, e(y + 8), e(4), e(height - 16), e(2), stripe, 1.0);
+        l.box_fill(x0 + 1.0, e(y + 16), e(4), e(height - 32), e(2), stripe, 1.0);
     };
     let bar_in = |l: &mut Canvas, bx: f32, bw: f32, y: i32, fraction: Option<f64>, color: Rgb| {
         let height = e(8);
@@ -182,18 +180,18 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 };
                 let inset = if active { 1.5 * scale.max(1.0) } else { 1.0 };
                 let bg = if !active && hovered { p.btn_hover } else { p.card };
-                l.box_fill(x0 - e(8), e(y_top), usable_w + e(16), e(h_card), e(8), border, if active { 1.0 } else { 0.85 });
+                l.box_fill(x0 - e(8), e(y_top), usable_w + e(16), e(h_card), e(14), border, if active { 1.0 } else { 0.85 });
                 l.box_fill(
                     x0 - e(8) + inset,
                     e(y_top) + inset,
                     usable_w + e(16) - 2.0 * inset,
                     e(h_card) - 2.0 * inset,
-                    e(7),
+                    e(13),
                     bg,
                     if active { 1.0 } else { 0.82 },
                 );
                 if active {
-                    l.box_fill(x0 - e(8) + 1.0, e(y_top + 8), e(4), e(h_card - 16), e(2), stripe_col, 1.0);
+                    l.box_fill(x0 - e(8) + 1.0, e(y_top + 14), e(4), e(h_card - 28), e(2), stripe_col, 1.0);
                 }
             };
             mode_card(
@@ -251,7 +249,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                     card(l, 226, 20 + 26 * summary_rows.len() as i32);
                 }
             }
-            ReviewState::Error(_) => {
+            ReviewState::Expired | ReviewState::Error(_) => {
                 card_striped(l, 122, 148, p.orange);
             }
         },
@@ -269,8 +267,8 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 p.card_border
             };
             let u_bg = if u_hov && !a.understood { p.btn_hover } else { p.card };
-            l.box_fill(x0, e(322), usable_w, e(54), e(8), u_border, 1.0);
-            l.box_fill(x0 + 1.5, e(322) + 1.5, usable_w - 3.0, e(54) - 3.0, e(7), u_bg, 1.0);
+            l.box_fill(x0, e(322), usable_w, e(54), e(12), u_border, 1.0);
+            l.box_fill(x0 + 1.5, e(322) + 1.5, usable_w - 3.0, e(54) - 3.0, e(11), u_bg, 1.0);
             if a.understood {
                 l.box_fill(x0 + 1.5, e(330), e(4), e(38), e(2), p.green, 1.0);
             }
@@ -279,19 +277,19 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             let active = a.enabled(Control::Hold);
             let (x, y, ww, hh) = er(r);
             if active {
-                l.box_fill(x, y, ww, hh, e(8), RED_BTN, 1.0);
+                l.box_fill(x, y, ww, hh, e(12), RED_BTN, 1.0);
                 let prog = a.hold.progress(t_sec) as f32;
                 if prog > 0.0 {
-                    let width = (ww * prog).max(e(8));
-                    l.box_fill(x, y, width.min(e(16)), hh, e(8), RED_FILL, 1.0);
-                    if width > e(8) {
-                        let end = if prog >= 1.0 { ww - e(8) } else { width - e(8) };
-                        l.box_fill(x + e(8), y, end, hh, if prog >= 1.0 { e(8) } else { 0.0 }, RED_FILL, 1.0);
+                    let width = (ww * prog).max(e(12));
+                    l.box_fill(x, y, width.min(e(24)), hh, e(12), RED_FILL, 1.0);
+                    if width > e(12) {
+                        let end = if prog >= 1.0 { ww - e(12) } else { width - e(12) };
+                        l.box_fill(x + e(12), y, end, hh, if prog >= 1.0 { e(12) } else { 0.0 }, RED_FILL, 1.0);
                     }
                 }
             } else {
-                l.box_fill(x, y, ww, hh, e(8), p.btn_border, 1.0);
-                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(7), p.btn, 1.0);
+                l.box_fill(x, y, ww, hh, e(12), p.btn_border, 1.0);
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(11), p.btn, 1.0);
             }
         }
         Step::Running => {
@@ -476,8 +474,8 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 } else {
                     (if hover && active { p.btn_hover } else { p.btn }, p.btn_border)
                 };
-                l.box_fill(x, y, ww, hh, e(5), border, 1.0);
-                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, e(4), bg, 1.0);
+                l.box_fill(x, y, ww, hh, hh / 2.0, border, 1.0);
+                l.box_fill(x + 1.0, y + 1.0, ww - 2.0, hh - 2.0, hh / 2.0 - 1.0, bg, 1.0);
             }
         }
     }
@@ -665,6 +663,12 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                     text(dc, &f.norm, row_text, c, (x0 + e(42), y, usable_w - e(58), e(26)), Align::Left);
                 }
             }
+            ReviewState::Expired => {
+                let cx = x0 + e(16);
+                let cw = usable_w - e(32);
+                text(dc, &f.h, t(T::AsPlanVencido), p.orange, (cx, e(134), cw, e(24)), Align::Left);
+                wrapped_text(dc, &f.norm, t(T::AsPlanVencidoTexto), p.text, (cx, e(164), cw, e(96)));
+            }
             ReviewState::Error(m) => {
                 let cx = x0 + e(16);
                 let cw = usable_w - e(32);
@@ -692,7 +696,13 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 text(dc, &f.icon_sm, CHECK, p.green, (x0 + e(16), sy + e(2), e(16), e(20)), Align::Left);
                 text(dc, &f.sm, t(*seg_key), p.text, (x0 + e(38), sy, usable_w - e(50), e(22)), Align::Left);
             }
-            wrapped_text(dc, &f.norm, t(T::AsEntiendo), p.text, (x0 + e(44), e(331), usable_w - e(58), e(40)));
+            // One line is centered on the checkbox; two lines fill the card.
+            let understood = (x0 + e(44), usable_w - e(58));
+            if text_width(dc, &f.norm, t(T::AsEntiendo)) <= understood.1 {
+                text(dc, &f.norm, t(T::AsEntiendo), p.text, (understood.0, e(322), understood.1, e(54)), Align::Left);
+            } else {
+                wrapped_text(dc, &f.norm, t(T::AsEntiendo), p.text, (understood.0, e(331), understood.1, e(40)));
+            }
             let r = Wizard::HOLD_RECT;
             let active = a.enabled(Control::Hold);
             let color = if active { [255, 255, 255] } else { p.secondary };

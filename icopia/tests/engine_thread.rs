@@ -49,9 +49,9 @@ fn first_round_copies_and_notifies() {
     let (mut notice, mut up_to_date) = (false, false);
     while Instant::now() < deadline && !(notice && up_to_date) {
         match rx_ev.recv_timeout(Duration::from_secs(1)) {
-            // Text is in the system language: Spanish or English.
+            // Text is in the system language: Spanish, English, or Portuguese.
             Ok(UiEvent::Notice { text, .. })
-                if text.starts_with("1 archivos") || text.starts_with("1 new files") =>
+                if ["1 archivos", "1 new files", "1 arquivos"].iter().any(|s| text.starts_with(s)) =>
             {
                 notice = true
             }
@@ -397,4 +397,80 @@ fn release_from_tray_reviews_deletes_and_restores() {
         vec!["A1"],
         "nothing else was deleted"
     );
+}
+
+#[test]
+fn expired_plan_is_reported_and_never_deletes() {
+    use icopia::criteria::Criteria;
+    use icopia::release::{DeleteControl, Policy};
+    use icopia::release_progress;
+    use icopia::tray::wizard::ReleaseEvent;
+    let d = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(d.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    };
+    let source = Arc::new(Mutex::new(FakeSource {
+        assets: vec![asset(
+            "A1",
+            "IMG_0001",
+            "2024-08-10T19:37:18-04:00",
+            "PrimarySync",
+            vec![part(PartKind::Original, &d, s.url("/a"), "JPG")],
+        )],
+        ..Default::default()
+    }));
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let f2 = source.clone();
+    let control = Arc::new(DeleteControl {
+        policy: Policy { plan_expiry: Duration::from_millis(300), ..Policy::fast() },
+        ..Default::default()
+    });
+    let h = engine_thread::spawn_with(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        control,
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| Ok(Box::new(Shared(f2.clone())) as Box<dyn IcloudSource>)),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let wait_for = |pred: &dyn Fn(&UiEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(e) = rx_ev.recv_timeout(Duration::from_millis(200)) {
+                if pred(&e) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    };
+    let release = || match wait_for(&|e| matches!(e, UiEvent::Release(_))) {
+        Some(UiEvent::Release(e)) => e,
+        _ => panic!("no release event"),
+    };
+    wait_for(&|e| matches!(e, UiEvent::State(e) if e.phase == Phase::Idle && e.verified == 1))
+        .expect("round");
+    tx.send(Command::ReleaseReview(Criteria::KeepDays(30))).unwrap();
+    assert!(matches!(release(), ReleaseEvent::Plan(p) if p.items == 1));
+    assert_eq!(release(), ReleaseEvent::PlanExpired, "expires on its own");
+    // Confirming afterwards gets an answer instead of silence.
+    tx.send(Command::ReleaseExecute).unwrap();
+    assert_eq!(release(), ReleaseEvent::PlanExpired);
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert!(source.lock().unwrap().deleted.is_empty());
+    let reg = icopia::registry::Registry::open_readonly(&icopia::layout::on_disk(
+        dest.path(),
+        r"me@x.com\.icopia\registro.db",
+    ))
+    .unwrap();
+    assert_eq!(release_progress::read(&reg), None);
 }

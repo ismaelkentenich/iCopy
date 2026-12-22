@@ -835,6 +835,9 @@ pub fn main() {
                             let _ = tx.send(Command::VerifyPeriods);
                         }
                     }
+                    Some(Action::ResetAndVerify) => {
+                        let _ = tx.send(Command::ResetAndVerify);
+                    }
                     Some(Action::VerifyFolder) => {
                         if let Some(dir) = rfd::FileDialog::new()
                             .set_title(t(T::DlgVerificarCarpeta))

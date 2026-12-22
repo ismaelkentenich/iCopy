@@ -1,5 +1,5 @@
 //! Progress panel drawing onto an in-memory bitmap: hand-painted anti-aliased shapes
-//! and GDI text (ClearType, Segoe UI). Used by the tray and `examples/panel_demo`.
+//! and GDI text (Inter, embedded). Used by the tray and `examples/panel_demo`.
 use crate::i18n::{t, T};
 use crate::tray::icon::{self, APP};
 use crate::tray::panel::{Indicator, ReleaseTone, View};
@@ -10,20 +10,24 @@ use windows_sys::Win32::Graphics::Gdi as gdi;
 pub const WIDTH: i32 = 360;
 pub const HEIGHT: i32 = 372;
 /// Fixed left navigation sidebar width in logical pixels at 96 dpi.
-pub const SIDEBAR_W: i32 = 204;
+pub const SIDEBAR_W: i32 = 228;
 /// Comfortable default window size in logical pixels at 96 dpi.
-pub const DEFAULT_WIDTH: i32 = 940;
-pub const DEFAULT_HEIGHT: i32 = 696;
+pub const DEFAULT_WIDTH: i32 = 1016;
+pub const DEFAULT_HEIGHT: i32 = 720;
 /// Top header bar height in pixels at 96 dpi (inside the desktop main pane).
-pub const TAB_BAR_H: i32 = 52;
+pub const TAB_BAR_H: i32 = 76;
 /// Maximum content column width when the window is wide or maximized (divisible cleanly for 2 & 3 buttons).
 const MAX_CONTENT_WIDTH: i32 = 762;
+/// Same, for the desktop window's main pane.
+const MAX_PANE_WIDTH: i32 = 900;
 const P: i32 = 16;
+/// Corner radius of cards.
+const CARD_R: i32 = 16;
 /// Height of the footer with buttons.
 const FOOTER_HEIGHT: i32 = 64;
 /// Free-up-space card: where it starts, its height, and how much the panel grows with it.
 const RELEASE_Y: i32 = 300;
-const RELEASE_HEIGHT: i32 = 110;
+const RELEASE_HEIGHT: i32 = 116;
 const EXTRA_RELEASE: i32 = RELEASE_HEIGHT + 8;
 
 /// Panel height (96 dpi) for this view: grows if the free-up-space section is present.
@@ -457,7 +461,7 @@ impl SettingSelect {
 
     pub fn box_rect(self, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
         let (rx, ry, rw, rh) = self.row_rect(use_periods, canvas_w);
-        (rx + rw - 160, ry + (rh - 26) / 2, 148, 26)
+        (rx + rw - 172, ry + (rh - 30) / 2, 158, 30)
     }
 }
 
@@ -511,6 +515,7 @@ impl SettingsView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogSource {
     #[default]
+    Metrics,
     Summary,
     App,
     Bridge,
@@ -566,6 +571,7 @@ pub enum Hit {
     FreeOpenWizard,
     FreeVerifyAll,
     FreeVerifyFolder,
+    FreeResetAndVerify,
     FreeViewDeleted,
     SetAutoCheck,
     SetInterval,
@@ -650,7 +656,7 @@ pub fn content_bounds(canvas_w: i32) -> (i32, i32) {
 /// (positioned cleanly to the right of the fixed left sidebar).
 pub fn desktop_bounds(canvas_w: i32) -> (i32, i32) {
     let avail = (canvas_w - SIDEBAR_W).max(WIDTH);
-    let cw = avail.clamp(WIDTH, MAX_CONTENT_WIDTH);
+    let cw = avail.clamp(WIDTH, MAX_PANE_WIDTH);
     let ox = SIDEBAR_W + ((avail - cw) / 2).max(0);
     (ox, cw)
 }
@@ -663,13 +669,8 @@ pub fn desktop_button_rect_in(
     canvas_h: i32,
 ) -> (i32, i32, i32, i32) {
     let buttons = footer.buttons();
-    let n = buttons.len() as i32;
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = (cw - 2 * P - 10 * (n - 1)) / n;
-    let h = canvas_h.max(footer.height);
-    let y = h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
     let i = buttons.iter().position(|&x| x == b).unwrap_or(0) as i32;
-    (ox + P + i * (w + 10), y, w, 34)
+    footer_button_rect(i, buttons.len() as i32, canvas_w, canvas_h.max(footer.height))
 }
 
 /// Desktop Backup footer button under `(x, y)` at 96 dpi.
@@ -764,46 +765,46 @@ pub(crate) struct Palette {
 }
 
 pub(crate) const LIGHT: Palette = Palette {
-    bg: [244, 247, 246],
-    footer: [249, 251, 250],
-    line: [226, 232, 230],
+    bg: [243, 245, 244],
+    footer: [255, 255, 255],
+    line: [236, 239, 238],
     card: [255, 255, 255],
-    card_border: [221, 229, 226],
-    text: [20, 26, 23],
-    secondary: [94, 106, 100],
-    track: [222, 229, 226],
-    accent: [16, 118, 72],
+    card_border: [231, 235, 233],
+    text: [16, 22, 19],
+    secondary: [92, 102, 97],
+    track: [230, 235, 233],
+    accent: [18, 112, 68],
     accent_text: [255, 255, 255],
-    accent_btn: [19, 118, 73],
-    accent_btn_hover: [14, 96, 59],
+    accent_btn: [20, 108, 67],
+    accent_btn_hover: [14, 88, 54],
     btn: [255, 255, 255],
-    btn_hover: [232, 245, 238],
-    btn_border: [196, 208, 203],
-    green: [16, 128, 67],
-    gray: [134, 144, 139],
-    orange: [176, 82, 0],
-    red: [196, 43, 28],
-    amber: [160, 88, 0],
+    btn_hover: [243, 246, 245],
+    btn_border: [213, 220, 217],
+    green: [18, 112, 68],
+    gray: [142, 152, 147],
+    orange: [172, 78, 0],
+    red: [194, 40, 28],
+    amber: [156, 84, 0],
 };
 
 pub(crate) const DARK: Palette = Palette {
-    bg: [20, 24, 29],
-    footer: [16, 20, 25],
-    line: [43, 52, 62],
-    card: [29, 35, 42],
-    card_border: [48, 58, 69],
-    text: [246, 250, 248],
-    secondary: [166, 178, 173],
-    track: [54, 64, 75],
-    accent: [52, 211, 153],
+    bg: [13, 16, 15],
+    footer: [21, 25, 23],
+    line: [35, 41, 38],
+    card: [21, 25, 23],
+    card_border: [33, 39, 36],
+    text: [240, 244, 242],
+    secondary: [152, 164, 158],
+    track: [42, 50, 46],
+    accent: [74, 214, 146],
     accent_text: [255, 255, 255],
-    accent_btn: [16, 114, 69],
-    accent_btn_hover: [18, 130, 79],
-    btn: [38, 46, 55],
-    btn_hover: [38, 58, 52],
-    btn_border: [68, 80, 93],
-    green: [74, 222, 128],
-    gray: [136, 148, 144],
+    accent_btn: [20, 116, 72],
+    accent_btn_hover: [22, 132, 82],
+    btn: [28, 34, 31],
+    btn_hover: [37, 44, 40],
+    btn_border: [50, 59, 54],
+    green: [74, 214, 146],
+    gray: [116, 128, 122],
     orange: [251, 146, 60],
     red: [248, 113, 113],
     amber: [251, 191, 36],
@@ -878,6 +879,18 @@ impl Canvas {
     /// reserving SDF corner math strictly for the 4 small corner arcs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn box_fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, alpha: f32) {
+        self.box_shape((x, y, w, h), r, c, alpha, false);
+    }
+
+    /// Filled rounded rectangle with a 1-pixel border.
+    pub(crate) fn box_frame(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, border: Rgb, bg: Rgb) {
+        self.box_shape((x, y, w, h), r, border, 1.0, true);
+        self.box_shape((x + 1.0, y + 1.0, w - 2.0, h - 2.0), r - 1.0, bg, 1.0, false);
+    }
+
+    /// `hollow` leaves out the inside of the rows without corners (all but 2 pixels per side), for a
+    /// border whose surface is about to be painted over.
+    fn box_shape(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, c: Rgb, alpha: f32, hollow: bool) {
         if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
             return;
         }
@@ -899,10 +912,10 @@ impl Canvas {
             let row_start = (py * width + sx0) as usize * 4;
             let row_end = (py * width + sx1) as usize * 4;
             if alpha >= 1.0 {
-                let bgra = [c[2], c[1], c[0], 255u8];
-                for chunk in px[row_start..row_end].as_chunks_mut::<4>().0 {
-                    *chunk = bgra;
-                }
+                // As 32-bit words: about 20x faster than writing 4-byte groups.
+                let (a, words, b) = unsafe { px[row_start..row_end].align_to_mut::<u32>() };
+                debug_assert!(a.is_empty() && b.is_empty(), "bitmap rows are 4-byte aligned");
+                words.fill(u32::from_le_bytes([c[2], c[1], c[0], 255]));
             } else {
                 let a_u = (alpha * 256.0).round() as u32;
                 let inv_u = 256 - a_u;
@@ -933,7 +946,7 @@ impl Canvas {
                             let i = ((py * width + x0) * 4) as usize;
                             for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
                                 px[i + k] =
-                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a + 0.5) as u8;
                             }
                             px[i + 3] = 255;
                         }
@@ -948,7 +961,7 @@ impl Canvas {
                             let i = ((py * width + pxl) * 4) as usize;
                             for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
                                 px[i + k] =
-                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a + 0.5) as u8;
                             }
                             px[i + 3] = 255;
                         }
@@ -963,7 +976,7 @@ impl Canvas {
                             let i = ((py * width + pxl) * 4) as usize;
                             for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
                                 px[i + k] =
-                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                                    (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a + 0.5) as u8;
                             }
                             px[i + 3] = 255;
                         }
@@ -992,7 +1005,7 @@ impl Canvas {
             if a > 0.0 {
                 let i = ((py * width + pxl) * 4) as usize;
                 for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
-                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a).round() as u8;
+                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a + 0.5) as u8;
                 }
                 px[i + 3] = 255;
             }
@@ -1003,7 +1016,12 @@ impl Canvas {
                 for pxl in x0..ix0 {
                     sdf_pixel(px, py, pxl);
                 }
-                fill_span(px, py, ix0, ix1);
+                if hollow && ix1 - ix0 > 4 {
+                    fill_span(px, py, ix0, ix0 + 2);
+                    fill_span(px, py, ix1 - 2, ix1);
+                } else {
+                    fill_span(px, py, ix0, ix1);
+                }
                 for pxl in ix1..x1 {
                     sdf_pixel(px, py, pxl);
                 }
@@ -1019,6 +1037,159 @@ impl Canvas {
                 for pxl in x0..x1 {
                     sdf_pixel(px, py, pxl);
                 }
+            }
+        }
+    }
+
+    /// Mixes `c` into every pixel of a rounded rectangle; `f(x, y)` (pixels from its corner) gives color and opacity.
+    fn shade(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, f: impl Fn(f32, f32) -> (Rgb, f32)) {
+        let (width, height) = (self.width, self.height);
+        let r = r.min(w / 2.0).min(h / 2.0);
+        let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+        let (x0, x1) = ((x.floor() as i32).max(0), ((x + w).ceil() as i32).min(width));
+        let (y0, y1) = ((y.floor() as i32).max(0), ((y + h).ceil() as i32).min(height));
+        let px = self.pixels_mut();
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let qy = (fy - cy).abs() - hy;
+            for pxl in x0..x1 {
+                let fx = pxl as f32 + 0.5;
+                let qx = (fx - cx).abs() - hx;
+                let d = if qx > 0.0 && qy > 0.0 { (qx * qx + qy * qy).sqrt() - r } else { qx.max(qy) - r };
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let (c, alpha) = f(fx - x, fy - y);
+                let a = cov * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let i = ((py * width + pxl) * 4) as usize;
+                for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+                    px[i + k] = (px[i + k] as f32 * (1.0 - a) + c[ch] as f32 * a + 0.5) as u8;
+                }
+                px[i + 3] = 255;
+            }
+        }
+    }
+
+    /// Diagonal gradient with faint concentric rings coming from the bottom-right corner. Computing it is
+    /// the most expensive part of a frame, so the finished surface is kept and copied.
+    fn gradient(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, from: Rgb, to: Rgb, scale: f32) {
+        let (x, y, w, h) = (x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let key = (w, h, r.to_bits(), scale.to_bits(), from, to);
+        GRADIENTS.with_borrow_mut(|cache| {
+            if !cache.iter().any(|(k, _)| *k == key) {
+                if cache.len() >= 4 {
+                    cache.remove(0);
+                }
+                cache.push((key, gradient_colors(w, h, from, to, scale)));
+            }
+            let Some((_, colors)) = cache.iter().find(|(k, _)| *k == key) else { return };
+            let (width, height) = (self.width, self.height);
+            let px = self.pixels_mut();
+            let corner = r.ceil() as i32;
+            for row in 0.max(-y)..h.min(height - y) {
+                // Straight part of the row: plain copy. Corners: anti-aliased.
+                let inset = if row < corner || row >= h - corner { corner.min(w / 2) } else { 0 };
+                let (a, b) = ((x + inset).max(0), (x + w - inset).min(width));
+                if a < b {
+                    let src = ((row * w + a - x) * 4) as usize;
+                    let dst = ((((y + row) * width) + a) * 4) as usize;
+                    let len = ((b - a) * 4) as usize;
+                    px[dst..dst + len].copy_from_slice(&colors[src..src + len]);
+                }
+                let dy = (corner as f32 - row as f32 - 0.5).max(row as f32 + 0.5 - (h - corner) as f32);
+                for col in (0..inset).chain(w - inset..w) {
+                    let pxl = x + col;
+                    if pxl < 0 || pxl >= width {
+                        continue;
+                    }
+                    let dx = (corner as f32 - col as f32 - 0.5).max(col as f32 + 0.5 - (w - corner) as f32);
+                    let cov = (corner as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    let (s, d) = (((row * w + col) * 4) as usize, ((((y + row) * width) + pxl) * 4) as usize);
+                    for k in 0..3 {
+                        px[d + k] = (px[d + k] as f32 * (1.0 - cov) + colors[s + k] as f32 * cov + 0.5) as u8;
+                    }
+                    px[d + 3] = 255;
+                }
+            }
+        });
+    }
+
+    /// Rounded bar filled with diagonal stripes.
+    fn hatch(&mut self, area: (f32, f32, f32, f32), r: f32, c: Rgb, scale: f32) {
+        let period = 6.0 * scale;
+        // The stripes depend only on `x + y`: one entry per diagonal.
+        let start = (0.5 - area.0.rem_euclid(1.0)).rem_euclid(1.0) + (0.5 - area.1.rem_euclid(1.0)).rem_euclid(1.0);
+        let stripes: Vec<f32> = (0..(area.2 + area.3).max(0.0) as usize + 3)
+            .map(|k| {
+                let d = (((k as f32 + start) / period).fract() - 0.5).abs() * period * std::f32::consts::FRAC_1_SQRT_2;
+                (d - 0.9 * scale + 0.5).clamp(0.0, 1.0) * 0.75
+            })
+            .collect();
+        self.shade(area, r, |x, y| {
+            let k = ((x + y - start).max(0.0) + 0.5) as usize;
+            (c, stripes.get(k).copied().unwrap_or(0.0))
+        });
+    }
+
+    /// Half-circle gauge: `(cx, cy)` is the center of its flat side.
+    fn gauge(&mut self, (cx, cy): (f32, f32), radius: f32, thick: f32, fraction: f32, track: Rgb, c: Rgb) {
+        use std::f32::consts::PI;
+        let mid = radius - thick / 2.0;
+        let end = fraction.clamp(0.0, 1.0) * PI;
+        let half = thick / 2.0;
+        let (inner, outer) = ((mid - half - 0.5).max(0.0), mid + half + 0.5);
+        let area = (cx - radius - 1.0, cy - radius - 1.0, radius * 2.0 + 2.0, radius + 1.0);
+        for (color, limit) in [(track, PI), (c, end)] {
+            // Nothing to fill, or a track that the full gauge would cover.
+            if limit <= 0.0 || (color == track && end >= PI) {
+                continue;
+            }
+            self.shade(area, 0.0, |x, y| {
+                let (dx, dy) = (x - radius - 1.0, radius + 1.0 - y);
+                let d2 = dx * dx + dy * dy;
+                if d2 < inner * inner || d2 > outer * outer {
+                    return (color, 0.0);
+                }
+                let ring = half - (d2.sqrt() - mid).abs() + 0.5;
+                if ring <= 0.0 {
+                    return (color, 0.0);
+                }
+                let angle = PI - dy.atan2(dx);
+                (color, ring.min(1.0) * ((limit - angle) * mid + 0.5).clamp(0.0, 1.0))
+            });
+            for a in [0.0, limit] {
+                let (px, py) = (cx - mid * a.cos(), cy - mid * a.sin());
+                self.box_fill(px - half, py - half, thick, thick, half, color, 1.0);
+            }
+        }
+    }
+
+    /// Saves the pixels of an area `(x0, y0, x1, y1)` into `saved`, or puts them back.
+    fn copy_area(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32), saved: &mut Vec<u8>, save: bool) {
+        let (x0, x1, width) = (x0.clamp(0, self.width), x1.clamp(0, self.width), self.width);
+        let (y0, y1) = (y0.clamp(0, self.height), y1.clamp(0, self.height));
+        let len = ((x1 - x0).max(0) * 4) as usize;
+        if len == 0 {
+            return;
+        }
+        let px = self.pixels_mut();
+        if save {
+            saved.clear();
+            for row in y0..y1 {
+                let at = ((row * width + x0) * 4) as usize;
+                saved.extend_from_slice(&px[at..at + len]);
+            }
+        } else {
+            for (row, line) in (y0..y1).zip(saved.chunks_exact(len)) {
+                let at = ((row * width + x0) * 4) as usize;
+                px[at..at + len].copy_from_slice(line);
             }
         }
     }
@@ -1051,41 +1222,92 @@ impl Drop for Canvas {
     }
 }
 
-pub(crate) struct Font(gdi::HFONT);
+type GradientKey = (i32, i32, u32, u32, Rgb, Rgb);
+
+thread_local! {
+    /// Last few gradient surfaces (BGRA), by size, radius, scale, and colors.
+    static GRADIENTS: std::cell::RefCell<Vec<(GradientKey, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn gradient_colors(w: i32, h: i32, from: Rgb, to: Rgb, scale: f32) -> Vec<u8> {
+    let (wf, hf) = (w as f32, h as f32);
+    let (ox, oy, step) = (wf * 0.98, hf * 1.15, 30.0 * scale);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        for col in 0..w {
+            let (x, y) = (col as f32 + 0.5, row as f32 + 0.5);
+            let k = (x / wf * 0.65 + y / hf * 0.35).clamp(0.0, 1.0);
+            let dist = ((x - ox).powi(2) + (y - oy).powi(2)).sqrt();
+            let ring = (1.0 - ((dist / step).fract() - 0.5).abs() * step / scale).clamp(0.0, 1.0);
+            let glow = if dist < step * 6.5 { ring * 0.10 } else { 0.0 };
+            for i in [2, 1, 0] {
+                let v = from[i] as f32 + (to[i] as f32 - from[i] as f32) * k;
+                out.push((v + (255.0 - v) * glow) as u8);
+            }
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// Handle to a font owned by the per-thread cache (creating fonts on every frame is slow).
+#[derive(Clone, Copy)]
+pub(crate) struct Font {
+    h: gdi::HFONT,
+    size: i32,
+    semibold: bool,
+    family: &'static str,
+}
+
+thread_local! {
+    /// Fonts by (pixel size, semibold, family). Never freed: there are about 15 per display scale.
+    static FONTS: std::cell::RefCell<std::collections::HashMap<(i32, bool, &'static str), gdi::HFONT>> =
+        std::cell::RefCell::default();
+}
 
 impl Font {
     pub(crate) fn new(em: f32, semibold: bool) -> Font {
-        Self::family(em, semibold, "Segoe UI")
+        Self::family(em, semibold, crate::ui_font::family())
     }
 
     /// Another font family (e.g. "Segoe MDL2 Assets" for icons).
-    pub(crate) fn family(em: f32, semibold: bool, family: &str) -> Font {
-        let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
-        let weight = if semibold { 600 } else { 400 };
-        Font(unsafe {
-            gdi::CreateFontW(
-                -(em.round() as i32),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                gdi::CLEARTYPE_QUALITY as u32,
-                0,
-                name.as_ptr(),
-            )
-        })
+    pub(crate) fn family(em: f32, semibold: bool, family: &'static str) -> Font {
+        let size = em.round() as i32;
+        let h = FONTS.with_borrow_mut(|fonts| {
+            *fonts.entry((size, semibold, family)).or_insert_with(|| {
+                let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+                let weight = if semibold { 600 } else { 400 };
+                unsafe {
+                    gdi::CreateFontW(
+                        -size,
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        // ClearType does not smooth vertically and tints thin strokes: large text and icons use grayscale.
+                        if size >= 26 || family.starts_with("Segoe MDL2") { gdi::ANTIALIASED_QUALITY } else { gdi::CLEARTYPE_QUALITY } as u32,
+                        0,
+                        name.as_ptr(),
+                    )
+                }
+            })
+        });
+        Font { h, size, semibold, family }
     }
-}
 
-impl Drop for Font {
-    fn drop(&mut self) {
-        unsafe { gdi::DeleteObject(self.0) };
+    /// Font handle able to draw `s`: names in other scripts need the system font.
+    fn handle_for(&self, s: &str) -> gdi::HFONT {
+        if self.family == crate::ui_font::family() && !crate::ui_font::covers(s) {
+            Self::family(self.size as f32, self.semibold, crate::ui_font::FALLBACK).h
+        } else {
+            self.h
+        }
     }
 }
 
@@ -1107,15 +1329,36 @@ pub(crate) fn text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f
         right: (r.0 + r.2).round() as i32,
         bottom: (r.1 + r.3).round() as i32,
     };
-    let al = match al {
-        Align::Left => gdi::DT_LEFT,
-        Align::Right => gdi::DT_RIGHT,
-        Align::Center => gdi::DT_CENTER,
-    };
     unsafe {
-        let old = gdi::SelectObject(dc, f.0);
+        let old = gdi::SelectObject(dc, f.handle_for(s));
         gdi::SetTextColor(dc, colorref(c));
         gdi::SetBkMode(dc, gdi::TRANSPARENT as i32);
+        // Text that fits is drawn directly (half the cost of DrawTextW, which is only needed to
+        // shorten with an ellipsis).
+        let mut size = std::mem::zeroed();
+        if gdi::GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut size) != 0
+            && size.cx <= rc.right - rc.left
+        {
+            let room = rc.right - rc.left - size.cx;
+            let x = rc.left
+                + match al {
+                    Align::Left => 0,
+                    Align::Center => room / 2,
+                    Align::Right => room,
+                };
+            let y = rc.top + (rc.bottom - rc.top - size.cy) / 2;
+            // Icon strokes are hairlines: a second pass gives them the weight of the text next to them.
+            for _ in 0..if f.family.starts_with("Segoe MDL2") { 2 } else { 1 } {
+                gdi::ExtTextOutW(dc, x, y, 0, std::ptr::null(), w.as_ptr(), w.len() as u32, std::ptr::null());
+            }
+            gdi::SelectObject(dc, old);
+            return;
+        }
+        let al = match al {
+            Align::Left => gdi::DT_LEFT,
+            Align::Right => gdi::DT_RIGHT,
+            Align::Center => gdi::DT_CENTER,
+        };
         gdi::DrawTextW(
             dc,
             w.as_ptr(),
@@ -1129,24 +1372,13 @@ pub(crate) fn text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f
 
 pub(crate) fn text_width(dc: gdi::HDC, f: &Font, s: &str) -> f32 {
     let w: Vec<u16> = s.encode_utf16().collect();
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
     unsafe {
-        let old = gdi::SelectObject(dc, f.0);
-        gdi::DrawTextW(
-            dc,
-            w.as_ptr(),
-            w.len() as i32,
-            &mut rc,
-            gdi::DT_CALCRECT | gdi::DT_SINGLELINE | gdi::DT_NOPREFIX,
-        );
+        let old = gdi::SelectObject(dc, f.handle_for(s));
+        let mut size = std::mem::zeroed();
+        gdi::GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut size);
         gdi::SelectObject(dc, old);
+        size.cx as f32
     }
-    rc.right as f32
 }
 
 /// Multi-line text (word-wrapped), aligned top-left.
@@ -1162,9 +1394,18 @@ pub(crate) fn wrapped_text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32
         bottom: (r.1 + r.3).round() as i32,
     };
     unsafe {
-        let old = gdi::SelectObject(dc, f.0);
+        let old = gdi::SelectObject(dc, f.handle_for(s));
         gdi::SetTextColor(dc, colorref(c));
         gdi::SetBkMode(dc, gdi::TRANSPARENT as i32);
+        if let Some((lines, line_h)) = wrap_lines(dc, &w, rc.right - rc.left, rc.bottom - rc.top) {
+            for (n, line) in lines.into_iter().enumerate() {
+                let y = rc.top + n as i32 * line_h;
+                let line = &w[line];
+                gdi::ExtTextOutW(dc, rc.left, y, 0, std::ptr::null(), line.as_ptr(), line.len() as u32, std::ptr::null());
+            }
+            gdi::SelectObject(dc, old);
+            return;
+        }
         gdi::DrawTextW(
             dc,
             w.as_ptr(),
@@ -1176,56 +1417,323 @@ pub(crate) fn wrapped_text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32
     }
 }
 
+/// Splits text at spaces so that each line fits in `width`; also returns the line height. It measures once,
+/// several times cheaper than `DrawTextW`. `None` if a word or the whole text does not fit, or has no Latin
+/// word breaks: `DrawTextW` handles those.
+fn wrap_lines(dc: gdi::HDC, w: &[u16], width: i32, height: i32) -> Option<(Vec<std::ops::Range<usize>>, i32)> {
+    const SPACE: u16 = b' ' as u16;
+    const NEWLINE: u16 = b'\n' as u16;
+    if w.iter().any(|&c| (c < SPACE && c != NEWLINE) || c >= 0x2e80) {
+        return None;
+    }
+    // `ends[i]`: width of the text up to and including character `i`.
+    let mut ends = vec![0i32; w.len()];
+    let mut size = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        gdi::GetTextExtentExPointW(dc, w.as_ptr(), w.len() as i32, 0, std::ptr::null_mut(), ends.as_mut_ptr(), &mut size)
+    };
+    if ok == 0 || size.cy <= 0 {
+        return None;
+    }
+    let (mut lines, mut start, mut space) = (Vec::new(), 0, None);
+    for (i, &c) in w.iter().enumerate() {
+        if c == NEWLINE {
+            lines.push(start..i);
+            (start, space) = (i + 1, None);
+            continue;
+        }
+        if c == SPACE {
+            space = Some(i);
+            continue;
+        }
+        let before = if start == 0 { 0 } else { ends[start - 1] };
+        if ends[i] - before > width {
+            let at = space?;
+            lines.push(start..at);
+            (start, space) = (at + 1, None);
+            if ends[i] - ends[at] > width {
+                return None;
+            }
+        }
+    }
+    lines.push(start..w.len());
+    (lines.len() as i32 * size.cy <= height).then_some((lines, size.cy))
+}
+
+/// Logical rectangle `(x, y, w, h)` at 96 dpi.
+type Area = (i32, i32, i32, i32);
+
+/// Drawing helper in logical (96 dpi) coordinates: shared look for cards, buttons, bars, and text.
+/// `dy` is the vertical scroll offset subtracted from every `y`.
+struct Pen<'a> {
+    l: &'a mut Canvas,
+    p: &'static Palette,
+    dark: bool,
+    s: f32,
+    dy: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Primary,
+    Plain,
+    /// Plain with a red label (destructive or sign-out).
+    Danger,
+    /// Plain with a dimmed label.
+    Muted,
+    /// Plain with an accent label.
+    Accent,
+    /// Second click pending: filled amber.
+    Warn,
+}
+
+impl<'a> Pen<'a> {
+    fn new(l: &'a mut Canvas, dark: bool, s: f32) -> Pen<'a> {
+        Pen { l, p: if dark { &DARK } else { &LIGHT }, dark, s, dy: 0 }
+    }
+
+    /// Canvas size in logical pixels.
+    fn size(&self) -> (i32, i32) {
+        ((self.l.width as f32 / self.s).round() as i32, (self.l.height as f32 / self.s).round() as i32)
+    }
+
+    fn px(&self, (x, y, w, h): Area) -> (f32, f32, f32, f32) {
+        (x as f32 * self.s, (y - self.dy) as f32 * self.s, w as f32 * self.s, h as f32 * self.s)
+    }
+
+    fn fill(&mut self, r: Area, radius: i32, c: Rgb, alpha: f32) {
+        let (x, y, w, h) = self.px(r);
+        self.l.box_fill(x, y, w, h, radius as f32 * self.s, c, alpha);
+    }
+
+    /// Filled rounded rectangle with a 1-pixel border.
+    fn frame(&mut self, r: Area, radius: i32, border: Rgb, bg: Rgb) {
+        let (x, y, w, h) = self.px(r);
+        self.l.box_frame((x, y, w, h), radius as f32 * self.s, border, bg);
+    }
+
+    /// Standard surface; `hot` = clickable and under the cursor.
+    fn card(&mut self, r: Area, hot: bool) {
+        let (border, bg) = if hot { (self.p.accent, self.p.btn_hover) } else { (self.p.card_border, self.p.card) };
+        self.frame(r, CARD_R, border, bg);
+    }
+
+    /// Hairline separator.
+    fn line(&mut self, x: i32, y: i32, w: i32) {
+        let (x, y, w, _) = self.px((x, y, w, 0));
+        self.l.box_fill(x, y, w, self.s.round().max(1.0), 0.0, self.p.line, 1.0);
+    }
+
+    /// Soft tinted square with an icon.
+    fn badge(&mut self, (x, y): (i32, i32), side: i32, glyph: &str, c: Rgb) {
+        self.fill((x, y, side, side), side * 3 / 10, c, if self.dark { 0.14 } else { 0.10 });
+        self.icon(side * 2 / 5 + 1, glyph, c, (x, y, side, side));
+    }
+
+    /// Progress bar; without a fraction, an animated segment.
+    fn bar(&mut self, (x, y, w, h): Area, fraction: Option<f64>, pulse: f32, c: Rgb) {
+        let (bx, by, bw, bh) = self.px((x, y, w, h));
+        self.l.box_fill(bx, by, bw, bh, bh / 2.0, self.p.track, 1.0);
+        let (x0, x1) = match fraction {
+            Some(f) if f > 0.0 => (bx, bx + (bw * f.min(1.0) as f32).max(bh)),
+            Some(_) => return,
+            None => {
+                let seg = bw * 0.3;
+                let x = bx - seg + (bw + seg) * pulse;
+                (x.max(bx), (x + seg).min(bx + bw))
+            }
+        };
+        self.l.box_fill(x0, by, x1 - x0, bh, bh / 2.0, c, 1.0);
+    }
+
+    fn button(&mut self, r: Area, label: &str, look: Look, hover: bool) {
+        let p = self.p;
+        let (border, bg, color) = match look {
+            Look::Primary if hover => (p.accent_btn_hover, p.accent_btn_hover, p.accent_text),
+            Look::Primary => (p.accent_btn, p.accent_btn, p.accent_text),
+            Look::Warn => (p.amber, p.amber, if self.dark { [20, 24, 29] } else { [255, 255, 255] }),
+            _ => (
+                p.btn_border,
+                if hover { p.btn_hover } else { p.btn },
+                match look {
+                    Look::Danger => p.red,
+                    Look::Muted => p.secondary,
+                    Look::Accent => p.accent,
+                    _ => p.text,
+                },
+            ),
+        };
+        self.frame(r, r.3 / 2, border, bg);
+        let bold = matches!(look, Look::Primary | Look::Warn);
+        let size = if r.3 < 30 || self.width(13, bold, label) > r.2 - 12 { 12 } else { 13 };
+        self.text(size, bold, label, color, (r.0 + 6, r.1, r.2 - 12, r.3), Align::Center);
+    }
+
+    fn text(&self, size: i32, bold: bool, s: &str, c: Rgb, r: Area, al: Align) {
+        text(self.l.dc, &Font::new(size as f32 * self.s, bold), s, c, self.px(r), al);
+    }
+
+    fn wrapped(&self, size: i32, s: &str, c: Rgb, r: Area) {
+        wrapped_text(self.l.dc, &Font::new(size as f32 * self.s, false), s, c, self.px(r));
+    }
+
+    fn icon(&self, size: i32, glyph: &str, c: Rgb, r: Area) {
+        text(self.l.dc, &Font::family(size as f32 * self.s, false, "Segoe MDL2 Assets"), glyph, c, self.px(r), Align::Center);
+    }
+
+    fn width(&self, size: i32, bold: bool, s: &str) -> i32 {
+        (text_width(self.l.dc, &Font::new(size as f32 * self.s, bold), s) / self.s).ceil() as i32
+    }
+
+    /// Small heading above a card.
+    fn section(&self, label: &str, x: i32, card_y: i32, w: i32) {
+        self.text(14, true, label, self.p.text, (x + 2, card_y - 28, w, 20), Align::Left);
+    }
+
+    /// Window background; the footer is painted later, over the scrolled content.
+    fn background(&mut self) {
+        self.l.box_fill(0.0, 0.0, self.l.width as f32, self.l.height as f32, 0.0, self.p.bg, 1.0);
+    }
+
+    /// Footer area: same color as the page; in tabs that scroll, the content fades out above it.
+    fn footer_bar(&mut self, fade: bool) {
+        let (w, h) = self.size();
+        self.dy = 0;
+        let y = h - FOOTER_HEIGHT;
+        self.fill((SIDEBAR_W, y, w - SIDEBAR_W + 1, FOOTER_HEIGHT + 1), 0, self.p.bg, 1.0);
+        if fade {
+            self.fade(y - 12, false);
+        }
+    }
+
+    /// 12-pixel strip of the page color, solid at the top (`down`) or at the bottom.
+    fn fade(&mut self, y: i32, down: bool) {
+        let (w, _) = self.size();
+        for i in 0..6 {
+            let k = if down { 6 - i } else { i + 1 };
+            self.fill((SIDEBAR_W, y + i * 2, w - SIDEBAR_W + 1, 2), 0, self.p.bg, k as f32 / 7.0);
+        }
+    }
+
+    /// Highlight surface of each tab, for white text.
+    fn hero(&mut self, r: Area, tone: Hero) {
+        let (from, to) = match tone {
+            Hero::Good => ([8, 66, 42], [24, 128, 80]),
+            Hero::Paused => ([38, 48, 44], [78, 94, 87]),
+            Hero::Attention => ([110, 46, 6], [168, 82, 14]),
+            Hero::Error => ([106, 22, 20], [176, 46, 38]),
+        };
+        let area = self.px(r);
+        self.l.gradient(area, CARD_R as f32 * self.s, from, to, self.s);
+    }
+
+    /// White bar over a [`Pen::hero`].
+    fn hero_bar(&mut self, r @ (x, y, w, h): Area, fraction: Option<f64>, pulse: f32) {
+        self.fill(r, h / 2, WHITE, 0.22);
+        match fraction {
+            Some(f) if f > 0.0 => self.fill((x, y, ((w as f64 * f.min(1.0)) as i32).max(h), h), h / 2, WHITE, 1.0),
+            Some(_) => {}
+            None => {
+                let seg = w * 3 / 10;
+                let from = x - seg + ((w + seg) as f32 * pulse) as i32;
+                let (a, b) = (from.max(x), (from + seg).min(x + w));
+                if b > a {
+                    self.fill((a, y, b - a, h), h / 2, WHITE, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Text that drops to a smaller size before it would be cut.
+    fn text_fit(&self, sizes: [i32; 2], s: &str, c: Rgb, r: Area, al: Align) {
+        let size = if self.width(sizes[0], true, s) <= r.2 { sizes[0] } else { sizes[1] };
+        self.text(size, true, s, c, r, al);
+    }
+}
+
+const WHITE: Rgb = [255, 255, 255];
+/// Secondary text over a hero surface.
+const HERO_SOFT: Rgb = [222, 236, 229];
+
+#[derive(Clone, Copy)]
+enum Hero {
+    Good,
+    Paused,
+    Attention,
+    Error,
+}
+
+fn tone_color(p: &Palette, tone: ReleaseTone) -> Rgb {
+    match tone {
+        ReleaseTone::Active => p.amber,
+        ReleaseTone::Done => p.green,
+        ReleaseTone::Problem => p.orange,
+    }
+}
+
+/// "Freeing up space" card, shared by the Backup and Free up tabs. `reserve` keeps room for buttons.
+fn paint_release_card(pen: &mut Pen, r: Area, v: &crate::tray::panel::ReleaseView, pulse: f32, hot: bool, reserve: i32) {
+    let (x, y, w, _) = r;
+    let col = tone_color(pen.p, v.tone);
+    pen.card(r, hot);
+    let (ix, iw) = (x + 18, w - 36);
+    pen.text(14, true, &v.title, pen.p.text, (ix, y + 12, iw - reserve, 20), Align::Left);
+    let pct = v.fraction.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
+    pen.text(12, true, &v.subtitle, col, (ix, y + 35, iw - 56, 18), Align::Left);
+    if let Some(pct) = &pct {
+        pen.text(13, true, pct, col, (ix + iw - 52, y + 35, 52, 18), Align::Right);
+    }
+    pen.bar((ix, y + 59, iw, 6), v.fraction, pulse, col);
+    pen.text(12, false, &v.line, pen.p.text, (ix, y + 71, iw, 17), Align::Left);
+    pen.text(12, false, &v.line2, pen.p.secondary, (ix, y + 88, iw, 17), Align::Left);
+}
+
 /// Paints the full panel (classic single-view layout, used by examples and tests).
 pub fn paint(l: &mut Canvas, v: &View, dark: bool, scale: f32, hover: Option<Button>, pulse: f32) {
-    paint_backup_body(
-        l,
-        v,
-        dark,
-        scale,
-        hover.map(Hit::BackupButton),
-        pulse,
-        0,
-        None,
-        None,
-        None,
-    );
+    paint_compact_panel(l, v, dark, scale, hover.map(Hit::BackupButton), pulse);
 }
 
 /// Rectangle `(x, y, w, h)` of a navigation item in the left sidebar at 96 dpi.
 pub fn tab_rect(tab: Tab, _canvas_w: i32) -> (i32, i32, i32, i32) {
     let y = match tab {
-        Tab::Backup => 92,
-        Tab::FreeSpace => 132,
-        Tab::Accounts => 172,
-        Tab::Settings => 244,
-        Tab::Logs => 284,
-        Tab::Help => 324,
+        Tab::Backup => 106,
+        Tab::FreeSpace => 148,
+        Tab::Accounts => 190,
+        Tab::Settings => 266,
+        Tab::Logs => 308,
+        Tab::Help => 350,
     };
-    (12, y, SIDEBAR_W - 24, 36)
+    (22, y, SIDEBAR_W - 32, 38)
 }
 
 /// Bottom account & status mini-card in the left sidebar at 96 dpi.
 pub fn sidebar_account_rect(canvas_h: i32) -> (i32, i32, i32, i32) {
-    (12, (canvas_h - 74).max(380), SIDEBAR_W - 24, 60)
+    (22, (canvas_h - 82).max(400), SIDEBAR_W - 32, 60)
 }
 
-const FREE_BASE_Y: i32 = TAB_BAR_H + 110;
-const FREE_ACTIVE_H: i32 = 96;
-const FREE_SUM_H: i32 = 104;
-const FREE_GOAL_H: i32 = 54;
-const FREE_ROW_H: i32 = 54;
+/// Footer button `idx` of `n`: equal widths, capped so they stay buttons on wide windows.
+fn footer_button_rect(idx: i32, n: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let w = ((cw - 2 * P - 8 * (n - 1)) / n).min(196);
+    (ox + P + idx * (w + 8), canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 38) / 2, w, 38)
+}
+
+const FREE_BASE_Y: i32 = TAB_BAR_H + 38;
+const FREE_ACTIVE_H: i32 = RELEASE_HEIGHT;
+const FREE_SUM_H: i32 = 140;
+const FREE_GOAL_H: i32 = 62;
+const FREE_ROW_H: i32 = 58;
 
 fn free_active_offset(has_active_release: bool) -> i32 {
     if has_active_release {
-        FREE_ACTIVE_H + 10
+        FREE_ACTIVE_H + 12
     } else {
         0
     }
 }
 
 fn free_goal_y(has_active_release: bool) -> i32 {
-    FREE_BASE_Y + free_active_offset(has_active_release) + FREE_SUM_H + 28
+    FREE_BASE_Y + free_active_offset(has_active_release) + FREE_SUM_H + 46
 }
 
 fn free_list_y(has_active_release: bool) -> i32 {
@@ -1233,7 +1741,30 @@ fn free_list_y(has_active_release: bool) -> i32 {
 }
 
 fn free_hist_card_y(has_active_release: bool, presets_len: usize) -> i32 {
-    free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 36
+    free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 4 + 46
+}
+
+/// Occasional tools of the Free up tab: action, icon, title, and explanation.
+const FREE_TOOLS: [(Hit, &str, T, T); 3] = [
+    (Hit::FreeVerifyFolder, "\u{E8B7}", T::LibTabVerificarOtra, T::LibHerrCarpetaSub),
+    (Hit::FreeResetAndVerify, "\u{E72C}", T::FreeBtnResetVerify, T::LibHerrResetSub),
+    (Hit::FreeViewDeleted, "\u{E8A5}", T::LibTabBorrados, T::LibHerrBorradosSub),
+];
+
+fn free_tools_y(has_active_release: bool, presets_len: usize, hist_count: usize) -> i32 {
+    let hist = hist_count.min(MAX_FREE_HISTORY) as i32;
+    let y = free_hist_card_y(has_active_release, presets_len);
+    if hist > 0 {
+        y + 44 + hist * 38 + 46
+    } else {
+        y
+    }
+}
+
+fn free_tool_rect(has_active: bool, presets_len: usize, hist_count: usize, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let y = free_tools_y(has_active, presets_len, hist_count) + 2 + idx as i32 * FREE_ROW_H;
+    (ox + P, y, cw - 2 * P, FREE_ROW_H)
 }
 
 pub fn free_content_bottom_with(
@@ -1241,13 +1772,7 @@ pub fn free_content_bottom_with(
     presets_len: usize,
     hist_count: usize,
 ) -> i32 {
-    let list_bottom = free_list_y(has_active_release) + presets_len as i32 * FREE_ROW_H + 16;
-    let hist = hist_count.min(MAX_FREE_HISTORY);
-    if hist > 0 {
-        free_hist_card_y(has_active_release, presets_len) + 34 + hist as i32 * 34 + 12 + 52
-    } else {
-        list_bottom + 54
-    }
+    free_tools_y(has_active_release, presets_len, hist_count) + FREE_TOOLS.len() as i32 * FREE_ROW_H + 18 + 34 + 16
 }
 
 pub fn free_content_bottom(presets_len: usize, hist_count: usize) -> i32 {
@@ -1306,24 +1831,45 @@ pub fn scrollbar_track_rect(
     }
 }
 
-pub fn top_account_chip_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + cw - P - 210, 11, 210, 30)
-}
-
 pub fn top_mode_chip_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + cw - P - 428, 11, 208, 30)
+    let w = if cw < 640 { 150 } else { 236 };
+    (ox + cw - P - w, 22, w, 32)
 }
 
+/// Main status card of the Backup tab.
+pub fn backup_status_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + P, TAB_BAR_H + 4, (cw - 2 * P - 12) * 63 / 100, 160)
+}
+
+/// Library gauge, to the right of the status card.
+fn backup_gauge_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let (x, y, w, h) = backup_status_rect(canvas_w);
+    let gx = x + w + 12;
+    (gx, y, ox + cw - P - gx, h)
+}
+
+/// Photos-by-year chart: only when the window is tall enough and no release card is shown.
+fn backup_chart_rect(footer: Footer, canvas_w: i32, canvas_h: i32) -> Option<(i32, i32, i32, i32)> {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    let y = TAB_BAR_H + 344;
+    let h = (canvas_h - FOOTER_HEIGHT - 2 - y).min(260);
+    (footer.height <= HEIGHT && h >= 150).then_some((ox + P, y, cw - 2 * P, h))
+}
+
+/// Index of the clickable "ready to free up" figure.
+pub const KPI_FREE: i32 = 3;
+
+/// One of the four figures under the status card.
 pub fn backup_kpi_rect(idx: i32, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    let usable = cw - 2 * P;
-    let gap = 12;
-    let w = (usable - 2 * gap) / 3;
+    let (usable, gap) = (cw - 2 * P, 12);
+    let w = (usable - 3 * gap) / 4;
     let x = ox + P + idx * (w + gap);
-    let final_w = if idx == 2 { usable - 2 * (w + gap) } else { w };
-    (x, TAB_BAR_H + 62, final_w, 106)
+    let final_w = if idx == KPI_FREE { usable - 3 * (w + gap) } else { w };
+    (x, TAB_BAR_H + 176, final_w, 88)
 }
 
 pub fn backup_release_card_rect(
@@ -1335,42 +1881,39 @@ pub fn backup_release_card_rect(
         return None;
     }
     let (ox, cw) = desktop_bounds(canvas_w);
-    Some((ox + P, TAB_BAR_H + 392, cw - 2 * P, RELEASE_HEIGHT))
+    Some((ox + P, TAB_BAR_H + 344, cw - 2 * P, RELEASE_HEIGHT))
 }
 
 pub fn backup_dest_card_rect(
-    footer: Footer,
+    _footer: Footer,
     canvas_w: i32,
     _canvas_h: i32,
 ) -> Option<(i32, i32, i32, i32)> {
-    if footer.height > HEIGHT {
-        return None;
-    }
     let (ox, cw) = desktop_bounds(canvas_w);
-    Some((ox + P, TAB_BAR_H + 392, cw - 2 * P, 58))
+    Some((ox + P, TAB_BAR_H + 276, cw - 2 * P, 56))
 }
 
 pub fn free_active_open_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + cw - P - 124, FREE_BASE_Y + 8, 112, 24)
+    (ox + cw - P - 142, FREE_BASE_Y + 7, 128, 28)
 }
 
 pub fn free_active_pause_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + cw - P - 214, FREE_BASE_Y + 8, 84, 24)
+    (ox + cw - P - 236, FREE_BASE_Y + 7, 86, 28)
 }
 
 pub fn free_quick_goal_rect(has_active: bool, idx: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
     let gy = free_goal_y(has_active);
-    let x0 = ox + cw - P - 306;
-    (x0 + idx as i32 * 64, gy + 14, 58, 26)
+    let x0 = ox + cw - P - 316;
+    (x0 + idx as i32 * 66, gy + 16, 60, 30)
 }
 
 pub fn free_quick_order_rect(has_active: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
     let gy = free_goal_y(has_active);
-    (ox + cw - P - 112, gy + 14, 100, 26)
+    (ox + cw - P - 114, gy + 16, 100, 30)
 }
 
 const DROPDOWN_ITEM_H: i32 = 28;
@@ -1473,7 +2016,7 @@ pub fn free_icloud_btn_rect(
 ) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
     let card_y = free_hist_card_y(has_active, presets_len);
-    (ox + cw - P - 126, card_y + 6, 114, 24)
+    (ox + cw - P - 142, card_y + 8, 128, 28)
 }
 
 pub fn free_restore_btn_rect_with(
@@ -1484,8 +2027,8 @@ pub fn free_restore_btn_rect_with(
 ) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
     let card_y = free_hist_card_y(has_active, presets_len);
-    let row_y = card_y + 34 + idx as i32 * 34;
-    (ox + cw - P - 104, row_y + 4, 92, 26)
+    let row_y = card_y + 44 + idx as i32 * 38;
+    (ox + cw - P - 110, row_y + 5, 96, 28)
 }
 
 pub fn free_restore_btn_rect(
@@ -1497,25 +2040,22 @@ pub fn free_restore_btn_rect(
 }
 
 pub fn free_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = (cw - 2 * P - 24) / 4;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
-    (ox + P + idx * (w + 8), y, w, 34)
+    footer_button_rect(idx, 2, canvas_w, canvas_h)
 }
 
 pub fn accounts_open_dest_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + cw - P - 92, TAB_BAR_H + 78, 80, 26)
+    (ox + cw - P - 106, TAB_BAR_H + 19, 92, 30)
 }
 
 pub fn accounts_sync_all_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    (ox + P, TAB_BAR_H + 126, cw - 2 * P, 48)
+    (ox + P, TAB_BAR_H + 76, cw - 2 * P, 60)
 }
 
-const SET_SYNC_Y: i32 = TAB_BAR_H + 80;
-const SET_ROW_H: i32 = 46;
-const SET_SCOPE_Y: i32 = SET_SYNC_Y + SET_ROW_H * 4 + 34;
+const SET_SYNC_Y: i32 = TAB_BAR_H + 34;
+const SET_ROW_H: i32 = 52;
+const SET_SCOPE_Y: i32 = SET_SYNC_Y + SET_ROW_H * 4 + 50;
 
 fn settings_scope_card_h(use_periods: bool) -> i32 {
     if use_periods {
@@ -1526,11 +2066,11 @@ fn settings_scope_card_h(use_periods: bool) -> i32 {
 }
 
 fn settings_storage_card_y(use_periods: bool) -> i32 {
-    SET_SCOPE_Y + settings_scope_card_h(use_periods) + 34
+    SET_SCOPE_Y + settings_scope_card_h(use_periods) + 48
 }
 
 fn settings_app_card_y(use_periods: bool) -> i32 {
-    settings_storage_card_y(use_periods) + SET_ROW_H * 5 + 34
+    settings_storage_card_y(use_periods) + SET_ROW_H * 5 + 50
 }
 
 /// Total scrollable content height of Settings tab at 96 dpi.
@@ -1633,13 +2173,10 @@ pub fn settings_app_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32
 }
 
 pub fn settings_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = (cw - 2 * P - 8) / 2;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
-    (ox + P + idx * (w + 8), y, w, 34)
+    footer_button_rect(idx, 2, canvas_w, canvas_h)
 }
 
-const LOGS_CARD_TOP: i32 = TAB_BAR_H + 80;
+const LOGS_CARD_TOP: i32 = TAB_BAR_H + 76;
 const LOGS_LINE_H: i32 = 17;
 
 /// Number of log lines that fit vertically in the Logs card at 96 dpi.
@@ -1651,29 +2188,26 @@ pub fn logs_visible_lines(canvas_h: i32) -> usize {
 /// Rectangle `(x, y, w, h)` of a log source pill (`App` / `iCloud`) at 96 dpi.
 pub fn logs_source_rect(source: LogSource, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
-    let pill_w = 72;
-    let gap = 6;
-    let total = pill_w * 3 + gap * 2;
-    let start_x = ox + cw - P - total;
+    let (pill_w, gap) = (((cw - 2 * P - 110) / 4).min(92), 2);
+    let start_x = ox + P + 3;
     let i = match source {
-        LogSource::Summary => 2,
-        LogSource::App => 0,
-        LogSource::Bridge => 1,
+        LogSource::Metrics => 0,
+        LogSource::Summary => 3,
+        LogSource::App => 1,
+        LogSource::Bridge => 2,
     };
-    (start_x + i * (pill_w + gap), TAB_BAR_H + 14, pill_w, 26)
+    (start_x + i * (pill_w + gap), TAB_BAR_H + 7, pill_w, 28)
 }
 
 /// Rectangle `(x, y, w, h)` of a footer button in the Logs tab (5 buttons) at 96 dpi.
 pub fn logs_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = (cw - 2 * P - 32) / 5;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
-    (ox + P + idx * (w + 8), y, w, 34)
+    footer_button_rect(idx, 5, canvas_w, canvas_h)
 }
 
 const MAX_ACCOUNT_ROWS: usize = 6;
-const ACCOUNT_ROW_H: i32 = 46;
-const ACCOUNTS_LIST_Y: i32 = TAB_BAR_H + 202;
+const ACCOUNT_ROW_H: i32 = 54;
+const ACCOUNTS_LIST_Y: i32 = TAB_BAR_H + 182;
+const HELP_ROW_H: i32 = 68;
 
 /// Rectangle `(x, y, w, h)` of an account row in the Accounts tab at 96 dpi.
 pub fn account_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
@@ -1688,10 +2222,7 @@ pub fn account_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
 
 /// Rectangle `(x, y, w, h)` of a footer button in the Accounts tab at 96 dpi.
 pub fn accounts_footer_rect(idx: i32, canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = (cw - 2 * P - 16) / 3;
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
-    (ox + P + idx * (w + 8), y, w, 34)
+    footer_button_rect(idx, 3, canvas_w, canvas_h)
 }
 
 pub const HELP_TABS: [(Tab, T); 4] = [
@@ -1704,19 +2235,16 @@ pub const HELP_TABS: [(Tab, T); 4] = [
 pub fn help_step_row_rect(index: usize, canvas_w: i32) -> (i32, i32, i32, i32) {
     let (ox, cw) = desktop_bounds(canvas_w);
     (
-        ox + P + 8,
-        TAB_BAR_H + 158 + index as i32 * 48,
-        cw - 2 * P - 16,
-        44,
+        ox + P,
+        TAB_BAR_H + 36 + index as i32 * HELP_ROW_H,
+        cw - 2 * P,
+        HELP_ROW_H,
     )
 }
 
 /// Rectangle `(x, y, w, h)` of the footer button in the Help tab at 96 dpi.
 pub fn help_footer_rect(canvas_w: i32, canvas_h: i32) -> (i32, i32, i32, i32) {
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let w = 180.min(cw - 2 * P);
-    let y = canvas_h - FOOTER_HEIGHT + (FOOTER_HEIGHT - 34) / 2;
-    (ox + cw - P - w, y, w, 34)
+    footer_button_rect(0, 1, canvas_w, canvas_h)
 }
 
 fn in_rect(x: f64, y: f64, (rx, ry, rw, rh): (i32, i32, i32, i32)) -> bool {
@@ -1743,9 +2271,7 @@ pub fn hit_at(
             return Some(Hit::Tab(t_item));
         }
     }
-    if in_rect(x, y, sidebar_account_rect(canvas_h))
-        || in_rect(x, y, top_account_chip_rect(canvas_w))
-    {
+    if in_rect(x, y, sidebar_account_rect(canvas_h)) {
         return Some(Hit::BackupAccountChip);
     }
     if in_rect(x, y, top_mode_chip_rect(canvas_w)) {
@@ -1816,7 +2342,7 @@ pub fn hit_at(
             if let Some(b) = desktop_button_at_in(x, y, footer, canvas_w, canvas_h) {
                 return Some(Hit::BackupButton(b));
             }
-            if in_rect(x, y, backup_kpi_rect(2, canvas_w)) {
+            if in_rect(x, y, backup_kpi_rect(KPI_FREE, canvas_w)) {
                 return Some(Hit::BackupFreeKpi);
             }
             if let Some(rc) = backup_release_card_rect(footer, canvas_w, canvas_h) {
@@ -1865,12 +2391,6 @@ pub fn hit_at(
             if in_rect(x, y, free_footer_rect(1, canvas_w, canvas_h)) {
                 return Some(Hit::FreeVerifyAll);
             }
-            if in_rect(x, y, free_footer_rect(2, canvas_w, canvas_h)) {
-                return Some(Hit::FreeVerifyFolder);
-            }
-            if in_rect(x, y, free_footer_rect(3, canvas_w, canvas_h)) {
-                return Some(Hit::FreeViewDeleted);
-            }
             if y < TAB_BAR_H as f64 || y >= (canvas_h - FOOTER_HEIGHT) as f64 {
                 return None;
             }
@@ -1918,6 +2438,11 @@ pub fn hit_at(
                     free_restore_btn_rect_with(has_act, presets.len(), idx, canvas_w),
                 ) {
                     return Some(Hit::FreeRestore(idx));
+                }
+            }
+            for (i, (hit, ..)) in FREE_TOOLS.into_iter().enumerate() {
+                if in_rect(x, fy, free_tool_rect(has_act, presets.len(), hist_count, i, canvas_w)) {
+                    return Some(hit);
                 }
             }
             None
@@ -2037,6 +2562,7 @@ pub fn hit_at(
             None
         }
         Tab::Logs => {
+            if in_rect(x, y, logs_source_rect(LogSource::Metrics, canvas_w)) { return Some(Hit::LogsSource(LogSource::Metrics)); }
             if in_rect(x, y, logs_source_rect(LogSource::Summary, canvas_w)) {
                 return Some(Hit::LogsSource(LogSource::Summary));
             }
@@ -2093,18 +2619,7 @@ pub fn paint_window(
     pulse: f32,
 ) {
     match tab {
-        Tab::Backup => paint_backup_body(
-            l,
-            v,
-            dark,
-            scale,
-            hover,
-            pulse,
-            TAB_BAR_H,
-            Some(accounts),
-            Some(settings),
-            Some(free),
-        ),
+        Tab::Backup => paint_dashboard(l, v, dark, scale, hover, pulse, accounts, free, settings),
         Tab::Accounts => paint_accounts_body(l, accounts, dark, scale, hover),
         Tab::FreeSpace => paint_free_body(l, free, dark, scale, hover, pulse),
         Tab::Settings => paint_settings_body(l, settings, dark, scale, hover),
@@ -2112,7 +2627,7 @@ pub fn paint_window(
         Tab::Help => paint_help_body(l, dark, scale, hover),
     }
     paint_shell(
-        l, tab, v, accounts, free, settings, dark, scale, hover, pulse,
+        l, tab, v, accounts, free, settings, logs, dark, scale, hover, pulse,
     );
 }
 
@@ -2132,6 +2647,16 @@ fn cached_app_icon(side: u32) -> Vec<u8> {
     rgba
 }
 
+/// What the selected source of the Activity tab shows.
+fn logs_purpose(source: LogSource) -> T {
+    match source {
+        LogSource::Metrics => T::MetricsDescription,
+        LogSource::Summary => T::SummaryDescription,
+        LogSource::App => T::LogsSubApp,
+        LogSource::Bridge => T::LogsSubPuente,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shell(
     l: &mut Canvas,
@@ -2140,334 +2665,105 @@ fn paint_shell(
     accounts: &AccountsView,
     free: &FreeSpaceView,
     settings: &SettingsView,
+    logs: &LogsView,
     dark: bool,
     scale: f32,
     hover: Option<Hit>,
     pulse: f32,
 ) {
-    let p = if dark { &DARK } else { &LIGHT };
-    let e = |x: i32| x as f32 * scale;
-    let (w, h) = (l.width as f32, l.height as f32);
-    let canvas_w = (w / scale).round() as i32;
-    let canvas_h = (h / scale).round() as i32;
-    let (ox, _) = desktop_bounds(canvas_w);
-    let sw = e(SIDEBAR_W);
-    let settings_dirty = settings.dirty && !settings.saved_flash;
-
-    // 1. Top Header Bar (to the right of the sidebar, cleanly clipping scrolled content).
-    l.box_fill(sw, 0.0, w - sw, e(TAB_BAR_H), 0.0, p.footer, 1.0);
-    l.box_fill(
-        sw,
-        e(TAB_BAR_H) - scale.round().max(1.0),
-        w - sw,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-
-    // Live health status pill on left of Top Header Bar.
-    let ind_color = match v.indicator {
-        Indicator::Live => p.green,
-        Indicator::UpToDate | Indicator::Waiting => p.green,
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let (ox, _) = desktop_bounds(cw);
+    let ind = match v.indicator {
+        Indicator::Live | Indicator::UpToDate | Indicator::Waiting => p.green,
         Indicator::Paused | Indicator::SignIn | Indicator::Attention => p.orange,
         Indicator::Error => p.red,
     };
-    let f_sm_b = Font::new(e(12), true);
-    let status_lbl = v.indicator.text();
-    let status_w = (text_width(l.dc, &f_sm_b, status_lbl) + e(34)).max(e(92));
-    l.box_fill(
-        e(ox + P),
-        e(12),
-        status_w,
-        e(28),
-        e(14),
-        ind_color,
-        if dark { 0.16 } else { 0.11 },
-    );
-    let dot_cx = e(ox + P + 14);
-    let dot_cy = e(26);
-    if v.indicator.pulses() {
-        let radius = e(4) + e(5) * pulse;
-        l.box_fill(
-            dot_cx - radius,
-            dot_cy - radius,
-            radius * 2.0,
-            radius * 2.0,
-            radius,
-            ind_color,
-            0.35 * (1.0 - pulse),
-        );
-    }
-    l.box_fill(
-        dot_cx - e(4),
-        dot_cy - e(4),
-        e(8),
-        e(8),
-        e(4),
-        ind_color,
-        1.0,
-    );
 
-    // Active Sync Mode chip + Account profile chip on right of Top Header Bar.
-    let (mx, my, mw, mh) = top_mode_chip_rect(canvas_w);
-    let mode_hov = hover == Some(Hit::BackupModeChip);
-    l.box_fill(
-        e(mx),
-        e(my),
-        e(mw),
-        e(mh),
-        e(15),
-        if mode_hov { p.accent } else { p.card_border },
-        1.0,
-    );
-    l.box_fill(
-        e(mx) + 1.0,
-        e(my) + 1.0,
-        e(mw) - 2.0,
-        e(mh) - 2.0,
-        e(14),
-        if mode_hov { p.btn_hover } else { p.card },
-        1.0,
-    );
-
-    let (ax, ay, aw, ah) = top_account_chip_rect(canvas_w);
-    let acc_hov = hover == Some(Hit::BackupAccountChip);
-    l.box_fill(
-        e(ax),
-        e(ay),
-        e(aw),
-        e(ah),
-        e(15),
-        if acc_hov { p.accent } else { p.card_border },
-        1.0,
-    );
-    l.box_fill(
-        e(ax) + 1.0,
-        e(ay) + 1.0,
-        e(aw) - 2.0,
-        e(ah) - 2.0,
-        e(14),
-        if acc_hov { p.btn_hover } else { p.card },
-        1.0,
-    );
-    l.box_fill(e(ax + 4), e(ay + 4), e(22), e(22), e(11), p.accent_btn, 1.0);
-    paint_chevron(
-        l,
-        e(ax + aw - 13),
-        e(ay + ah / 2),
-        3.0 * scale,
-        false,
-        p.secondary,
-        scale,
-    );
-
-    // 2. Fixed Left Sidebar Rail (Donezo / Coinview inspired).
-    l.box_fill(0.0, 0.0, sw, h, 0.0, p.footer, 1.0);
-    l.box_fill(
-        sw - scale.round().max(1.0),
-        0.0,
-        scale.round().max(1.0),
-        h,
-        0.0,
-        p.line,
-        1.0,
-    );
-
-    // Brand header badge + cached app icon.
-    l.box_fill(
-        e(16),
-        e(14),
-        e(32),
-        e(32),
-        e(9),
-        p.accent_btn,
-        if dark { 0.24 } else { 0.14 },
-    );
-    let side = e(22).round() as i32;
-    let glyph = cached_app_icon(side as u32);
-    l.image(&glyph, side, e(21).round() as i32, e(19).round() as i32);
-
-    // Navigation items with left emerald active indicator pill.
-    for tab in Tab::ALL {
-        let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
-        let is_active = tab == active_tab;
-        let is_hover = hover == Some(Hit::Tab(tab));
-        if is_active {
-            // Signature Donezo vertical left indicator bar + soft emerald pill background.
-            l.box_fill(0.0, e(ty + 6), e(4), e(th - 12), e(2), p.accent_btn, 1.0);
-            l.box_fill(
-                e(tx),
-                e(ty),
-                e(tw),
-                e(th),
-                e(9),
-                p.accent_btn,
-                if dark { 0.22 } else { 0.12 },
-            );
-        } else if is_hover {
-            l.box_fill(e(tx), e(ty), e(tw), e(th), e(9), p.btn_hover, 0.9);
-        }
-        if tab == Tab::FreeSpace && free.all_bytes > 0 {
-            l.box_fill(
-                e(tx + tw - 54),
-                e(ty + 8),
-                e(46),
-                e(20),
-                e(10),
-                p.accent_btn,
-                if is_active { 1.0 } else { 0.16 },
-            );
-        }
-        if tab == Tab::Settings && settings_dirty {
-            l.box_fill(e(tx + tw - 16), e(ty + 14), e(8), e(8), e(4), p.orange, 1.0);
-        }
-    }
-
-    // Bottom Sidebar Account & Status Mini-Card.
-    let (sax, say, saw, sah) = sidebar_account_rect(canvas_h);
-    l.box_fill(
-        e(sax),
-        e(say),
-        e(saw),
-        e(sah),
-        e(11),
-        if acc_hov { p.accent } else { p.card_border },
-        1.0,
-    );
-    l.box_fill(
-        e(sax) + 1.0,
-        e(say) + 1.0,
-        e(saw) - 2.0,
-        e(sah) - 2.0,
-        e(10),
-        if acc_hov { p.btn_hover } else { p.card },
-        1.0,
-    );
-    l.box_fill(
-        e(sax + 10),
-        e(say + 14),
-        e(32),
-        e(32),
-        e(16),
-        p.accent_btn,
-        1.0,
-    );
-    l.box_fill(e(sax + 34), e(say + 38), e(10), e(10), e(5), ind_color, 1.0);
-
-    // ---- Shell Text ----
-    let f_brand = Font::new(e(16), true);
-    let f_xs = Font::new(e(10), true);
-    let f_sm = Font::new(e(11), false);
-    let f_tab = Font::new(e(13), true);
-    let f_tab_norm = Font::new(e(13), false);
-    let f_icon = Font::family(e(15), false, "Segoe MDL2 Assets");
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-
-    // Top bar text.
-    text(
-        dc,
-        &f_sm_b,
-        status_lbl,
-        ind_color,
-        (e(ox + P + 24), e(12), status_w - e(28), e(28)),
-        Align::Left,
-    );
-    let mode_lbl = {
-        let sync_part = if !settings.auto_save {
-            t(T::CopiaModoSoloListar).to_string()
-        } else if settings.auto_check {
-            crate::i18n::tf(T::CopiaModoAuto, &[("h", &settings.interval_hours)])
-        } else {
-            t(T::CopiaModoManual).to_string()
-        };
-        let scope_part = if settings.use_periods && !settings.periods_input.trim().is_empty() {
-            crate::i18n::tf(
-                T::CopiaAlcancePeriodos,
-                &[("p", &settings.periods_input.trim())],
-            )
-        } else {
-            t(T::CopiaAlcanceTodo).to_string()
-        };
-        format!("{sync_part} · {scope_part}")
+    // Header: title and purpose of the tab (stay visible while scrolling), live status, and backup mode.
+    pen.fill((SIDEBAR_W, 0, cw - SIDEBAR_W + 1, TAB_BAR_H), 0, p.bg, 1.0);
+    let scrolled = match active_tab {
+        Tab::FreeSpace => free.scroll.min(free_max_scroll_for(free, ch)) > 0,
+        Tab::Settings => settings.scroll.min(settings_max_scroll(settings.use_periods, ch)) > 0,
+        _ => false,
     };
-    text(
-        dc,
-        &f_sm,
-        &mode_lbl,
-        p.secondary,
-        (e(mx + 12), e(my), e(mw - 24), e(mh)),
-        Align::Center,
-    );
+    if scrolled {
+        pen.fade(TAB_BAR_H, true);
+    }
+    let mode = top_mode_chip_rect(cw);
+    let (title, sub) = match active_tab {
+        Tab::Backup => (T::DashTitulo, T::DashSub),
+        Tab::FreeSpace => (T::LibTabTitulo, T::LibTabSub),
+        Tab::Accounts => (T::CuentasTitulo, T::CuentasSub),
+        Tab::Settings => (T::AjustesTitulo, T::AjustesSub),
+        Tab::Logs => (T::TabLogs, logs_purpose(logs.source)),
+        Tab::Help => (T::AyudaTitulo, T::AyudaDesc),
+    };
+    // A failed save replaces the purpose of the tab.
+    let error = match active_tab {
+        Tab::Accounts => accounts.save_error.as_deref(),
+        Tab::Settings => settings.save_error.as_deref(),
+        _ => None,
+    };
+    let (sub, sub_color) = error.map_or((t(sub), p.secondary), |e| (e, p.red));
+    let status = v.indicator.text();
+    let status_w = pen.width(12, true, status) + 34;
+    let status_x = mode.0 - 8 - status_w;
+    let head_w = status_x - ox - P - 12;
+    pen.text_fit([22, 18], t(title), p.text, (ox + P, 13, head_w, 30), Align::Left);
+    pen.text(12, false, sub, sub_color, (ox + P, 43, head_w, 18), Align::Left);
+    pen.fill((status_x, mode.1, status_w, mode.3), mode.3 / 2, ind, if dark { 0.13 } else { 0.10 });
+    let (dx, dy) = (status_x + 12, mode.1 + mode.3 / 2);
+    if v.indicator.pulses() {
+        let (x, y, ..) = pen.px((dx + 4, dy, 0, 0));
+        let r = (4.0 + 5.0 * pulse) * scale;
+        pen.l.box_fill(x - r, y - r, r * 2.0, r * 2.0, r, ind, 0.35 * (1.0 - pulse));
+    }
+    pen.fill((dx, dy - 4, 8, 8), 4, ind, 1.0);
+    pen.text(12, true, status, ind, (status_x + 25, mode.1, status_w - 27, mode.3), Align::Left);
 
-    let acc_lbl = accounts
-        .active
-        .as_deref()
-        .unwrap_or_else(|| t(T::BotIniciarSesion));
-    let initial: String = acc_lbl
-        .chars()
-        .next()
-        .unwrap_or('i')
-        .to_uppercase()
-        .collect();
-    text(
-        dc,
-        &f_sm_b,
-        &initial,
-        [255, 255, 255],
-        (e(ax + 4), e(ay + 4), e(22), e(22)),
-        Align::Center,
-    );
-    text(
-        dc,
-        &f_sm_b,
-        acc_lbl,
-        p.text,
-        (e(ax + 32), e(ay), e(aw - 52), e(ah)),
-        Align::Left,
-    );
+    let when = if !settings.auto_save {
+        t(T::CopiaModoSoloListar).to_string()
+    } else if settings.auto_check {
+        crate::i18n::tf(T::CopiaModoAuto, &[("h", &settings.interval_hours)])
+    } else {
+        t(T::CopiaModoManual).to_string()
+    };
+    let periods = settings.periods_input.trim();
+    let scope = if settings.use_periods && !periods.is_empty() {
+        crate::i18n::tf(T::CopiaAlcancePeriodos, &[("p", &periods)])
+    } else {
+        t(T::CopiaAlcanceTodo).to_string()
+    };
+    let hot = hover == Some(Hit::BackupModeChip);
+    pen.frame(mode, mode.3 / 2, if hot { p.accent } else { p.card_border }, if hot { p.btn_hover } else { p.card });
+    // The whole mode when it fits; otherwise only the schedule, never a cut-off scope.
+    let full = format!("{when} · {scope}");
+    let mode_text = if pen.width(12, false, &full) <= mode.2 - 24 { full } else { when };
+    pen.text(12, false, &mode_text, p.secondary, (mode.0 + 12, mode.1, mode.2 - 24, mode.3), Align::Center);
 
-    // Sidebar brand & section headers.
-    text(
-        dc,
-        &f_brand,
-        "iCopy",
-        p.text,
-        (e(56), e(13), e(80), e(20)),
-        Align::Left,
-    );
-    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
-    text(
-        dc,
-        &f_sm,
-        &ver,
-        p.secondary,
-        (e(56), e(33), e(80), e(14)),
-        Align::Left,
-    );
-
-    text(
-        dc,
-        &f_xs,
-        t(T::NavSecPrincipal),
-        p.secondary,
-        (e(20), e(70), e(SIDEBAR_W - 32), e(16)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_xs,
-        t(T::NavSecSistema),
-        p.secondary,
-        (e(20), e(222), e(SIDEBAR_W - 32), e(16)),
-        Align::Left,
-    );
-
+    // Sidebar: a card floating over the page.
+    pen.fill((0, 0, SIDEBAR_W, ch + 1), 0, p.bg, 1.0);
+    pen.card((12, 12, SIDEBAR_W - 12, ch - 24), false);
+    let side = (30.0 * scale).round() as i32;
+    let glyph = cached_app_icon(side as u32);
+    pen.l.image(&glyph, side, (28.0 * scale).round() as i32, (30.0 * scale).round() as i32);
+    pen.text(16, true, "iCopy", p.text, (67, 27, 90, 21), Align::Left);
+    pen.text(11, false, concat!("v", env!("CARGO_PKG_VERSION")), p.secondary, (67, 47, 90, 15), Align::Left);
+    for (key, y) in [(T::NavSecPrincipal, 82), (T::NavSecSistema, 242)] {
+        pen.text(10, true, t(key), p.gray, (34, y, SIDEBAR_W - 50, 16), Align::Left);
+    }
     for tab in Tab::ALL {
-        let (tx, ty, tw, th) = tab_rect(tab, canvas_w);
-        let is_active = tab == active_tab;
-        let glyph_ch = match tab {
+        let r @ (x, y, w, h) = tab_rect(tab, cw);
+        let active = tab == active_tab;
+        if active {
+            pen.fill(r, 10, p.accent_btn, if dark { 0.30 } else { 0.10 });
+            pen.fill((12, y + 9, 4, h - 18), 2, p.accent, 1.0);
+        } else if hover == Some(Hit::Tab(tab)) {
+            pen.fill(r, 10, p.btn_hover, 1.0);
+        }
+        let glyph = match tab {
             Tab::Backup => "\u{E753}",
             Tab::FreeSpace => "\u{E74D}",
             Tab::Accounts => "\u{E77B}",
@@ -2475,440 +2771,103 @@ fn paint_shell(
             Tab::Logs => "\u{E9D5}",
             Tab::Help => "\u{E897}",
         };
-        let (font, color) = if is_active {
-            (&f_tab, p.accent)
-        } else {
-            (&f_tab_norm, p.text)
-        };
-        let icon_col = if is_active { p.accent } else { p.secondary };
-        text(
-            dc,
-            &f_icon,
-            glyph_ch,
-            icon_col,
-            (e(tx + 10), e(ty), e(22), e(th)),
-            Align::Center,
-        );
-        let lbl_w = if tab == Tab::FreeSpace && free.all_bytes > 0 {
-            tw - 94
-        } else {
-            tw - 44
-        };
-        text(
-            dc,
-            font,
-            tab.label(),
-            color,
-            (e(tx + 38), e(ty), e(lbl_w), e(th)),
-            Align::Left,
-        );
-        if tab == Tab::FreeSpace && free.all_bytes > 0 {
-            let b_txt = crate::tray::panel::bytes_dec(free.all_bytes);
-            let b_col = if is_active { [255, 255, 255] } else { p.accent };
-            text(
-                dc,
-                &f_xs,
-                &b_txt,
-                b_col,
-                (e(tx + tw - 54), e(ty + 8), e(46), e(20)),
-                Align::Center,
-            );
+        pen.icon(15, glyph, if active { p.accent } else { p.secondary }, (x + 10, y, 22, h));
+        let badge = (tab == Tab::FreeSpace && free.all_bytes > 0).then(|| crate::tray::panel::bytes_dec(free.all_bytes));
+        let reserve = badge.as_ref().map_or(20, |size| pen.width(11, true, size) + 16);
+        pen.text(13, active, tab.label(), if active { p.text } else { p.secondary }, (x + 40, y, w - 40 - reserve, h), Align::Left);
+        if let Some(size) = &badge {
+            pen.text(11, true, size, if active { p.accent } else { p.secondary }, (x + w - 70, y, 60, h), Align::Right);
+        }
+        if tab == Tab::Settings && settings.dirty && !settings.saved_flash {
+            pen.fill((x + w - 18, y + h / 2 - 4, 8, 8), 4, p.orange, 1.0);
         }
     }
 
-    // Sidebar bottom account mini-card text.
-    text(
-        dc,
-        &f_tab,
-        &initial,
-        [255, 255, 255],
-        (e(sax + 10), e(say + 14), e(32), e(32)),
-        Align::Center,
-    );
-    text(
-        dc,
-        &f_sm_b,
-        acc_lbl,
-        p.text,
-        (e(sax + 48), e(say + 12), e(saw - 56), e(18)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_sm,
-        status_lbl,
-        p.secondary,
-        (e(sax + 48), e(say + 32), e(saw - 56), e(16)),
-        Align::Left,
-    );
+    // Account card (opens Accounts).
+    let r @ (x, y, w, h) = sidebar_account_rect(ch);
+    let hot = hover == Some(Hit::BackupAccountChip);
+    pen.frame(r, 14, if hot { p.accent } else { p.bg }, if hot { p.btn_hover } else { p.bg });
+    let account = accounts.active.as_deref().unwrap_or_else(|| t(T::BotIniciarSesion));
+    let initial: String = account.chars().next().unwrap_or('i').to_uppercase().collect();
+    pen.fill((x + 10, y + 14, 32, 32), 16, p.accent_btn, 1.0);
+    pen.text(13, true, &initial, [255, 255, 255], (x + 10, y + 14, 32, 32), Align::Center);
+    pen.text(12, true, account, p.text, (x + 50, y + 12, w - 72, 18), Align::Left);
+    pen.fill((x + 50, y + 37, 6, 6), 3, ind, 1.0);
+    pen.text(11, false, status, p.secondary, (x + 61, y + 32, w - 83, 16), Align::Left);
+    pen.icon(9, CHEVRON, p.secondary, (x + w - 22, y, 14, h));
 }
 
-fn paint_accounts_body(
-    l: &mut Canvas,
-    accounts: &AccountsView,
-    dark: bool,
-    scale: f32,
-    hover: Option<Hit>,
-) {
-    let p = if dark { &DARK } else { &LIGHT };
-    let e = |x: i32| x as f32 * scale;
-    let (w, h) = (l.width as f32, l.height as f32);
-    let canvas_w = (w / scale).round() as i32;
-    let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let left_x = e(ox + P);
-    let usable_w = e(cw - 2 * P);
-    let footer_y = canvas_h - FOOTER_HEIGHT;
+/// "Segoe MDL2 Assets" right chevron.
+const CHEVRON: &str = "\u{E76C}";
 
-    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
-    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
-    l.box_fill(
-        0.0,
-        e(footer_y),
-        w,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-
-    // Base destination card + inline "Open ↗" button.
-    let dest_y = e(TAB_BAR_H + 66);
-    let dest_h = e(50);
-    l.box_fill(left_x, dest_y, usable_w, dest_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        dest_y + 1.0,
-        usable_w - 2.0,
-        dest_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-    let (odx, ody, odw, odh) = accounts_open_dest_rect(canvas_w);
-    let od_hover = hover == Some(Hit::AccountsOpenDest);
-    l.box_fill(e(odx), e(ody), e(odw), e(odh), e(5), p.btn_border, 1.0);
-    l.box_fill(
-        e(odx) + 1.0,
-        e(ody) + 1.0,
-        e(odw) - 2.0,
-        e(odh) - 2.0,
-        e(4),
-        if od_hover { p.btn_hover } else { p.btn },
-        1.0,
-    );
-
-    // Sync all accounts mode card with toggle switch + plain-language explanation.
-    let (sax, say, saw, sah) = accounts_sync_all_rect(canvas_w);
-    let sa_hover = hover == Some(Hit::AccountsSyncAll);
-    l.box_fill(e(sax), e(say), e(saw), e(sah), e(8), p.card_border, 1.0);
-    l.box_fill(
-        e(sax) + 1.0,
-        e(say) + 1.0,
-        e(saw) - 2.0,
-        e(sah) - 2.0,
-        e(7),
-        if sa_hover { p.btn_hover } else { p.card },
-        1.0,
-    );
-    paint_toggle_switch(
-        l,
-        p,
-        scale,
-        e(sax + saw - 52),
-        e(say + 14),
-        accounts.sync_all,
-        sa_hover,
-    );
-
-    // Accounts list card.
+fn paint_accounts_body(l: &mut Canvas, accounts: &AccountsView, dark: bool, scale: f32, hover: Option<Hit>) {
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let (ox, pane_w) = desktop_bounds(cw);
+    let (x, w) = (ox + P, pane_w - 2 * P);
+    pen.background();
     let shown = accounts.accounts.len().min(MAX_ACCOUNT_ROWS);
-    let list_h = e((shown.max(1) as i32) * ACCOUNT_ROW_H + 4);
-    let list_y = e(ACCOUNTS_LIST_Y);
-    l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        list_y + 1.0,
-        usable_w - 2.0,
-        list_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-    for (i, acc) in accounts.accounts.iter().take(shown).enumerate() {
-        let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
-        let is_active = accounts
-            .active
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(acc));
-        let is_hover = hover == Some(Hit::AccountRow(i));
-        if is_hover && !is_active {
-            l.box_fill(
-                e(rx) + 2.0,
-                e(ry),
-                e(rw) - 4.0,
-                e(rh),
-                e(6),
-                p.btn_hover,
-                1.0,
-            );
-        }
-        if i > 0 {
-            l.box_fill(
-                left_x + e(12),
-                e(ry),
-                usable_w - e(24),
-                scale.round().max(1.0),
-                0.0,
-                p.line,
-                0.8,
-            );
-        }
-        // Avatar circle.
-        let av_col = if is_active { p.accent_btn } else { p.track };
-        l.box_fill(e(rx + 12), e(ry + 10), e(26), e(26), e(13), av_col, 1.0);
-        // Right action/status pill.
-        let (px_b, py_b, pw_b, ph_b) = (rx + rw - 92, ry + 10, 80, 26);
-        if is_active {
-            l.box_fill(
-                e(px_b),
-                e(py_b),
-                e(pw_b),
-                e(ph_b),
-                e(13),
-                p.green,
-                if dark { 0.25 } else { 0.14 },
-            );
-            l.box_fill(e(px_b + 10), e(py_b + 10), e(6), e(6), e(3), p.green, 1.0);
-        } else {
-            let b_col = if is_hover { p.accent } else { p.btn_border };
-            l.box_fill(e(px_b), e(py_b), e(pw_b), e(ph_b), e(6), b_col, 1.0);
-            l.box_fill(
-                e(px_b) + 1.0,
-                e(py_b) + 1.0,
-                e(pw_b) - 2.0,
-                e(ph_b) - 2.0,
-                e(5),
-                if is_hover { p.btn_hover } else { p.btn },
-                1.0,
-            );
-        }
-    }
-
-    // Footer buttons: Add account | Sign out (or Sign in) | Change folder...
-    let has_active = accounts.active.is_some();
-    let mid_hit = if has_active {
-        Hit::LogoutActive
-    } else {
-        Hit::SignInActive
-    };
-    let btns = [
-        (0, Hit::AddAccount, true),
-        (1, mid_hit, false),
-        (2, Hit::ChangeDest, false),
-    ];
-    for (idx, hit, primary) in btns {
-        let (bx, by, bw, bh) = accounts_footer_rect(idx, canvas_w, canvas_h);
-        let is_hover = hover == Some(hit);
-        let (bg, border) = if primary {
-            (
-                if is_hover {
-                    p.accent_btn_hover
-                } else {
-                    p.accent_btn
-                },
-                p.accent_btn,
-            )
-        } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
-        l.box_fill(
-            e(bx) + 1.0,
-            e(by) + 1.0,
-            e(bw) - 2.0,
-            e(bh) - 2.0,
-            e(3),
-            bg,
-            1.0,
-        );
-    }
-
-    let f_title = Font::new(e(18), true);
-    let f_sm = Font::new(e(12), false);
-    let f_sm_b = Font::new(e(12), true);
-    let f_norm = Font::new(e(13), false);
-    let f_bold = Font::new(e(13), true);
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-
-    text(
-        dc,
-        &f_title,
-        t(T::CuentasTitulo),
-        p.text,
-        (left_x, e(TAB_BAR_H + 10), usable_w, e(26)),
-        Align::Left,
-    );
-    if let Some(err) = &accounts.save_error {
-        text(
-            dc,
-            &f_sm_b,
-            err,
-            p.red,
-            (left_x, e(TAB_BAR_H + 38), usable_w, e(18)),
-            Align::Left,
-        );
-    } else {
-        text(
-            dc,
-            &f_sm,
-            t(T::CuentasSub),
-            p.secondary,
-            (left_x, e(TAB_BAR_H + 38), usable_w, e(18)),
-            Align::Left,
-        );
-    }
-
-    text(
-        dc,
-        &f_sm_b,
-        t(T::CuentasDestino),
-        p.secondary,
-        (left_x + e(12), dest_y + e(6), usable_w - e(114), e(16)),
-        Align::Left,
-    );
-    let dest_str = accounts
-        .base_dest
-        .as_deref()
-        .unwrap_or_else(|| t(T::CuentasSinDestino));
-    text(
-        dc,
-        &f_norm,
-        dest_str,
-        p.text,
-        (left_x + e(12), dest_y + e(25), usable_w - e(114), e(18)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_sm_b,
-        t(T::CopiaAbrir),
-        p.accent,
-        (e(odx), e(ody), e(odw), e(odh)),
-        Align::Center,
-    );
-
-    text(
-        dc,
-        &f_bold,
-        t(T::CuentasSyncTodas),
-        p.text,
-        (e(sax + 12), e(say + 6), e(saw - 76), e(18)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_sm,
-        t(T::CuentasSyncTodasDesc),
-        p.secondary,
-        (e(sax + 12), e(say + 25), e(saw - 76), e(16)),
-        Align::Left,
-    );
-
-    text(
-        dc,
-        &f_sm_b,
-        t(T::CuentasSecLista),
-        p.accent,
-        (left_x + e(2), e(ACCOUNTS_LIST_Y - 20), usable_w, e(16)),
-        Align::Left,
-    );
-
+    pen.section(t(T::CuentasSecLista), x, ACCOUNTS_LIST_Y, w);
+    pen.card((x, ACCOUNTS_LIST_Y, w, shown.max(1) as i32 * ACCOUNT_ROW_H + 4), false);
     if shown == 0 {
-        text(
-            dc,
-            &f_norm,
-            t(T::CuentasVacio),
-            p.secondary,
-            (
-                left_x + e(12),
-                list_y + e(2),
-                usable_w - e(24),
-                e(ACCOUNT_ROW_H),
-            ),
-            Align::Left,
-        );
-    } else {
-        for (i, acc) in accounts.accounts.iter().take(shown).enumerate() {
-            let (rx, ry, rw, rh) = account_row_rect(i, canvas_w);
-            let is_active = accounts
-                .active
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(acc));
-            let initial: String = acc.chars().next().unwrap_or('i').to_uppercase().collect();
-            let av_text_col = if is_active { [255, 255, 255] } else { p.text };
-            text(
-                dc,
-                &f_bold,
-                &initial,
-                av_text_col,
-                (e(rx + 12), e(ry + 10), e(26), e(26)),
-                Align::Center,
-            );
-            let font = if is_active { &f_bold } else { &f_norm };
-            text(
-                dc,
-                font,
-                acc,
-                p.text,
-                (e(rx + 48), e(ry), e(rw - 148), e(rh)),
-                Align::Left,
-            );
-            let (px_b, py_b, pw_b, ph_b) = (rx + rw - 92, ry + 10, 80, 26);
-            if is_active {
-                text(
-                    dc,
-                    &f_sm_b,
-                    t(T::CuentasActiva),
-                    p.green,
-                    (e(px_b + 18), e(py_b), e(pw_b - 22), e(ph_b)),
-                    Align::Center,
-                );
-            } else {
-                text(
-                    dc,
-                    &f_sm_b,
-                    t(T::CuentasUsar),
-                    p.accent,
-                    (e(px_b), e(py_b), e(pw_b), e(ph_b)),
-                    Align::Center,
-                );
-            }
+        pen.text(13, false, t(T::CuentasVacio), p.secondary, (x + 18, ACCOUNTS_LIST_Y + 2, w - 36, ACCOUNT_ROW_H), Align::Left);
+    }
+    for (i, account) in accounts.accounts.iter().take(shown).enumerate() {
+        let (rx, ry, rw, rh) = account_row_rect(i, cw);
+        let active = accounts.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(account));
+        let hot = !active && hover == Some(Hit::AccountRow(i));
+        if hot {
+            pen.fill((rx + 4, ry + 2, rw - 8, rh - 4), 12, p.btn_hover, 1.0);
+        } else if i > 0 {
+            pen.line(rx + 58, ry, rw - 74);
+        }
+        let initial: String = account.chars().next().unwrap_or('i').to_uppercase().collect();
+        let av = (rx + 14, ry + (rh - 34) / 2, 34, 34);
+        pen.fill(av, 17, if active { p.accent_btn } else { p.track }, 1.0);
+        pen.text(13, true, &initial, if active { [255, 255, 255] } else { p.text }, av, Align::Center);
+        pen.text(13, active, account, p.text, (rx + 58, ry, rw - 176, rh), Align::Left);
+        let pill = (rx + rw - 104, ry + (rh - 26) / 2, 90, 26);
+        if active {
+            pen.fill(pill, 13, p.green, if dark { 0.14 } else { 0.10 });
+            pen.text(12, true, t(T::CuentasActiva), p.green, pill, Align::Center);
+        } else {
+            pen.button(pill, t(T::CuentasUsar), Look::Accent, hot);
         }
     }
 
-    let mid_label = if has_active {
-        t(T::BotCerrarSesion)
+    let y = accounts_open_dest_rect(cw).1 - 15;
+    pen.card((x, y, w, 60), false);
+    pen.badge((x + 14, y + 13), 34, "\u{E8B7}", p.accent);
+    pen.text(12, false, t(T::CuentasDestino), p.secondary, (x + 60, y + 11, w - 180, 18), Align::Left);
+    let dest = accounts.base_dest.as_deref().unwrap_or_else(|| t(T::CuentasSinDestino));
+    pen.text(13, true, dest, p.text, (x + 60, y + 29, w - 180, 20), Align::Left);
+    pen.button(accounts_open_dest_rect(cw), t(T::CopiaAbrir), Look::Accent, hover == Some(Hit::AccountsOpenDest));
+
+    let r @ (x, y, w, _) = accounts_sync_all_rect(cw);
+    let hot = hover == Some(Hit::AccountsSyncAll);
+    pen.card(r, hot);
+    pen.badge((x + 14, y + 13), 34, "\u{E895}", p.accent);
+    pen.text(13, true, t(T::CuentasSyncTodas), p.text, (x + 60, y + 11, w - 130, 19), Align::Left);
+    pen.text(12, false, t(T::CuentasSyncTodasDesc), p.secondary, (x + 60, y + 31, w - 130, 17), Align::Left);
+    let (tx, ty, ..) = pen.px((x + w - 56, y + 20, 0, 0));
+    paint_toggle_switch(pen.l, p, scale, tx, ty, accounts.sync_all, hot);
+
+    pen.footer_bar(false);
+    let (mid, label, look) = if accounts.active.is_some() {
+        (Hit::LogoutActive, T::BotCerrarSesion, Look::Danger)
     } else {
-        t(T::BotIniciarSesion)
+        (Hit::SignInActive, T::BotIniciarSesion, Look::Plain)
     };
-    let labels = [
-        (0, t(T::BotAnadirCuenta), true, p.accent_text),
-        (1, mid_label, false, if has_active { p.red } else { p.text }),
-        (2, t(T::BotCambiarDestino), false, p.text),
-    ];
-    for (idx, label, primary, color) in labels {
-        let (bx, by, bw, bh) = accounts_footer_rect(idx, canvas_w, canvas_h);
-        let font = if primary { &f_bold } else { &f_norm };
-        text(
-            dc,
-            font,
-            label,
-            color,
-            (e(bx), e(by), e(bw), e(bh)),
-            Align::Center,
-        );
+    for (i, (hit, label, look)) in [
+        (Hit::AddAccount, T::BotAnadirCuenta, Look::Primary),
+        (mid, label, look),
+        (Hit::ChangeDest, T::BotCambiarDestino, Look::Plain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pen.button(accounts_footer_rect(i as i32, cw, ch), t(label), look, hover == Some(hit));
     }
 }
 
@@ -2951,1158 +2910,225 @@ fn paint_scrollbar(
     );
 }
 
-fn paint_free_body(
-    l: &mut Canvas,
-    fr: &FreeSpaceView,
-    dark: bool,
-    scale: f32,
-    hover: Option<Hit>,
-    pulse: f32,
-) {
-    let p = if dark { &DARK } else { &LIGHT };
-    let e = |x: i32| x as f32 * scale;
-    let (w, h) = (l.width as f32, l.height as f32);
-    let canvas_w = (w / scale).round() as i32;
-    let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let left_x = e(ox + P);
-    let usable_w = e(cw - 2 * P);
-    let footer_y = canvas_h - FOOTER_HEIGHT;
-    let has_act = fr.active_release.is_some();
+/// A clickable row inside a card: icon, title, explanation, and a chevron.
+#[allow(clippy::too_many_arguments)]
+fn paint_action_row(pen: &mut Pen, r: Area, glyph: &str, title: &str, sub: &str, first: bool, enabled: bool, hot: bool, reserve: i32) {
+    let p = pen.p;
+    let (x, y, w, h) = r;
+    if hot {
+        pen.fill((x + 4, y + 2, w - 8, h - 4), 12, p.btn_hover, 1.0);
+    } else if !first {
+        pen.line(x + 62, y, w - 78);
+    }
+    pen.badge((x + 14, y + (h - 34) / 2), 34, glyph, if enabled { p.accent } else { p.gray });
+    let tw = w - 62 - 40 - reserve;
+    let ty = y + (h - 38) / 2;
+    pen.text(13, true, title, if enabled { p.text } else { p.secondary }, (x + 62, ty, tw, 19), Align::Left);
+    pen.text(12, false, sub, p.secondary, (x + 62, ty + 20, tw, 17), Align::Left);
+    pen.icon(10, CHEVRON, if hot { p.accent } else { p.secondary }, (x + w - 30, y, 14, h));
+}
+
+fn paint_free_body(l: &mut Canvas, fr: &FreeSpaceView, dark: bool, scale: f32, hover: Option<Hit>, pulse: f32) {
+    use crate::i18n::{miles, tf};
+    use crate::tray::panel::bytes_dec;
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let (ox, pane_w) = desktop_bounds(cw);
+    let (x, w) = (ox + P, pane_w - 2 * P);
+    let active = fr.active_release.is_some();
     let presets = fr.presets();
-    let hist_count = fr.recent_deletions.len().min(MAX_FREE_HISTORY);
-    let max_sc = free_max_scroll_for(fr, canvas_h);
-    let sc = fr.scroll.clamp(0, max_sc);
-    let fy = |y: i32| e(y - sc);
+    let hist = fr.recent_deletions.len().min(MAX_FREE_HISTORY);
+    let max_scroll = free_max_scroll_for(fr, ch);
+    let scroll = fr.scroll.clamp(0, max_scroll);
+    pen.background();
+    pen.dy = scroll;
 
-    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
-
-    // Active account pill badge in top-right header.
-    if fr.active_account.is_some() {
-        let pill_w = e(220);
-        let pill_x = left_x + usable_w - pill_w;
-        let pill_y = fy(TAB_BAR_H + 10);
-        l.box_fill(pill_x, pill_y, pill_w, e(24), e(12), p.card_border, 0.9);
-        l.box_fill(
-            pill_x + 1.0,
-            pill_y + 1.0,
-            pill_w - 2.0,
-            e(22),
-            e(11),
-            p.card,
-            1.0,
-        );
-    }
-
-    // 3-step reassuring onboarding strip so users see nothing deletes immediately on click.
-    let strip_y = fy(TAB_BAR_H + 58);
-    let step_gap = e(8);
-    let step_w = (usable_w - 2.0 * step_gap) / 3.0;
-    for i in 0..3 {
-        let sx = left_x + i as f32 * (step_w + step_gap);
-        l.box_fill(sx, strip_y, step_w, e(26), e(13), p.card_border, 0.85);
-        l.box_fill(
-            sx + 1.0,
-            strip_y + 1.0,
-            step_w - 2.0,
-            e(24),
-            e(12),
-            p.card,
-            1.0,
-        );
-        l.box_fill(
-            sx + e(5),
-            strip_y + e(4),
-            e(18),
-            e(18),
-            e(9),
-            p.accent_btn,
-            0.9,
-        );
-    }
-
-    // Optional live/recent release progress banner at top of Free up tab.
-    let act_color = fr.active_release.as_ref().map(|lv| match lv.tone {
-        ReleaseTone::Active => p.amber,
-        ReleaseTone::Done => p.green,
-        ReleaseTone::Problem => p.orange,
-    });
-    if let (Some(lv), Some(col)) = (&fr.active_release, act_color) {
-        let ay = fy(FREE_BASE_Y);
-        let ah = e(FREE_ACTIVE_H);
-        let border = if lv.tone == ReleaseTone::Active {
-            col
-        } else {
-            p.card_border
-        };
-        l.box_fill(left_x, ay, usable_w, ah, e(8), border, 1.0);
-        l.box_fill(
-            left_x + 1.0,
-            ay + 1.0,
-            usable_w - 2.0,
-            ah - 2.0,
-            e(7),
-            p.card,
-            1.0,
-        );
-        l.box_fill(left_x + 1.0, ay + e(8), e(4), ah - e(16), e(2), col, 1.0);
-        let (bx, by, bw) = (left_x + e(14), ay + e(58), usable_w - e(26));
-        l.box_fill(bx, by, bw, e(6), e(3), p.track, 1.0);
-        match lv.fraction {
-            Some(f) if f > 0.0 => {
-                l.box_fill(bx, by, (bw * f as f32).max(e(6)), e(6), e(3), col, 1.0)
-            }
-            Some(_) => {}
-            None => {
-                let seg = bw * 0.3;
-                let x = bx - seg + (bw + seg) * pulse;
-                let (x0, x1) = (x.max(bx), (x + seg).min(bx + bw));
-                if x1 > x0 {
-                    l.box_fill(x0, by, x1 - x0, e(6), e(3), col, 1.0);
-                }
-            }
+    // The three steps: nothing is deleted on the first click.
+    let mut sx = x;
+    for (i, key) in [T::LibPaso1, T::LibPaso2, T::LibPaso3].into_iter().enumerate() {
+        let y = TAB_BAR_H + 4;
+        if i > 0 {
+            pen.icon(8, CHEVRON, p.gray, (sx, y, 12, 20));
+            sx += 22;
         }
-        let (ox_b, oy_b, ow_b, oh_b) = free_active_open_rect(canvas_w);
-        let open_h = hover == Some(Hit::FreeActiveOpen);
-        l.box_fill(e(ox_b), fy(oy_b), e(ow_b), e(oh_b), e(5), p.accent_btn, 1.0);
-        l.box_fill(
-            e(ox_b) + 1.0,
-            fy(oy_b) + 1.0,
-            e(ow_b) - 2.0,
-            e(oh_b) - 2.0,
-            e(4),
-            if open_h {
-                p.accent_btn_hover
-            } else {
-                p.accent_btn
-            },
-            1.0,
-        );
+        pen.fill((sx, y, 20, 20), 10, p.accent, if dark { 0.16 } else { 0.12 });
+        pen.text(11, true, &(i + 1).to_string(), p.accent, (sx, y, 20, 20), Align::Center);
+        let tw = pen.width(12, false, t(key)) + 4;
+        pen.text(12, false, t(key), p.text, (sx + 27, y, tw, 20), Align::Left);
+        sx += 27 + tw + 10;
+    }
+
+    if let Some(lv) = &fr.active_release {
+        let reserve = if fr.release_can_pause { 232 } else { 142 };
+        paint_release_card(&mut pen, (x, FREE_BASE_Y, w, FREE_ACTIVE_H), lv, pulse, false, reserve);
+        pen.button(free_active_open_rect(cw), t(T::LibTabVerProgreso), Look::Primary, hover == Some(Hit::FreeActiveOpen));
         if fr.release_can_pause {
-            let (px_b, py_b, pw_b, ph_b) = free_active_pause_rect(canvas_w);
-            let pause_h = hover == Some(Hit::FreeActivePause);
-            l.box_fill(e(px_b), fy(py_b), e(pw_b), e(ph_b), e(5), p.btn_border, 1.0);
-            l.box_fill(
-                e(px_b) + 1.0,
-                fy(py_b) + 1.0,
-                e(pw_b) - 2.0,
-                e(ph_b) - 2.0,
-                e(4),
-                if pause_h { p.btn_hover } else { p.btn },
-                1.0,
-            );
+            let label = t(if fr.release_paused { T::AsReanudar } else { T::AsPausar });
+            pen.button(free_active_pause_rect(cw), label, Look::Plain, hover == Some(Hit::FreeActivePause));
         }
     }
 
-    // Visual storage breakdown summary card.
-    let sum_y_i = FREE_BASE_Y + free_active_offset(has_act);
-    let sum_y = fy(sum_y_i);
-    let sum_h = e(FREE_SUM_H);
-    l.box_fill(left_x, sum_y, usable_w, sum_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        sum_y + 1.0,
-        usable_w - 2.0,
-        sum_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-    let sum_stripe = if fr.verifying.is_some() {
-        p.accent
-    } else if fr.all_items > 0 {
-        p.green
-    } else {
-        p.gray
-    };
-    l.box_fill(
-        left_x + 1.0,
-        sum_y + e(10),
-        e(4),
-        sum_h - e(20),
-        e(2),
-        sum_stripe,
-        1.0,
-    );
-    if let Some((vd, vt)) = fr.verifying {
-        let frac = if vt > 0 {
-            (vd as f32 / vt as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let (bx, by, bw) = (left_x + e(14), sum_y + e(60), usable_w - e(26));
-        l.box_fill(bx, by, bw, e(8), e(4), p.track, 1.0);
-        if frac > 0.0 {
-            l.box_fill(bx, by, (bw * frac).max(e(8)), e(8), e(4), p.accent, 1.0);
-        }
+    // How much can be freed now.
+    let y = FREE_BASE_Y + free_active_offset(active);
+    pen.hero((x, y, w, FREE_SUM_H), if fr.all_items > 0 || fr.verifying.is_some() { Hero::Good } else { Hero::Paused });
+    let (ix, iw) = (x + 22, w - 44);
+    pen.text(13, false, t(T::LibTabListo), HERO_SOFT, (ix, y + 16, iw, 18), Align::Left);
+    if let Some((done, total)) = fr.verifying {
+        let f = if total > 0 { done as f64 / total as f64 } else { 0.0 };
+        let line = tf(T::LibTabVerifInline, &[("p", &(f * 100.0).round()), ("d", &miles(done as u64)), ("t", &miles(total as u64))]);
+        pen.text_fit([18, 14], &line, WHITE, (ix, y + 42, iw, 28), Align::Left);
+        pen.hero_bar((ix, y + 88, iw, 8), Some(f), pulse);
     } else {
         if fr.all_items > 0 {
-            let vp_w = e(156);
-            let vp_x = left_x + usable_w - vp_w - e(12);
-            l.box_fill(vp_x, sum_y + e(10), vp_w, e(22), e(11), p.green, 0.16);
+            let size = bytes_dec(fr.all_bytes);
+            let sw = pen.width(34, true, &size) + 14;
+            pen.text(34, true, &size, WHITE, (ix, y + 34, sw, 44), Align::Left);
+            let verified = tf(T::LibVerificadosPill, &[("n", &miles(fr.all_items))]);
+            pen.icon(12, "\u{E73E}", WHITE, (ix + sw, y + 50, 16, 18));
+            pen.text(13, false, &verified, HERO_SOFT, (ix + sw + 22, y + 49, iw - sw - 22, 20), Align::Left);
+        } else {
+            pen.wrapped(14, t(T::LibTabNada), WHITE, (ix, y + 40, iw, 40));
         }
-        let total_b = (fr.videos_bytes + fr.photos_bytes + fr.protected_bytes).max(1) as f32;
-        let (bx, by, bw, bh) = (left_x + e(14), sum_y + e(58), usable_w - e(26), e(9));
-        l.box_fill(bx, by, bw, bh, e(4), p.track, 1.0);
-        if fr.all_bytes > 0 || fr.protected_bytes > 0 {
-            let vw = if fr.videos_bytes > 0 {
-                (bw * (fr.videos_bytes as f32 / total_b)).max(e(5))
-            } else {
-                0.0
-            };
-            let pw = if fr.photos_bytes > 0 {
-                (bw * (fr.photos_bytes as f32 / total_b)).max(e(5))
-            } else {
-                0.0
-            };
-            let used = (vw + pw).min(bw);
-            let scale_f = if vw + pw > bw && vw + pw > 0.0 {
-                bw / (vw + pw)
-            } else {
-                1.0
-            };
-            let (vw, pw) = (vw * scale_f, pw * scale_f);
-            if pw > 0.0 {
-                l.box_fill(bx, by, pw, bh, e(4), p.green, 1.0);
+        if fr.all_items > 0 || fr.protected_items > 0 {
+            // Stacked bar: photos, videos, and what stays protected.
+            const PHOTOS: Rgb = [255, 255, 255];
+            const VIDEOS: Rgb = [128, 226, 172];
+            const REST: Rgb = [86, 146, 116];
+            let total = (fr.photos_bytes + fr.videos_bytes + fr.protected_bytes).max(1) as f64;
+            let bar_y = y + 88;
+            pen.fill((ix, bar_y, iw, 8), 4, REST, 1.0);
+            let part = |b: u64| if b == 0 { 0 } else { ((iw as f64 * b as f64 / total).round() as i32).max(8) };
+            let (pw, vw) = (part(fr.photos_bytes), part(fr.videos_bytes));
+            if vw > 0 {
+                pen.fill((ix, bar_y, (pw + vw).min(iw), 8), 4, VIDEOS, 1.0);
             }
-            if vw > 0.0 {
-                l.box_fill(
-                    bx + pw,
-                    by,
-                    vw,
-                    bh,
-                    if pw == 0.0 { e(4) } else { 0.0 },
-                    p.accent,
-                    1.0,
-                );
+            if pw > 0 {
+                pen.fill((ix, bar_y, pw.min(iw), 8), 4, PHOTOS, 1.0);
             }
-            if fr.protected_bytes > 0 && used + e(4) < bw {
-                l.box_fill(bx + used, by, bw - used, bh, e(4), p.gray, 0.45);
+            let col = iw / 3;
+            let group = |label: &str, n: u64, b: u64| format!("{label}: {} ({})", miles(n), bytes_dec(b));
+            let mut legend = vec![
+                (PHOTOS, group(t(T::AsFiltroFotos), fr.photos_count, fr.photos_bytes)),
+                (VIDEOS, group(t(T::AsFiltroVideos), fr.videos_count, fr.videos_bytes)),
+            ];
+            if fr.protected_items > 0 {
+                legend.push((REST, tf(T::LibTabProtegidos, &[("n", &miles(fr.protected_items)), ("b", &bytes_dec(fr.protected_bytes))])));
             }
-        }
-        // Evenly spaced legend color dots across 3 columns.
-        let col_w = (usable_w - e(28)) / 3.0;
-        let ly = sum_y + e(81);
-        l.box_fill(left_x + e(14), ly, e(8), e(8), e(4), p.green, 1.0);
-        l.box_fill(left_x + e(14) + col_w, ly, e(8), e(8), e(4), p.accent, 1.0);
-        if fr.protected_items > 0 {
-            l.box_fill(
-                left_x + e(14) + 2.0 * col_w,
-                ly,
-                e(8),
-                e(8),
-                e(4),
-                p.gray,
-                0.85,
-            );
+            for (i, (c, label)) in legend.iter().enumerate() {
+                let lx = ix + i as i32 * col;
+                pen.fill((lx, y + 113, 8, 8), 4, *c, 1.0);
+                pen.text(12, false, label, HERO_SOFT, (lx + 14, y + 108, col - 16, 18), Align::Left);
+            }
         }
     }
 
-    // Two-line explained Quick space-goal bar card.
-    let goal_y_i = free_goal_y(has_act);
-    l.box_fill(
-        left_x,
-        fy(goal_y_i),
-        usable_w,
-        e(FREE_GOAL_H),
-        e(8),
-        p.card_border,
-        1.0,
-    );
-    l.box_fill(
-        left_x + 1.0,
-        fy(goal_y_i) + 1.0,
-        usable_w - 2.0,
-        e(FREE_GOAL_H) - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
+    // Quick goal.
+    let y = free_goal_y(active);
+    pen.section(t(T::LibSecModos), x, y, w);
+    pen.card((x, y, w, FREE_GOAL_H), false);
+    let tw = w - 18 - 328;
+    pen.text(13, true, t(T::LibMetaTit), p.text, (x + 18, y + 13, tw, 19), Align::Left);
+    pen.text(12, false, t(T::LibMetaSub), p.secondary, (x + 18, y + 33, tw, 17), Align::Left);
     for (i, &gb) in FREE_QUICK_GBS.iter().enumerate() {
-        let (gx, gy, gw, gh) = free_quick_goal_rect(has_act, i, canvas_w);
-        let is_hover = fr.all_bytes > 0 && hover == Some(Hit::FreeQuickGoal(gb));
-        let border = if is_hover { p.accent } else { p.btn_border };
-        let bg = if is_hover { p.btn_hover } else { p.btn };
-        let alpha = if fr.all_bytes > 0 { 1.0 } else { 0.5 };
-        l.box_fill(e(gx), fy(gy), e(gw), e(gh), e(13), border, alpha);
-        l.box_fill(
-            e(gx) + 1.0,
-            fy(gy) + 1.0,
-            e(gw) - 2.0,
-            e(gh) - 2.0,
-            e(12),
-            bg,
-            alpha,
-        );
+        let on = fr.all_bytes > 0;
+        let look = if on { Look::Plain } else { Look::Muted };
+        pen.button(free_quick_goal_rect(active, i, cw), &format!("+{gb} GB"), look, on && hover == Some(Hit::FreeQuickGoal(gb)));
     }
-    {
-        let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
-        let is_hover = hover == Some(Hit::FreeQuickOrder);
-        paint_select_box(
-            l,
-            p,
-            scale,
-            (e(ox_q), fy(oy_q), e(ow_q), e(oh_q)),
-            fr.order_dropdown_open,
-            is_hover,
-        );
-    }
+    let r @ (bx, by, bw, bh) = free_quick_order_rect(active, cw);
+    let area = pen.px(r);
+    paint_select_box(pen.l, p, scale, area, fr.order_dropdown_open, hover == Some(Hit::FreeQuickOrder));
+    let order = t(if fr.quick_largest_first { T::LibTabMetaMayor } else { T::LibTabMetaAntiguo });
+    pen.text(12, false, order, p.text, (bx + 10, by, bw - 32, bh), Align::Left);
 
-    // Preset options card with icon badges and right-aligned action pills.
-    let list_y_i = free_list_y(has_act);
-    let list_h = e(presets.len() as i32 * FREE_ROW_H + 4);
-    let list_y = fy(list_y_i);
-    l.box_fill(left_x, list_y, usable_w, list_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        list_y + 1.0,
-        usable_w - 2.0,
-        list_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-    let preset_has_items = |preset: FreePreset| -> bool {
-        match preset {
-            FreePreset::AllDownloaded => fr.all_items > 0,
-            FreePreset::VideosOnly => fr.videos_count > 0,
-            FreePreset::DownloadedPeriods => fr.periods_items > 0,
-            FreePreset::Keep6Months => fr.keep_6m_items > 0,
-            FreePreset::Keep1Year => fr.keep_1y_items > 0,
-            FreePreset::CustomPeriods | FreePreset::TargetGb { .. } => true,
-        }
-    };
-    for (idx, preset) in presets.iter().enumerate() {
-        let (rx, ry, rw, rh) = free_row_rect_with(has_act, idx, canvas_w);
-        let is_hover = hover == Some(Hit::FreePresetRow(*preset));
-        let has_items = preset_has_items(*preset);
-        if is_hover {
-            l.box_fill(
-                e(rx) + 2.0,
-                fy(ry),
-                e(rw) - 4.0,
-                e(rh),
-                e(6),
-                p.btn_hover,
-                0.85,
-            );
-        }
-        if idx > 0 {
-            l.box_fill(
-                left_x + e(56),
-                fy(ry),
-                usable_w - e(68),
-                scale.round().max(1.0),
-                0.0,
-                p.line,
-                0.8,
-            );
-        }
-        // Left 34x34 rounded icon badge.
-        let badge_col = if !has_items {
-            p.gray
-        } else if *preset == FreePreset::AllDownloaded {
-            p.green
-        } else {
-            p.accent
-        };
-        l.box_fill(
-            e(rx + 12),
-            fy(ry + 10),
-            e(34),
-            e(34),
-            e(9),
-            badge_col,
-            if has_items { 0.16 } else { 0.10 },
-        );
-        // Right action pill.
-        let pill_w = 132;
-        let (px_p, py_p, pw_p, ph_p) = (rx + rw - pill_w - 12, ry + 14, pill_w, 26);
-        if has_items {
-            let (p_bg, p_border) = if is_hover {
-                (p.accent_btn, p.accent_btn)
-            } else {
-                (p.btn, p.btn_border)
-            };
-            l.box_fill(e(px_p), fy(py_p), e(pw_p), e(ph_p), e(13), p_border, 1.0);
-            l.box_fill(
-                e(px_p) + 1.0,
-                fy(py_p) + 1.0,
-                e(pw_p) - 2.0,
-                e(ph_p) - 2.0,
-                e(12),
-                p_bg,
-                1.0,
-            );
-        } else {
-            l.box_fill(e(px_p), fy(py_p), e(pw_p), e(ph_p), e(13), p.track, 0.5);
-        }
-    }
-
-    // Recent deletions card (up to 5 restorable sessions).
-    let hist_card_y_i = free_hist_card_y(has_act, presets.len());
-    if hist_count > 0 {
-        let hist_h = e(34 + hist_count as i32 * 34);
-        l.box_fill(
-            left_x,
-            fy(hist_card_y_i),
-            usable_w,
-            hist_h,
-            e(8),
-            p.card_border,
-            1.0,
-        );
-        l.box_fill(
-            left_x + 1.0,
-            fy(hist_card_y_i) + 1.0,
-            usable_w - 2.0,
-            hist_h - 2.0,
-            e(7),
-            p.card,
-            1.0,
-        );
-        let (ix, iy, iw, ih) = free_icloud_btn_rect(has_act, presets.len(), canvas_w);
-        let ic_hover = hover == Some(Hit::FreeOpenIcloud);
-        l.box_fill(e(ix), fy(iy), e(iw), e(ih), e(5), p.btn_border, 1.0);
-        l.box_fill(
-            e(ix) + 1.0,
-            fy(iy) + 1.0,
-            e(iw) - 2.0,
-            e(ih) - 2.0,
-            e(4),
-            if ic_hover { p.btn_hover } else { p.btn },
-            1.0,
-        );
-        for idx in 0..hist_count {
-            let row_y = hist_card_y_i + 34 + idx as i32 * 34;
-            l.box_fill(
-                left_x + e(12),
-                fy(row_y),
-                usable_w - e(24),
-                scale.round().max(1.0),
-                0.0,
-                p.line,
-                0.75,
-            );
-            let (bx, by, bw, bh) =
-                free_restore_btn_rect_with(has_act, presets.len(), idx, canvas_w);
-            let is_conf = fr.confirm_restore == Some(idx);
-            let is_hover = hover == Some(Hit::FreeRestore(idx));
-            let (bg, border) = if is_conf {
-                (p.amber, p.amber)
-            } else {
-                (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-            };
-            l.box_fill(e(bx), fy(by), e(bw), e(bh), e(5), border, 1.0);
-            l.box_fill(
-                e(bx) + 1.0,
-                fy(by) + 1.0,
-                e(bw) - 2.0,
-                e(bh) - 2.0,
-                e(4),
-                bg,
-                1.0,
-            );
-        }
-    }
-
-    let f_hero = Font::new(e(20), true);
-    let f_title = Font::new(e(18), true);
-    let f_h = Font::new(e(15), true);
-    let f_sm = Font::new(e(12), false);
-    let f_sm_b = Font::new(e(12), true);
-    let f_norm = Font::new(e(13), false);
-    let f_bold = Font::new(e(13), true);
-    let f_icon = Font::family(e(15), false, "Segoe MDL2 Assets");
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-
-    text(
-        dc,
-        &f_title,
-        t(T::LibTabTitulo),
-        p.text,
-        (left_x, fy(TAB_BAR_H + 8), usable_w - e(228), e(26)),
-        Align::Left,
-    );
-    if let Some(acc) = &fr.active_account {
-        let acc_txt = crate::i18n::tf(T::LibTabCuenta, &[("c", acc)]);
-        let pill_w = e(220);
-        text(
-            dc,
-            &f_sm_b,
-            &acc_txt,
-            p.accent,
-            (
-                left_x + usable_w - pill_w + e(8),
-                fy(TAB_BAR_H + 10),
-                pill_w - e(16),
-                e(24),
-            ),
-            Align::Center,
-        );
-    }
-    text(
-        dc,
-        &f_sm,
-        t(T::LibTabSub),
-        p.secondary,
-        (left_x, fy(TAB_BAR_H + 36), usable_w, e(18)),
-        Align::Left,
-    );
-
-    // 3-step onboarding strip text.
-    for (i, key) in [T::LibPaso1, T::LibPaso2, T::LibPaso3].iter().enumerate() {
-        let sx = left_x + i as f32 * (step_w + step_gap);
-        text(
-            dc,
-            &f_sm_b,
-            &(i + 1).to_string(),
-            [255, 255, 255],
-            (sx + e(5), strip_y + e(4), e(18), e(18)),
-            Align::Center,
-        );
-        text(
-            dc,
-            &f_sm_b,
-            t(*key),
-            p.text,
-            (sx + e(28), strip_y, step_w - e(34), e(26)),
-            Align::Left,
-        );
-    }
-
-    text(
-        dc,
-        &f_sm_b,
-        t(T::LibSecResumen),
-        p.accent,
-        (left_x + e(2), fy(sum_y_i - 18), usable_w, e(16)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_sm_b,
-        t(T::LibSecModos),
-        p.accent,
-        (left_x + e(2), fy(goal_y_i - 18), usable_w, e(16)),
-        Align::Left,
-    );
-
-    if let (Some(lv), Some(col)) = (&fr.active_release, act_color) {
-        let ay = fy(FREE_BASE_Y);
-        let right_reserve = if fr.release_can_pause { e(224) } else { e(134) };
-        text(
-            dc,
-            &f_bold,
-            &lv.title,
-            p.text,
-            (
-                left_x + e(14),
-                ay + e(8),
-                usable_w - right_reserve - e(18),
-                e(22),
-            ),
-            Align::Left,
-        );
-        let r_pct = lv
-            .fraction
-            .map(|fr_v| format!("{}%", (fr_v.clamp(0.0, 1.0) * 100.0).round() as u32));
-        let sub_w = if r_pct.is_some() {
-            usable_w - e(78)
-        } else {
-            usable_w - e(26)
-        };
-        text(
-            dc,
-            &f_sm_b,
-            &lv.subtitle,
-            col,
-            (left_x + e(14), ay + e(34), sub_w, e(18)),
-            Align::Left,
-        );
-        if let Some(pct) = &r_pct {
-            text(
-                dc,
-                &f_bold,
-                pct,
-                col,
-                (left_x + usable_w - e(64), ay + e(34), e(52), e(18)),
-                Align::Right,
-            );
-        }
-        text(
-            dc,
-            &f_sm,
-            &lv.line,
-            p.text,
-            (left_x + e(14), ay + e(68), usable_w - e(26), e(18)),
-            Align::Left,
-        );
-        let (ox_b, oy_b, ow_b, oh_b) = free_active_open_rect(canvas_w);
-        text(
-            dc,
-            &f_sm_b,
-            t(T::LibTabVerProgreso),
-            p.accent_text,
-            (e(ox_b), fy(oy_b), e(ow_b), e(oh_b)),
-            Align::Center,
-        );
-        if fr.release_can_pause {
-            let (px_b, py_b, pw_b, ph_b) = free_active_pause_rect(canvas_w);
-            let lbl = if fr.release_paused {
-                t(T::AsReanudar)
-            } else {
-                t(T::AsPausar)
-            };
-            text(
-                dc,
-                &f_sm,
-                lbl,
-                p.text,
-                (e(px_b), fy(py_b), e(pw_b), e(ph_b)),
-                Align::Center,
-            );
-        }
-    }
-
-    text(
-        dc,
-        &f_sm_b,
-        t(T::LibTabListo),
-        p.secondary,
-        (left_x + e(14), sum_y + e(8), usable_w - e(184), e(18)),
-        Align::Left,
-    );
-    if let Some((vd, vt)) = fr.verifying {
-        let pct = if vt > 0 {
-            (vd as f64 * 100.0 / vt as f64).round() as u64
-        } else {
-            0
-        };
-        let vline = crate::i18n::tf(
-            T::LibTabVerifInline,
-            &[
-                ("p", &pct),
-                ("d", &crate::i18n::miles(vd as u64)),
-                ("t", &crate::i18n::miles(vt as u64)),
-            ],
-        );
-        text(
-            dc,
-            &f_h,
-            &vline,
-            p.accent,
-            (left_x + e(14), sum_y + e(28), usable_w - e(26), e(24)),
-            Align::Left,
-        );
-    } else if fr.all_items > 0 || fr.protected_items > 0 {
-        if fr.all_items > 0 {
-            let vp_w = e(156);
-            let vp_x = left_x + usable_w - vp_w - e(12);
-            let vp_txt = format!(
-                "✓ {}",
-                crate::i18n::tf(
-                    T::LibVerificadosPill,
-                    &[("n", &crate::i18n::miles(fr.all_items))]
-                )
-            );
-            text(
-                dc,
-                &f_sm_b,
-                &vp_txt,
-                p.green,
-                (vp_x + e(6), sum_y + e(10), vp_w - e(12), e(22)),
-                Align::Center,
-            );
-            let bytes_hero = crate::tray::panel::bytes_dec(fr.all_bytes);
-            text(
-                dc,
-                &f_hero,
-                &bytes_hero,
-                p.green,
-                (left_x + e(14), sum_y + e(25), e(160), e(26)),
-                Align::Left,
-            );
-            let hero_sub = crate::i18n::tf(
-                T::LibTabListoCifras,
-                &[("n", &crate::i18n::miles(fr.all_items)), ("b", &bytes_hero)],
-            );
-            text(
-                dc,
-                &f_sm,
-                &hero_sub,
-                p.secondary,
-                (left_x + e(152), sum_y + e(29), usable_w - e(172), e(20)),
-                Align::Left,
-            );
-        } else {
-            text(
-                dc,
-                &f_norm,
-                t(T::LibTabNada),
-                p.secondary,
-                (left_x + e(14), sum_y + e(27), usable_w - e(26), e(22)),
-                Align::Left,
-            );
-        }
-        let col_w = (usable_w - e(28)) / 3.0;
-        let ph_lbl = format!(
-            "{}: {} ({})",
-            t(T::AsFiltroFotos),
-            crate::i18n::miles(fr.photos_count),
-            crate::tray::panel::bytes_dec(fr.photos_bytes)
-        );
-        let vd_lbl = format!(
-            "{}: {} ({})",
-            t(T::AsFiltroVideos),
-            crate::i18n::miles(fr.videos_count),
-            crate::tray::panel::bytes_dec(fr.videos_bytes)
-        );
-        text(
-            dc,
-            &f_sm,
-            &ph_lbl,
-            p.secondary,
-            (left_x + e(26), sum_y + e(76), col_w - e(16), e(18)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm,
-            &vd_lbl,
-            p.secondary,
-            (left_x + e(26) + col_w, sum_y + e(76), col_w - e(16), e(18)),
-            Align::Left,
-        );
-        if fr.protected_items > 0 {
-            let pr_lbl = crate::i18n::tf(
-                T::LibTabProtegidos,
-                &[
-                    ("n", &crate::i18n::miles(fr.protected_items)),
-                    ("b", &crate::tray::panel::bytes_dec(fr.protected_bytes)),
-                ],
-            );
-            text(
-                dc,
-                &f_sm,
-                &pr_lbl,
-                p.secondary,
-                (
-                    left_x + e(26) + 2.0 * col_w,
-                    sum_y + e(76),
-                    col_w - e(12),
-                    e(18),
-                ),
-                Align::Left,
-            );
-        }
-    } else {
-        text(
-            dc,
-            &f_norm,
-            t(T::LibTabNada),
-            p.secondary,
-            (left_x + e(14), sum_y + e(28), usable_w - e(26), e(22)),
-            Align::Left,
-        );
-    }
-
-    // Quick space-goal two-line explained header + controls.
-    let goal_text_w = (usable_w - e(326)).max(e(80));
-    text(
-        dc,
-        &f_bold,
-        t(T::LibMetaTit),
-        p.text,
-        (left_x + e(14), fy(goal_y_i + 8), goal_text_w, e(18)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_sm,
-        t(T::LibMetaSub),
-        p.secondary,
-        (left_x + e(14), fy(goal_y_i + 28), goal_text_w, e(16)),
-        Align::Left,
-    );
-    for (i, &gb) in FREE_QUICK_GBS.iter().enumerate() {
-        let (gx, gy, gw, gh) = free_quick_goal_rect(has_act, i, canvas_w);
-        let is_hover = fr.all_bytes > 0 && hover == Some(Hit::FreeQuickGoal(gb));
-        let col = if fr.all_bytes == 0 {
-            p.secondary
-        } else if is_hover {
-            p.accent
-        } else {
-            p.text
-        };
-        text(
-            dc,
-            &f_sm_b,
-            &format!("+{gb} GB"),
-            col,
-            (e(gx), fy(gy), e(gw), e(gh)),
-            Align::Center,
-        );
-    }
-    {
-        let (ox_q, oy_q, ow_q, oh_q) = free_quick_order_rect(has_act, canvas_w);
-        let ord_lbl = if fr.quick_largest_first {
-            t(T::LibTabMetaMayor)
-        } else {
-            t(T::LibTabMetaAntiguo)
-        };
-        text(
-            dc,
-            &f_sm_b,
-            ord_lbl,
-            p.text,
-            (e(ox_q + 10), fy(oy_q), e(ow_q - 28), e(oh_q)),
-            Align::Left,
-        );
-    }
-
-    for (idx, preset) in presets.iter().enumerate() {
-        let (rx, ry, rw, _rh) = free_row_rect_with(has_act, idx, canvas_w);
-        let is_hover = hover == Some(Hit::FreePresetRow(*preset));
-        let fmt_badge = |items: u64, bytes: u64| -> (String, bool) {
-            if items > 0 {
-                (
-                    format!(
-                        "{} · {} ›",
-                        crate::tray::panel::bytes_dec(bytes),
-                        crate::i18n::miles(items)
-                    ),
-                    true,
-                )
-            } else {
-                (t(T::LibTabSinElegibles).into(), false)
-            }
-        };
-        let (glyph, title, sub, (badge, has_items)) = match preset {
-            FreePreset::AllDownloaded => (
-                "\u{E73E}",
-                t(T::LibTabOptDescargado).to_string(),
-                t(T::LibTabOptDescargadoSub).to_string(),
-                fmt_badge(fr.all_items, fr.all_bytes),
-            ),
-            FreePreset::VideosOnly => (
-                "\u{E714}",
-                t(T::LibTabOptVideos).to_string(),
-                t(T::LibTabOptVideosSub).to_string(),
-                fmt_badge(fr.videos_count, fr.videos_bytes),
-            ),
+    // Presets.
+    pen.card((x, free_list_y(active), w, presets.len() as i32 * FREE_ROW_H + 4), false);
+    for (i, &preset) in presets.iter().enumerate() {
+        let (glyph, title, sub, figures) = match preset {
+            FreePreset::AllDownloaded => ("\u{E73E}", T::LibTabOptDescargado, t(T::LibTabOptDescargadoSub).to_string(), Some((fr.all_items, fr.all_bytes))),
+            FreePreset::VideosOnly => ("\u{E714}", T::LibTabOptVideos, t(T::LibTabOptVideosSub).to_string(), Some((fr.videos_count, fr.videos_bytes))),
             FreePreset::DownloadedPeriods => (
                 "\u{E787}",
-                t(T::LibTabOptPeriodos).to_string(),
-                crate::i18n::tf(
-                    T::LibTabOptPeriodosSub,
-                    &[("p", &fr.periods_spec.as_deref().unwrap_or(""))],
-                ),
-                fmt_badge(fr.periods_items, fr.periods_bytes),
+                T::LibTabOptPeriodos,
+                tf(T::LibTabOptPeriodosSub, &[("p", &fr.periods_spec.as_deref().unwrap_or(""))]),
+                Some((fr.periods_items, fr.periods_bytes)),
             ),
-            FreePreset::Keep6Months => (
-                "\u{E823}",
-                t(T::LibTabOpt6Meses).to_string(),
-                t(T::LibTabOpt6MesesSub).to_string(),
-                fmt_badge(fr.keep_6m_items, fr.keep_6m_bytes),
-            ),
-            FreePreset::Keep1Year => (
-                "\u{E787}",
-                t(T::LibTabOpt1Anio).to_string(),
-                t(T::LibTabOpt1AnioSub).to_string(),
-                fmt_badge(fr.keep_1y_items, fr.keep_1y_bytes),
-            ),
-            FreePreset::CustomPeriods | FreePreset::TargetGb { .. } => (
-                "\u{E713}",
-                t(T::LibTabOptPersonal).to_string(),
-                t(T::LibTabOptPersonalSub).to_string(),
-                (t(T::LibElegirPill).to_string(), true),
-            ),
+            FreePreset::Keep6Months => ("\u{E823}", T::LibTabOpt6Meses, t(T::LibTabOpt6MesesSub).to_string(), Some((fr.keep_6m_items, fr.keep_6m_bytes))),
+            FreePreset::Keep1Year => ("\u{E81C}", T::LibTabOpt1Anio, t(T::LibTabOpt1AnioSub).to_string(), Some((fr.keep_1y_items, fr.keep_1y_bytes))),
+            FreePreset::CustomPeriods | FreePreset::TargetGb { .. } => ("\u{E71C}", T::LibTabOptPersonal, t(T::LibTabOptPersonalSub).to_string(), None),
         };
-        let icon_col = if !has_items {
-            p.secondary
-        } else if *preset == FreePreset::AllDownloaded {
-            p.green
-        } else {
-            p.accent
-        };
-        text(
-            dc,
-            &f_icon,
-            glyph,
-            icon_col,
-            (e(rx + 12), fy(ry + 10), e(34), e(34)),
-            Align::Center,
-        );
-        let pill_w = 132;
-        let mid_w = e(rw - 56 - pill_w - 22);
-        text(
-            dc,
-            &f_bold,
-            &title,
-            if has_items { p.text } else { p.secondary },
-            (e(rx + 56), fy(ry + 8), mid_w, e(19)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm,
-            &sub,
-            p.secondary,
-            (e(rx + 56), fy(ry + 28), mid_w, e(17)),
-            Align::Left,
-        );
-        let pill_col = if !has_items {
-            p.secondary
-        } else if is_hover {
-            p.accent_text
-        } else {
-            p.accent
-        };
-        text(
-            dc,
-            if has_items { &f_sm_b } else { &f_sm },
-            &badge,
-            pill_col,
-            (e(rx + rw - pill_w - 12), fy(ry + 14), e(pill_w), e(26)),
-            Align::Center,
-        );
-    }
-
-    let sec_y_i = if hist_count > 0 {
-        text(
-            dc,
-            &f_sm_b,
-            t(T::LibSecHistorial),
-            p.accent,
-            (left_x + e(2), fy(hist_card_y_i - 18), usable_w, e(16)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm_b,
-            t(T::LibTabHistorial),
-            p.secondary,
-            (
-                left_x + e(14),
-                fy(hist_card_y_i + 8),
-                usable_w - e(150),
-                e(18),
-            ),
-            Align::Left,
-        );
-        let (ix, iy, iw, ih) = free_icloud_btn_rect(has_act, presets.len(), canvas_w);
-        text(
-            dc,
-            &f_sm_b,
-            t(T::LibTabAbrirIcloud),
-            p.accent,
-            (e(ix), fy(iy), e(iw), e(ih)),
-            Align::Center,
-        );
-        let today = chrono::Utc::now().date_naive();
-        for (idx, sess) in fr.recent_deletions.iter().take(hist_count).enumerate() {
-            let (bx, by, bw, bh) =
-                free_restore_btn_rect_with(has_act, presets.len(), idx, canvas_w);
-            let date_short = sess.deleted_at.get(..10).unwrap_or(&sess.deleted_at);
-            let days_left = chrono::NaiveDate::parse_from_str(date_short, "%Y-%m-%d")
-                .ok()
-                .map(|d| (30 - (today - d).num_days()).clamp(0, 30));
-            let urgent = days_left.is_some_and(|d| d <= 7);
-            let suffix = days_left
-                .map(|d| {
-                    format!(
-                        " · {}",
-                        crate::i18n::tf(T::LibTabDiasRestantes, &[("d", &d)])
-                    )
-                })
-                .unwrap_or_default();
-            let line = format!(
-                "{date_short}   ·   {}   ·   {}{suffix}",
-                crate::tray::panel::bytes_dec(sess.bytes),
-                crate::i18n::miles(sess.items),
-            );
-            text(
-                dc,
-                &f_sm,
-                &line,
-                if urgent { p.orange } else { p.text },
-                (left_x + e(14), fy(by), usable_w - e(126), e(bh)),
-                Align::Left,
-            );
-            let is_conf = fr.confirm_restore == Some(idx);
-            let label = if is_conf {
-                t(T::LibTabRestaurarConf)
-            } else {
-                t(T::LibTabRestaurar)
-            };
-            let color = if is_conf { [255, 255, 255] } else { p.text };
-            text(
-                dc,
-                &f_sm_b,
-                label,
-                color,
-                (e(bx), fy(by), e(bw), e(bh)),
-                Align::Center,
-            );
+        let enabled = figures.is_none_or(|(n, _)| n > 0);
+        let r @ (rx, ry, rw, rh) = free_row_rect_with(active, i, cw);
+        paint_action_row(&mut pen, r, glyph, t(title), &sub, i == 0, enabled, hover == Some(Hit::FreePresetRow(preset)), 100);
+        let fx = rx + rw - 40 - 96;
+        match figures {
+            Some((n, b)) if n > 0 => {
+                pen.text(14, true, &bytes_dec(b), p.text, (fx, ry + 10, 96, 19), Align::Right);
+                pen.text(11, false, &tf(T::LibItems, &[("n", &miles(n))]), p.secondary, (fx, ry + 30, 96, 17), Align::Right);
+            }
+            Some(_) => pen.text(12, false, t(T::LibTabSinElegibles), p.secondary, (fx, ry, 96, rh), Align::Right),
+            None => {}
         }
-        hist_card_y_i + 34 + hist_count as i32 * 34 + 12
-    } else {
-        list_y_i + presets.len() as i32 * FREE_ROW_H + 16
-    };
-    // Reassuring green-striped safety callout card.
-    l.box_fill(
-        left_x,
-        fy(sec_y_i),
-        usable_w,
-        e(44),
-        e(8),
-        p.card_border,
-        1.0,
-    );
-    l.box_fill(
-        left_x + 1.0,
-        fy(sec_y_i) + 1.0,
-        usable_w - 2.0,
-        e(42),
-        e(7),
-        p.card,
-        1.0,
-    );
-    l.box_fill(
-        left_x + 1.0,
-        fy(sec_y_i) + e(6),
-        e(4),
-        e(32),
-        e(2),
-        p.green,
-        1.0,
-    );
-    paint_checkmark_small(l, left_x + e(12), fy(sec_y_i) + e(15), e(14), p.green);
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-    wrapped_text(
-        dc,
-        &f_sm,
-        t(T::LibTabSeguridad),
-        p.secondary,
-        (left_x + e(32), fy(sec_y_i + 6), usable_w - e(44), e(34)),
-    );
-
-    if max_sc > 0 {
-        let track = (
-            ox + cw - P + 2,
-            TAB_BAR_H + 8,
-            12,
-            (footer_y - TAB_BAR_H - 16).max(24),
-        );
-        let view_h = (footer_y - TAB_BAR_H) as f32;
-        let total_h =
-            (free_content_bottom_with(has_act, presets.len(), hist_count) - TAB_BAR_H) as f32;
-        paint_scrollbar(
-            l,
-            p,
-            scale,
-            track,
-            view_h / total_h,
-            sc as f32 / max_sc as f32,
-            hover == Some(Hit::Scrollbar),
-        );
     }
 
-    // Paint footer LAST so scrolled content cleanly clips behind it.
-    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
-    l.box_fill(
-        0.0,
-        e(footer_y),
-        w,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-    for (idx, hit, primary) in [
-        (0, Hit::FreeOpenWizard, true),
-        (1, Hit::FreeVerifyAll, false),
-        (2, Hit::FreeVerifyFolder, false),
-        (3, Hit::FreeViewDeleted, false),
-    ] {
-        let (bx, by, bw, bh) = free_footer_rect(idx, canvas_w, canvas_h);
-        let is_hover = hover == Some(hit);
-        let (bg, border) = if primary {
-            (
-                if is_hover {
-                    p.accent_btn_hover
-                } else {
-                    p.accent_btn
-                },
-                p.accent_btn,
-            )
-        } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
-        l.box_fill(
-            e(bx) + 1.0,
-            e(by) + 1.0,
-            e(bw) - 2.0,
-            e(bh) - 2.0,
-            e(3),
-            bg,
-            1.0,
-        );
+    // Recent deletions, restorable for 30 days.
+    if hist > 0 {
+        let y = free_hist_card_y(active, presets.len());
+        pen.section(t(T::LibSecHistorial), x, y, w);
+        pen.card((x, y, w, 44 + hist as i32 * 38), false);
+        pen.text(13, true, t(T::LibTabHistorial), p.text, (x + 18, y + 11, w - 170, 22), Align::Left);
+        pen.button(free_icloud_btn_rect(active, presets.len(), cw), t(T::LibTabAbrirIcloud), Look::Accent, hover == Some(Hit::FreeOpenIcloud));
+        let today = chrono::Utc::now().date_naive();
+        for (i, sess) in fr.recent_deletions.iter().take(hist).enumerate() {
+            let r @ (_, by, _, bh) = free_restore_btn_rect_with(active, presets.len(), i, cw);
+            pen.line(x + 18, by - 5, w - 36);
+            let date = sess.deleted_at.get(..10).unwrap_or(&sess.deleted_at);
+            let left = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok().map(|d| (30 - (today - d).num_days()).clamp(0, 30));
+            let mut line = format!("{date}  ·  {}  ·  {}", bytes_dec(sess.bytes), tf(T::LibItems, &[("n", &miles(sess.items))]));
+            if let Some(d) = left {
+                line.push_str("  ·  ");
+                line.push_str(&tf(T::LibTabDiasRestantes, &[("d", &d)]));
+            }
+            let urgent = left.is_some_and(|d| d <= 7);
+            pen.text(12, false, &line, if urgent { p.orange } else { p.secondary }, (x + 18, by, w - 140, bh), Align::Left);
+            let confirm = fr.confirm_restore == Some(i);
+            let label = t(if confirm { T::LibTabRestaurarConf } else { T::LibTabRestaurar });
+            pen.button(r, label, if confirm { Look::Warn } else { Look::Plain }, hover == Some(Hit::FreeRestore(i)));
+        }
     }
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-    let labels = [
-        (0, t(T::LibTabAbrirAsistente), true, p.accent_text),
-        (1, t(T::LibTabVerificar), false, p.text),
-        (2, t(T::LibTabVerificarOtra), false, p.text),
-        (
-            3,
-            t(T::LibTabBorrados),
-            false,
-            if fr.has_deleted_csv {
-                p.text
-            } else {
-                p.secondary
-            },
-        ),
-    ];
-    for (idx, label, primary, color) in labels {
-        let (bx, by, bw, bh) = free_footer_rect(idx, canvas_w, canvas_h);
-        let font = if primary { &f_bold } else { &f_norm };
-        text(
-            dc,
-            font,
-            label,
-            color,
-            (e(bx), e(by), e(bw), e(bh)),
-            Align::Center,
-        );
+
+    // Occasional tools, each with its explanation.
+    let y = free_tools_y(active, presets.len(), hist);
+    pen.section(t(T::LibSecHerramientas), x, y, w);
+    pen.card((x, y, w, FREE_TOOLS.len() as i32 * FREE_ROW_H + 4), false);
+    for (i, (hit, glyph, title, sub)) in FREE_TOOLS.into_iter().enumerate() {
+        let enabled = hit != Hit::FreeViewDeleted || fr.has_deleted_csv;
+        let r = free_tool_rect(active, presets.len(), hist, i, cw);
+        paint_action_row(&mut pen, r, glyph, t(title), t(sub), i == 0, enabled, hover == Some(hit), 0);
     }
+
+    let y = y + FREE_TOOLS.len() as i32 * FREE_ROW_H + 18;
+    pen.icon(13, "\u{E72E}", p.green, (x + 2, y, 16, 18));
+    pen.wrapped(12, t(T::LibTabSeguridad), p.secondary, (x + 26, y, w - 30, 34));
+
+    if max_scroll > 0 {
+        let view_h = ch - FOOTER_HEIGHT - TAB_BAR_H;
+        let total = free_content_bottom_with(active, presets.len(), hist) - TAB_BAR_H;
+        let track = (ox + pane_w - P + 2, TAB_BAR_H + 8, 12, (view_h - 16).max(24));
+        paint_scrollbar(pen.l, p, scale, track, view_h as f32 / total as f32, scroll as f32 / max_scroll as f32, hover == Some(Hit::Scrollbar));
+    }
+
+    pen.footer_bar(true);
+    pen.button(free_footer_rect(0, cw, ch), t(T::LibTabAbrirAsistente), Look::Primary, hover == Some(Hit::FreeOpenWizard));
+    pen.button(free_footer_rect(1, cw, ch), t(T::LibTabVerificar), Look::Plain, hover == Some(Hit::FreeVerifyAll));
 
     if fr.order_dropdown_open {
-        let opts = vec![
-            t(T::LibTabMetaMayor).to_string(),
-            t(T::LibTabMetaAntiguo).to_string(),
-        ];
-        let sel_idx = usize::from(!fr.quick_largest_first);
-        let hov_idx = match hover {
+        let opts = [t(T::LibTabMetaMayor).to_string(), t(T::LibTabMetaAntiguo).to_string()];
+        let hovered = match hover {
             Some(Hit::FreeOrderOption(i)) => Some(i),
             _ => None,
         };
-        paint_dropdown_popup(
-            l,
-            p,
-            dark,
-            scale,
-            free_order_menu_rect(fr, canvas_w, canvas_h),
-            &opts,
-            sel_idx,
-            hov_idx,
-        );
+        paint_dropdown_popup(pen.l, p, dark, scale, free_order_menu_rect(fr, cw, ch), &opts, usize::from(!fr.quick_largest_first), hovered);
     }
 }
 
@@ -4127,13 +3153,13 @@ fn paint_select_box(
         p.btn
     };
     let inset = if is_open { 1.5 * scale.max(1.0) } else { 1.0 };
-    l.box_fill(x, y, w, h, e(6), border, 1.0);
+    l.box_fill(x, y, w, h, e(9), border, 1.0);
     l.box_fill(
         x + inset,
         y + inset,
         w - 2.0 * inset,
         h - 2.0 * inset,
-        e(5),
+        e(8),
         bg,
         1.0,
     );
@@ -4252,7 +3278,7 @@ fn paint_dropdown_popup(
         e(my + 4),
         e(mw),
         e(mh),
-        e(8),
+        e(12),
         [0, 0, 0],
         if dark { 0.45 } else { 0.18 },
     );
@@ -4261,18 +3287,18 @@ fn paint_dropdown_popup(
         e(my + 2),
         e(mw),
         e(mh),
-        e(8),
+        e(12),
         [0, 0, 0],
         if dark { 0.28 } else { 0.10 },
     );
     let surface = if dark { [48, 56, 66] } else { [255, 255, 255] };
-    l.box_fill(e(mx), e(my), e(mw), e(mh), e(7), p.accent, 0.9);
+    l.box_fill(e(mx), e(my), e(mw), e(mh), e(12), p.accent, 0.9);
     l.box_fill(
         e(mx) + 1.0,
         e(my) + 1.0,
         e(mw) - 2.0,
         e(mh) - 2.0,
-        e(6),
+        e(11),
         surface,
         1.0,
     );
@@ -4287,7 +3313,7 @@ fn paint_dropdown_popup(
                 e(oy),
                 e(mw - 8),
                 e(DROPDOWN_ITEM_H),
-                e(5),
+                e(9),
                 p.btn_hover,
                 1.0,
             );
@@ -4297,7 +3323,7 @@ fn paint_dropdown_popup(
                 e(oy),
                 e(mw - 8),
                 e(DROPDOWN_ITEM_H),
-                e(5),
+                e(9),
                 p.accent_btn,
                 if dark { 0.24 } else { 0.12 },
             );
@@ -4351,13 +3377,13 @@ fn paint_settings_body(
     // Card 1: Sync & Automation (4 select dropdown rows).
     let c1_y = sy(SET_SYNC_Y);
     let c1_h = e(SET_ROW_H * 4 + 4);
-    l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x, c1_y, usable_w, c1_h, e(CARD_R), p.card_border, 1.0);
     l.box_fill(
         left_x + 1.0,
         c1_y + 1.0,
         usable_w - 2.0,
         c1_h - 2.0,
-        e(7),
+        e(CARD_R - 1),
         p.card,
         1.0,
     );
@@ -4376,7 +3402,7 @@ fn paint_settings_body(
                 sy(ry),
                 e(rw) - 4.0,
                 e(rh),
-                e(6),
+                e(11),
                 p.btn_hover,
                 0.55,
             );
@@ -4406,13 +3432,13 @@ fn paint_settings_body(
     // Card 2: Local backup scope (2 side-by-side selectable Mode Cards: Save all vs Specific periods).
     let c2_y = sy(SET_SCOPE_Y);
     let c2_h = e(settings_scope_card_h(s.use_periods));
-    l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x, c2_y, usable_w, c2_h, e(CARD_R), p.card_border, 1.0);
     l.box_fill(
         left_x + 1.0,
         c2_y + 1.0,
         usable_w - 2.0,
         c2_h - 2.0,
-        e(7),
+        e(CARD_R - 1),
         p.card,
         1.0,
     );
@@ -4426,14 +3452,14 @@ fn paint_settings_body(
             p.btn_border
         };
         let inset = if active { 1.5 * scale.max(1.0) } else { 1.0 };
-        l.box_fill(e(px), sy(py), e(pw), e(ph), e(7), border, 1.0);
+        l.box_fill(e(px), sy(py), e(pw), e(ph), e(12), border, 1.0);
         if active {
             l.box_fill(
                 e(px) + inset,
                 sy(py) + inset,
                 e(pw) - 2.0 * inset,
                 e(ph) - 2.0 * inset,
-                e(6),
+                e(11),
                 p.card,
                 1.0,
             );
@@ -4442,7 +3468,7 @@ fn paint_settings_body(
                 sy(py) + inset,
                 e(pw) - 2.0 * inset,
                 e(ph) - 2.0 * inset,
-                e(6),
+                e(11),
                 p.accent_btn,
                 if dark { 0.20 } else { 0.08 },
             );
@@ -4453,7 +3479,7 @@ fn paint_settings_body(
                 sy(py) + inset,
                 e(pw) - 2.0 * inset,
                 e(ph) - 2.0 * inset,
-                e(6),
+                e(11),
                 bg,
                 1.0,
             );
@@ -4500,14 +3526,14 @@ fn paint_settings_body(
         } else {
             p.btn_border
         };
-        l.box_fill(e(ix), sy(iy), e(iw), e(ih), e(5), border, 1.0);
+        l.box_fill(e(ix), sy(iy), e(iw), e(ih), e(9), border, 1.0);
         let inset = if s.periods_focused { 2.0 } else { 1.0 };
         l.box_fill(
             e(ix) + inset,
             sy(iy) + inset,
             e(iw) - 2.0 * inset,
             e(ih) - 2.0 * inset,
-            e(4),
+            e(8),
             p.bg,
             1.0,
         );
@@ -4519,13 +3545,13 @@ fn paint_settings_body(
             } else {
                 p.accent_btn
             };
-            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(4), p.accent_btn, 1.0);
+            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(12), p.accent_btn, 1.0);
             l.box_fill(
                 e(cx) + 1.0,
                 sy(cy) + 1.0,
                 e(cw) - 2.0,
                 e(ch) - 2.0,
-                e(3),
+                e(11),
                 bg,
                 1.0,
             );
@@ -4533,13 +3559,13 @@ fn paint_settings_body(
                 let (qx, qy, qw, qh) = settings_period_quick_rect(i, canvas_w);
                 let is_hover = hover == Some(Hit::SetPeriodQuick(i));
                 let bg = if is_hover { p.btn_hover } else { p.btn };
-                l.box_fill(e(qx), sy(qy), e(qw), e(qh), e(4), p.btn_border, 1.0);
+                l.box_fill(e(qx), sy(qy), e(qw), e(qh), e(12), p.btn_border, 1.0);
                 l.box_fill(
                     e(qx) + 1.0,
                     sy(qy) + 1.0,
                     e(qw) - 2.0,
                     e(qh) - 2.0,
-                    e(3),
+                    e(11),
                     bg,
                     1.0,
                 );
@@ -4548,13 +3574,13 @@ fn paint_settings_body(
             let (cx, cy, cw, ch) = settings_check_now_rect(true, canvas_w);
             let is_hover = hover == Some(Hit::SetCheckNow);
             let bg = if is_hover { p.btn_hover } else { p.btn };
-            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(4), p.btn_border, 1.0);
+            l.box_fill(e(cx), sy(cy), e(cw), e(ch), e(12), p.btn_border, 1.0);
             l.box_fill(
                 e(cx) + 1.0,
                 sy(cy) + 1.0,
                 e(cw) - 2.0,
                 e(ch) - 2.0,
-                e(3),
+                e(11),
                 bg,
                 1.0,
             );
@@ -4562,13 +3588,13 @@ fn paint_settings_body(
                 let (bx, by, bw, bh) = settings_back_years_rect(canvas_w);
                 let is_hover = hover == Some(Hit::SetBackToYears);
                 let bg = if is_hover { p.btn_hover } else { p.btn };
-                l.box_fill(e(bx), sy(by), e(bw), e(bh), e(4), p.btn_border, 1.0);
+                l.box_fill(e(bx), sy(by), e(bw), e(bh), e(12), p.btn_border, 1.0);
                 l.box_fill(
                     e(bx) + 1.0,
                     sy(by) + 1.0,
                     e(bw) - 2.0,
                     e(bh) - 2.0,
-                    e(3),
+                    e(11),
                     bg,
                     1.0,
                 );
@@ -4581,13 +3607,13 @@ fn paint_settings_body(
                     } else {
                         (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
                     };
-                    l.box_fill(e(mx), sy(my), e(mw), e(mh), e(4), border, 1.0);
+                    l.box_fill(e(mx), sy(my), e(mw), e(mh), e(12), border, 1.0);
                     l.box_fill(
                         e(mx) + 1.0,
                         sy(my) + 1.0,
                         e(mw) - 2.0,
                         e(mh) - 2.0,
-                        e(3),
+                        e(11),
                         bg,
                         1.0,
                     );
@@ -4621,13 +3647,13 @@ fn paint_settings_body(
                     } else {
                         (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
                     };
-                    l.box_fill(e(yx), sy(yy), e(yw), e(yh), e(4), border, 1.0);
+                    l.box_fill(e(yx), sy(yy), e(yw), e(yh), e(12), border, 1.0);
                     l.box_fill(
                         e(yx) + 1.0,
                         sy(yy) + 1.0,
                         e(yw) - 2.0,
                         e(yh) - 2.0,
-                        e(3),
+                        e(11),
                         bg,
                         1.0,
                     );
@@ -4648,13 +3674,13 @@ fn paint_settings_body(
     // Card 3: Filters, Storage & Integrity (5 select dropdown rows).
     let c3_y = sy(settings_storage_card_y(s.use_periods));
     let c3_h = e(SET_ROW_H * 5 + 4);
-    l.box_fill(left_x, c3_y, usable_w, c3_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x, c3_y, usable_w, c3_h, e(CARD_R), p.card_border, 1.0);
     l.box_fill(
         left_x + 1.0,
         c3_y + 1.0,
         usable_w - 2.0,
         c3_h - 2.0,
-        e(7),
+        e(CARD_R - 1),
         p.card,
         1.0,
     );
@@ -4674,7 +3700,7 @@ fn paint_settings_body(
                 sy(ry),
                 e(rw) - 4.0,
                 e(rh),
-                e(6),
+                e(11),
                 p.btn_hover,
                 0.55,
             );
@@ -4704,13 +3730,13 @@ fn paint_settings_body(
     // Card 4: App, Notifications & Language (3 select dropdown rows + 2 toggle switches).
     let c4_y = sy(settings_app_card_y(s.use_periods));
     let c4_h = e(SET_ROW_H * 5 + 4);
-    l.box_fill(left_x, c4_y, usable_w, c4_h, e(8), p.card_border, 1.0);
+    l.box_fill(left_x, c4_y, usable_w, c4_h, e(CARD_R), p.card_border, 1.0);
     l.box_fill(
         left_x + 1.0,
         c4_y + 1.0,
         usable_w - 2.0,
         c4_h - 2.0,
-        e(7),
+        e(CARD_R - 1),
         p.card,
         1.0,
     );
@@ -4728,7 +3754,7 @@ fn paint_settings_body(
                 sy(ry),
                 e(rw) - 4.0,
                 e(rh),
-                e(6),
+                e(11),
                 p.btn_hover,
                 0.55,
             );
@@ -4766,7 +3792,7 @@ fn paint_settings_body(
                 sy(ry),
                 e(rw) - 4.0,
                 e(rh),
-                e(6),
+                e(11),
                 p.btn_hover,
                 0.55,
             );
@@ -4791,99 +3817,55 @@ fn paint_settings_body(
         );
     }
 
-    let f_title = Font::new(e(18), true);
     let f_xs = Font::new(e(11), false);
     let f_sm = Font::new(e(12), false);
-    let f_sm_b = Font::new(e(12), true);
     let f_norm = Font::new(e(13), false);
     let f_bold = Font::new(e(13), true);
+    let f_sec = Font::new(e(14), true);
     let f_mono = Font::family(e(12), false, "Consolas");
     let dc = l.dc;
     unsafe { gdi::GdiFlush() };
 
-    text(
-        dc,
-        &f_title,
-        t(T::AjustesTitulo),
-        p.text,
-        (left_x, sy(TAB_BAR_H + 8), usable_w - e(180), e(26)),
-        Align::Left,
-    );
-    if s.dirty && !s.saved_flash {
-        text(
-            dc,
-            &f_sm_b,
-            &format!("● {}", t(T::AjustesSinGuardar)),
-            p.orange,
-            (
-                left_x + usable_w - e(190),
-                sy(TAB_BAR_H + 12),
-                e(190),
-                e(20),
-            ),
-            Align::Right,
-        );
-    }
-    if let Some(err) = &s.save_error {
-        text(
-            dc,
-            &f_sm_b,
-            err,
-            p.red,
-            (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)),
-            Align::Left,
-        );
-    } else {
-        text(
-            dc,
-            &f_sm,
-            t(T::AjustesSub),
-            p.secondary,
-            (left_x, sy(TAB_BAR_H + 34), usable_w, e(18)),
-            Align::Left,
-        );
-    }
-
     // Section headers above each of the 4 cards.
     text(
         dc,
-        &f_sm_b,
+        &f_sec,
         t(T::AjustesSecSync),
-        p.accent,
-        (left_x + e(2), sy(SET_SYNC_Y - 18), usable_w, e(16)),
+        p.text,
+        (left_x + e(2), sy(SET_SYNC_Y - 28), usable_w, e(20)),
         Align::Left,
     );
     text(
         dc,
-        &f_sm_b,
+        &f_sec,
         t(T::AjustesSecAlcance),
-        p.accent,
-        (left_x + e(2), sy(SET_SCOPE_Y - 18), usable_w, e(16)),
+        p.text,
+        (left_x + e(2), sy(SET_SCOPE_Y - 28), usable_w, e(20)),
         Align::Left,
     );
     text(
         dc,
-        &f_sm_b,
+        &f_sec,
         t(T::AjustesSecAlmacen),
-        p.accent,
+        p.text,
         (
             left_x + e(2),
-            sy(settings_storage_card_y(s.use_periods) - 18),
+            sy(settings_storage_card_y(s.use_periods) - 28),
             usable_w,
-            e(16),
+            e(20),
         ),
         Align::Left,
     );
     text(
         dc,
-        &f_sm_b,
+        &f_sec,
         t(T::AjustesSecApp),
-        p.accent,
+        p.text,
         (
             left_x + e(2),
-            sy(settings_app_card_y(s.use_periods) - 18),
+            sy(settings_app_card_y(s.use_periods) - 28),
             usable_w,
-            e(16),
+            e(20),
         ),
         Align::Left,
     );
@@ -4906,7 +3888,7 @@ fn paint_settings_body(
             } else {
                 t(T::AjustesManual)
             },
-            if s.auto_check { p.green } else { p.orange },
+            p.text,
             false,
         ),
         (
@@ -4928,7 +3910,7 @@ fn paint_settings_body(
             } else {
                 t(T::AjustesAutoSaveOff)
             },
-            if s.auto_save { p.green } else { p.orange },
+            p.text,
             false,
         ),
         (
@@ -4950,7 +3932,7 @@ fn paint_settings_body(
             &f_bold,
             label,
             lbl_col,
-            (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)),
+            (e(rx + 16), sy(ry + 9), e(rw - 200), e(18)),
             Align::Left,
         );
         text(
@@ -4958,12 +3940,12 @@ fn paint_settings_body(
             &f_xs,
             desc,
             p.secondary,
-            (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)),
+            (e(rx + 16), sy(ry + 28), e(rw - 200), e(15)),
             Align::Left,
         );
         text(
             dc,
-            &f_bold,
+            &f_norm,
             val,
             val_color,
             (e(bx + 10), sy(by), e(bw - 34), e(bh)),
@@ -5126,7 +4108,7 @@ fn paint_settings_body(
                     let (mx, my, mw, mh) = settings_month_chip_rect(idx, canvas_w);
                     let chosen = parsed_sel.contains(&(ey, m));
                     let color = if chosen { p.accent_text } else { p.text };
-                    let label = format!("{} ({total})", names[(m - 1) as usize]);
+                    let label = format!("{} ({})", names[(m - 1) as usize], crate::i18n::miles(total));
                     text(
                         dc,
                         &f_sm,
@@ -5168,7 +4150,7 @@ fn paint_settings_body(
                         let count = if avail_m.is_empty() { 12 } else { avail_m.len() };
                         format!("{yr} ({sel_m}/{count})")
                     } else {
-                        format!("{yr} ({total})")
+                        format!("{yr} ({})", crate::i18n::miles(total))
                     };
                     text(
                         dc,
@@ -5233,7 +4215,7 @@ fn paint_settings_body(
             t(T::AjustesDescReservaDisco),
             reserve_str.as_str(),
             if s.min_free_gb > 0 {
-                p.green
+                p.text
             } else {
                 p.secondary
             },
@@ -5245,7 +4227,7 @@ fn paint_settings_body(
             t(T::AjustesDescHorasSilencio),
             quiet_str,
             if s.quiet_hours.is_some() {
-                p.orange
+                p.text
             } else {
                 p.secondary
             },
@@ -5257,7 +4239,7 @@ fn paint_settings_body(
             t(T::AjustesDescVerifPeriodica),
             verify_str.as_str(),
             if s.verify_interval_days > 0 {
-                p.green
+                p.text
             } else {
                 p.secondary
             },
@@ -5283,7 +4265,7 @@ fn paint_settings_body(
             &f_bold,
             label,
             p.text,
-            (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)),
+            (e(rx + 16), sy(ry + 9), e(rw - 200), e(18)),
             Align::Left,
         );
         text(
@@ -5291,12 +4273,12 @@ fn paint_settings_body(
             &f_xs,
             desc,
             p.secondary,
-            (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)),
+            (e(rx + 16), sy(ry + 28), e(rw - 200), e(15)),
             Align::Left,
         );
         text(
             dc,
-            &f_bold,
+            &f_norm,
             val,
             val_color,
             (e(bx + 10), sy(by), e(bw - 34), e(bh)),
@@ -5349,7 +4331,7 @@ fn paint_settings_body(
             &f_bold,
             label,
             p.text,
-            (e(rx + 12), sy(ry + 6), e(rw - 182), e(18)),
+            (e(rx + 16), sy(ry + 9), e(rw - 200), e(18)),
             Align::Left,
         );
         text(
@@ -5357,12 +4339,12 @@ fn paint_settings_body(
             &f_xs,
             desc,
             p.secondary,
-            (e(rx + 12), sy(ry + 25), e(rw - 182), e(15)),
+            (e(rx + 16), sy(ry + 28), e(rw - 200), e(15)),
             Align::Left,
         );
         text(
             dc,
-            &f_bold,
+            &f_norm,
             val,
             p.text,
             (e(bx + 10), sy(by), e(bw - 34), e(bh)),
@@ -5389,7 +4371,7 @@ fn paint_settings_body(
             &f_bold,
             label,
             p.text,
-            (e(rx + 12), sy(ry + 6), e(rw - 156), e(18)),
+            (e(rx + 16), sy(ry + 9), e(rw - 164), e(18)),
             Align::Left,
         );
         text(
@@ -5397,11 +4379,11 @@ fn paint_settings_body(
             &f_xs,
             desc,
             p.secondary,
-            (e(rx + 12), sy(ry + 25), e(rw - 156), e(15)),
+            (e(rx + 16), sy(ry + 28), e(rw - 164), e(15)),
             Align::Left,
         );
         let st_lbl = if on { t(T::AjustesSi) } else { t(T::AjustesNo) };
-        let st_col = if on { p.green } else { p.secondary };
+        let st_col = p.secondary;
         text(
             dc,
             &f_sm,
@@ -5433,70 +4415,18 @@ fn paint_settings_body(
         );
     }
 
-    // Paint footer LAST so scrolled content cleanly clips behind it (top bar is painted after us).
-    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
-    l.box_fill(
-        0.0,
-        e(footer_y),
-        w,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-    for (idx, hit, primary) in [(0, Hit::SettingsSave, true), (1, Hit::SettingsReset, false)] {
-        let (bx, by, bw, bh) = settings_footer_rect(idx, canvas_w, canvas_h);
-        let is_hover = hover == Some(hit);
-        let (bg, border) = if primary {
-            (
-                if is_hover {
-                    p.accent_btn_hover
-                } else {
-                    p.accent_btn
-                },
-                p.accent_btn,
-            )
-        } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
-        l.box_fill(
-            e(bx) + 1.0,
-            e(by) + 1.0,
-            e(bw) - 2.0,
-            e(bh) - 2.0,
-            e(3),
-            bg,
-            1.0,
-        );
+    // Footer last, over the scrolled content (the header is painted after us).
+    let mut pen = Pen::new(l, dark, scale);
+    pen.footer_bar(true);
+    let save = t(if s.saved_flash { T::BotAjustesGuardados } else { T::BotGuardarAjustes });
+    pen.button(settings_footer_rect(0, canvas_w, canvas_h), save, Look::Primary, hover == Some(Hit::SettingsSave));
+    let r @ (bx, by, bw, bh) = settings_footer_rect(1, canvas_w, canvas_h);
+    pen.button(r, t(T::BotRestablecer), Look::Plain, hover == Some(Hit::SettingsReset));
+    if s.dirty && !s.saved_flash {
+        let x = bx + bw + 16;
+        pen.fill((x, by + bh / 2 - 4, 8, 8), 4, p.orange, 1.0);
+        pen.text(12, true, t(T::AjustesSinGuardar), p.orange, (x + 15, by, ox + cw - P - x - 15, bh), Align::Left);
     }
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-    let save_label = if s.saved_flash {
-        t(T::BotAjustesGuardados).to_string()
-    } else if s.dirty {
-        format!("● {}", t(T::BotGuardarAjustes))
-    } else {
-        t(T::BotGuardarAjustes).to_string()
-    };
-    let (bx0, by0, bw0, bh0) = settings_footer_rect(0, canvas_w, canvas_h);
-    text(
-        dc,
-        &f_bold,
-        &save_label,
-        p.accent_text,
-        (e(bx0), e(by0), e(bw0), e(bh0)),
-        Align::Center,
-    );
-    let (bx1, by1, bw1, bh1) = settings_footer_rect(1, canvas_w, canvas_h);
-    text(
-        dc,
-        &f_norm,
-        t(T::BotRestablecer),
-        p.text,
-        (e(bx1), e(by1), e(bw1), e(bh1)),
-        Align::Center,
-    );
 
     if let Some(sel) = s.open_dropdown {
         let opts = sel.options();
@@ -5519,172 +4449,42 @@ fn paint_settings_body(
 }
 
 fn paint_help_body(l: &mut Canvas, dark: bool, scale: f32, hover: Option<Hit>) {
-    let p = if dark { &DARK } else { &LIGHT };
-    let e = |x: i32| x as f32 * scale;
-    let (w, h) = (l.width as f32, l.height as f32);
-    let canvas_w = (w / scale).round() as i32;
-    let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let left_x = e(ox + P);
-    let usable_w = e(cw - 2 * P);
-    let footer_y = canvas_h - FOOTER_HEIGHT;
-
-    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
-    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
-    l.box_fill(
-        0.0,
-        e(footer_y),
-        w,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-
-    // About card.
-    let c1_y = e(TAB_BAR_H + 14);
-    let c1_h = e(96);
-    l.box_fill(left_x, c1_y, usable_w, c1_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        c1_y + 1.0,
-        usable_w - 2.0,
-        c1_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-
-    // Interactive "Find the right tab" guide card.
-    let c2_y = e(TAB_BAR_H + 122);
-    let c2_h = e(282);
-    l.box_fill(left_x, c2_y, usable_w, c2_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        c2_y + 1.0,
-        usable_w - 2.0,
-        c2_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-    for (idx, &(target_tab, _)) in HELP_TABS.iter().enumerate() {
-        let (rx, ry, rw, rh) = help_step_row_rect(idx, canvas_w);
-        let is_hov = hover == Some(Hit::HelpJumpTab(target_tab));
-        let row_bg = if is_hov { p.btn_hover } else { p.bg };
-        let row_border = if is_hov { p.accent } else { p.line };
-        l.box_fill(e(rx), e(ry), e(rw), e(rh), e(6), row_border, 0.9);
-        l.box_fill(
-            e(rx) + 1.0,
-            e(ry) + 1.0,
-            e(rw) - 2.0,
-            e(rh) - 2.0,
-            e(5),
-            row_bg,
-            1.0,
-        );
-        l.box_fill(
-            e(rx + 8),
-            e(ry + 9),
-            e(82),
-            e(26),
-            e(5),
-            p.accent_btn,
-            if is_hov { 1.0 } else { 0.88 },
-        );
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let (ox, pane_w) = desktop_bounds(cw);
+    let (x, w) = (ox + P, pane_w - 2 * P);
+    pen.background();
+    let (_, first_y, ..) = help_step_row_rect(0, cw);
+    pen.section(t(T::AyudaComoTitulo), x, first_y - 2, w);
+    pen.card((x, first_y - 2, w, HELP_TABS.len() as i32 * HELP_ROW_H + 4), false);
+    for (i, &(tab, action)) in HELP_TABS.iter().enumerate() {
+        let (rx, ry, rw, rh) = help_step_row_rect(i, cw);
+        let hot = hover == Some(Hit::HelpJumpTab(tab));
+        if hot {
+            pen.fill((rx + 4, ry + 2, rw - 8, rh - 4), 12, p.btn_hover, 1.0);
+        } else if i > 0 {
+            pen.line(rx + 62, ry, rw - 78);
+        }
+        let glyph = match tab {
+            Tab::Accounts => "\u{E77B}",
+            Tab::Backup => "\u{E753}",
+            Tab::Settings => "\u{E713}",
+            _ => "\u{E74D}",
+        };
+        pen.badge((rx + 14, ry + (rh - 34) / 2), 34, glyph, p.accent);
+        // Centered in the row, whether the explanation takes one line or two.
+        let ty = ry + if pen.width(12, false, t(action)) <= rw - 110 { 14 } else { 7 };
+        pen.text(13, true, tab.label(), p.text, (rx + 62, ty, rw - 110, 19), Align::Left);
+        pen.wrapped(12, t(action), p.secondary, (rx + 62, ty + 20, rw - 110, 34));
+        pen.icon(10, CHEVRON, if hot { p.accent } else { p.secondary }, (rx + rw - 30, ry, 14, rh));
     }
+    let y = first_y + HELP_TABS.len() as i32 * HELP_ROW_H + 16;
+    pen.icon(13, "\u{E946}", p.accent, (x + 2, y, 16, 18));
+    pen.wrapped(12, t(T::AyudaAdp), p.secondary, (x + 26, y, w - 30, 34));
 
-    // Footer button: Open photos folder.
-    let (bx, by, bw, bh) = help_footer_rect(canvas_w, canvas_h);
-    let is_hover = hover == Some(Hit::HelpOpenFolder);
-    let bg = if is_hover { p.btn_hover } else { p.btn };
-    l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), p.btn_border, 1.0);
-    l.box_fill(
-        e(bx) + 1.0,
-        e(by) + 1.0,
-        e(bw) - 2.0,
-        e(bh) - 2.0,
-        e(3),
-        bg,
-        1.0,
-    );
-
-    let f_name = Font::new(e(15), true);
-    let f_bold = Font::new(e(12), true);
-    let f_norm = Font::new(e(13), false);
-    let f_sm = Font::new(e(12), false);
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-
-    let pad = e(14);
-    let inner_w = usable_w - 2.0 * pad;
-    let title = format!("{} (v{})", t(T::AyudaTitulo), env!("CARGO_PKG_VERSION"));
-    text(
-        dc,
-        &f_name,
-        &title,
-        p.text,
-        (left_x + pad, c1_y + e(10), inner_w, e(22)),
-        Align::Left,
-    );
-    wrapped_text(
-        dc,
-        &f_norm,
-        t(T::AyudaDesc),
-        p.secondary,
-        (left_x + pad, c1_y + e(38), inner_w, e(52)),
-    );
-
-    text(
-        dc,
-        &f_name,
-        t(T::AyudaComoTitulo),
-        p.text,
-        (left_x + pad, c2_y + e(10), inner_w, e(22)),
-        Align::Left,
-    );
-    for (index, &(target_tab, action)) in HELP_TABS.iter().enumerate() {
-        let (rx, ry, rw, rh) = help_step_row_rect(index, canvas_w);
-        text(
-            dc,
-            &f_bold,
-            target_tab.label(),
-            p.accent_text,
-            (e(rx + 8), e(ry + 9), e(82), e(26)),
-            Align::Center,
-        );
-        wrapped_text(
-            dc,
-            &f_sm,
-            t(action),
-            p.text,
-            (e(rx + 100), e(ry + 5), e(rw - 166), e(36)),
-        );
-        text(
-            dc,
-            &f_bold,
-            t(T::AyudaIr),
-            p.accent,
-            (e(rx + rw - 62), e(ry), e(54), e(rh)),
-            Align::Right,
-        );
-    }
-    wrapped_text(
-        dc,
-        &f_sm,
-        t(T::AyudaAdp),
-        p.secondary,
-        (left_x + pad, c2_y + e(236), inner_w, e(36)),
-    );
-
-    text(
-        dc,
-        &f_norm,
-        t(T::BotCarpeta),
-        p.text,
-        (e(bx), e(by), e(bw), e(bh)),
-        Align::Center,
-    );
+    pen.footer_bar(false);
+    pen.button(help_footer_rect(cw, ch), t(T::BotCarpeta), Look::Primary, hover == Some(Hit::HelpOpenFolder));
 }
 
 fn log_line_color(line: &str, p: &Palette) -> Rgb {
@@ -5704,302 +4504,293 @@ fn log_line_color(line: &str, p: &Palette) -> Rgb {
     {
         p.orange
     } else if upper.contains(" OK ") {
-        p.green
+        p.secondary
     } else {
         p.text
     }
 }
 
 fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hover: Option<Hit>) {
-    let p = if dark { &DARK } else { &LIGHT };
-    let e = |x: i32| x as f32 * scale;
-    let (w, h) = (l.width as f32, l.height as f32);
-    let canvas_w = (w / scale).round() as i32;
-    let canvas_h = (h / scale).round() as i32;
-    let (ox, cw) = desktop_bounds(canvas_w);
-    let left_x = e(ox + P);
-    let usable_w = e(cw - 2 * P);
-    let footer_y = canvas_h - FOOTER_HEIGHT;
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let (ox, pane_w) = desktop_bounds(cw);
+    let (x, w) = (ox + P, pane_w - 2 * P);
+    pen.background();
 
-    l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
-    l.box_fill(0.0, e(footer_y), w, h - e(footer_y), 0.0, p.footer, 1.0);
-    l.box_fill(
-        0.0,
-        e(footer_y),
-        w,
-        scale.round().max(1.0),
-        0.0,
-        p.line,
-        1.0,
-    );
-
-    // Source toggle pills (App | iCloud).
-    for src in [LogSource::App, LogSource::Bridge, LogSource::Summary] {
-        let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
-        let is_active = logs.source == src;
-        let is_hover = hover == Some(Hit::LogsSource(src));
-        let (bg, border) = if is_active {
-            (p.accent_btn, p.accent_btn)
-        } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(sx), e(sy), e(sw), e(sh), e(5), border, 1.0);
-        l.box_fill(
-            e(sx) + 1.0,
-            e(sy) + 1.0,
-            e(sw) - 2.0,
-            e(sh) - 2.0,
-            e(4),
-            bg,
-            1.0,
-        );
+    // Segmented source selector.
+    let (rx, ry, ..) = logs_source_rect(LogSource::Metrics, cw);
+    let (lx, _, lw, lh) = logs_source_rect(LogSource::Summary, cw);
+    pen.frame((rx - 3, ry - 3, lx + lw - rx + 6, lh + 6), (lh + 6) / 2, p.card_border, p.card);
+    for (src, label) in [
+        (LogSource::Metrics, T::MetricsLabel),
+        (LogSource::App, T::LogsFuenteApp),
+        (LogSource::Bridge, T::LogsFuentePuente),
+        (LogSource::Summary, T::SummaryLabel),
+    ] {
+        let r = logs_source_rect(src, cw);
+        let active = logs.source == src;
+        if active {
+            pen.fill(r, r.3 / 2, p.accent_btn, 1.0);
+        } else if hover == Some(Hit::LogsSource(src)) {
+            pen.fill(r, r.3 / 2, p.btn_hover, 1.0);
+        }
+        pen.text(12, active, t(label), if active { p.accent_text } else { p.text }, r, Align::Center);
     }
-
-    // Log viewer card (stretches dynamically with window height).
-    let card_h_i = (footer_y - 12 - LOGS_CARD_TOP).max(40);
-    let card_y = e(LOGS_CARD_TOP);
-    let card_h = e(card_h_i);
-    l.box_fill(left_x, card_y, usable_w, card_h, e(8), p.card_border, 1.0);
-    l.box_fill(
-        left_x + 1.0,
-        card_y + 1.0,
-        usable_w - 2.0,
-        card_h - 2.0,
-        e(7),
-        p.card,
-        1.0,
-    );
-
-    // Scrollbar track & thumb when content overflows.
-    let visible = logs_visible_lines(canvas_h);
     let total = logs.lines.len();
+    let count = crate::i18n::tf(T::LogsLineas, &[("n", &total)]);
+    pen.text(12, false, &count, p.secondary, (x + w - 100, ry, 100, lh), Align::Right);
+    let path = match logs.source {
+        LogSource::Metrics | LogSource::Summary => "",
+        _ => logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo)),
+    };
+    pen.text(12, false, path, p.secondary, (x + 2, LOGS_CARD_TOP - 27, w - 4, 18), Align::Left);
+
+    // Lines.
+    let card_h = (ch - FOOTER_HEIGHT - 12 - LOGS_CARD_TOP).max(40);
+    pen.card((x, LOGS_CARD_TOP, w, card_h), false);
+    let visible = logs_visible_lines(ch);
     let max_scroll = total.saturating_sub(visible);
     let scroll = logs.scroll.min(max_scroll);
     if total > visible {
-        let track = (
-            ox + cw - P - 14,
-            LOGS_CARD_TOP + 8,
-            12,
-            (card_h_i - 16).max(24),
-        );
-        let ratio = if max_scroll == 0 {
-            1.0
-        } else {
-            1.0 - (scroll as f32 / max_scroll as f32)
-        };
-        paint_scrollbar(
-            l,
-            p,
-            scale,
-            track,
-            visible as f32 / total as f32,
-            ratio,
-            hover == Some(Hit::Scrollbar),
-        );
+        let track = (ox + pane_w - P - 14, LOGS_CARD_TOP + 8, 12, (card_h - 16).max(24));
+        let pos = 1.0 - scroll as f32 / max_scroll as f32;
+        paint_scrollbar(pen.l, p, scale, track, visible as f32 / total as f32, pos, hover == Some(Hit::Scrollbar));
+    }
+    if total == 0 {
+        pen.text(13, false, t(T::LogsVacio), p.secondary, (x + 16, LOGS_CARD_TOP + 12, w - 32, 24), Align::Left);
+    }
+    let end = total - scroll;
+    let mono = Font::family(12.0 * scale, false, "Consolas");
+    for (row, line) in logs.lines[end.saturating_sub(visible)..end].iter().enumerate() {
+        let r = pen.px((x + 14, LOGS_CARD_TOP + 10 + row as i32 * LOGS_LINE_H, w - 34, LOGS_LINE_H));
+        text(pen.l.dc, &mono, line, log_line_color(line, p), r, Align::Left);
     }
 
-    // Footer buttons: Refresh | Copy | Export .zip | Open folder | Clear.
-    let btns = [
-        (0, Hit::LogsRefresh, true),
-        (1, Hit::LogsCopy, false),
-        (2, Hit::LogsExportZip, false),
-        (3, Hit::LogsOpenFolder, false),
-        (4, Hit::LogsClear, false),
-    ];
-    for (idx, hit, primary) in btns {
-        let (bx, by, bw, bh) = logs_footer_rect(idx, canvas_w, canvas_h);
-        let is_hover = hover == Some(hit);
-        let (bg, border) = if primary {
-            (
-                if is_hover {
-                    p.accent_btn_hover
-                } else {
-                    p.accent_btn
-                },
-                p.accent_btn,
-            )
-        } else {
-            (if is_hover { p.btn_hover } else { p.btn }, p.btn_border)
-        };
-        l.box_fill(e(bx), e(by), e(bw), e(bh), e(4), border, 1.0);
-        l.box_fill(
-            e(bx) + 1.0,
-            e(by) + 1.0,
-            e(bw) - 2.0,
-            e(bh) - 2.0,
-            e(3),
-            bg,
-            1.0,
-        );
-    }
-
-    let f_title = Font::new(e(18), true);
-    let f_sm = Font::new(e(12), false);
-    let f_norm = Font::new(e(13), false);
-    let f_bold = Font::new(e(13), true);
-    let f_mono = Font::family(e(12), false, "Consolas");
-    let dc = l.dc;
-    unsafe { gdi::GdiFlush() };
-
-    text(
-        dc,
-        &f_title,
-        t(T::LogsTitulo),
-        p.text,
-        (
-            left_x,
-            e(TAB_BAR_H + 8),
-            (usable_w - e(164)).max(e(100)),
-            e(26),
-        ),
-        Align::Left,
-    );
-    let src_sub = match logs.source {
-        LogSource::Summary => t(T::SummaryDescription),
-        LogSource::App => t(T::LogsSubApp),
-        LogSource::Bridge => t(T::LogsSubPuente),
-    };
-    text(
-        dc,
-        &f_sm,
-        src_sub,
-        p.secondary,
-        (left_x, e(TAB_BAR_H + 34), usable_w, e(16)),
-        Align::Left,
-    );
-    let path_str = match logs.source {
-        LogSource::Summary => "",
-        _ => logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo)),
-    };
-    let count_str = crate::i18n::tf(T::LogsLineas, &[("n", &total)]);
-    text(
-        dc,
-        &f_sm,
-        path_str,
-        p.secondary,
-        (left_x, e(TAB_BAR_H + 54), usable_w - e(100), e(16)),
-        Align::Left,
-    );
-    text(
-        dc,
-        &f_bold,
-        &count_str,
-        p.accent,
-        (left_x + usable_w - e(96), e(TAB_BAR_H + 54), e(96), e(16)),
-        Align::Right,
-    );
-
-    for src in [LogSource::App, LogSource::Bridge, LogSource::Summary] {
-        let (sx, sy, sw, sh) = logs_source_rect(src, canvas_w);
-        let is_active = logs.source == src;
-        let label = match src {
-            LogSource::Summary => t(T::SummaryLabel),
-            LogSource::App => t(T::LogsFuenteApp),
-            LogSource::Bridge => t(T::LogsFuentePuente),
-        };
-        let (font, color) = if is_active {
-            (&f_bold, p.accent_text)
-        } else {
-            (&f_norm, p.text)
-        };
-        text(
-            dc,
-            font,
-            label,
-            color,
-            (e(sx), e(sy), e(sw), e(sh)),
-            Align::Center,
-        );
-    }
-
-    let inner_x = left_x + e(12);
-    let inner_w = usable_w - e(28);
-    if logs.lines.is_empty() {
-        text(
-            dc,
-            &f_norm,
-            t(T::LogsVacio),
-            p.secondary,
-            (inner_x, card_y + e(12), inner_w, e(24)),
-            Align::Left,
-        );
-    } else {
-        let end = total.saturating_sub(scroll);
-        let start = end.saturating_sub(visible);
-        for (row, line) in logs.lines[start..end].iter().enumerate() {
-            let ly = card_y + e(10 + row as i32 * LOGS_LINE_H);
-            let color = log_line_color(line, p);
-            text(
-                dc,
-                &f_mono,
-                line,
-                color,
-                (inner_x, ly, inner_w, e(LOGS_LINE_H)),
-                Align::Left,
-            );
-        }
-    }
-
-    let copy_label = if logs.copied {
-        t(T::BotLogsCopiados)
-    } else {
-        t(T::BotCopiarLogs)
-    };
-    let copy_color = if logs.copied {
-        p.green
-    } else if logs.lines.is_empty() {
-        p.secondary
-    } else {
-        p.text
-    };
-    let exp_label = if logs.exported {
-        t(T::BotDiagExportado)
-    } else {
-        t(T::BotExportarDiag)
-    };
-    let exp_color = if logs.exported { p.green } else { p.text };
-    let labels = [
-        (0, t(T::BotActualizar), true, p.accent_text),
-        (1, copy_label, false, copy_color),
-        (2, exp_label, false, exp_color),
-        (3, t(T::BotCarpeta), false, p.text),
-        (
-            4,
-            t(T::BotLimpiarLogs),
-            false,
-            if logs.lines.is_empty() {
-                p.secondary
-            } else {
-                p.red
-            },
-        ),
-    ];
-    for (idx, label, primary, color) in labels {
-        let (bx, by, bw, bh) = logs_footer_rect(idx, canvas_w, canvas_h);
-        let font = if primary { &f_bold } else { &f_norm };
-        text(
-            dc,
-            font,
-            label,
-            color,
-            (e(bx), e(by), e(bw), e(bh)),
-            Align::Center,
-        );
+    pen.footer_bar(false);
+    let empty = logs.lines.is_empty();
+    let done = |flag: bool| if flag { Look::Accent } else { Look::Plain };
+    for (i, (hit, label, look)) in [
+        (Hit::LogsRefresh, T::BotActualizar, Look::Primary),
+        (Hit::LogsCopy, if logs.copied { T::BotLogsCopiados } else { T::BotCopiarLogs }, if empty { Look::Muted } else { done(logs.copied) }),
+        (Hit::LogsExportZip, if logs.exported { T::BotDiagExportado } else { T::BotExportarDiag }, done(logs.exported)),
+        (Hit::LogsOpenFolder, T::AsAbrirCarpetas, Look::Plain),
+        (Hit::LogsClear, T::BotLimpiarLogs, if empty { Look::Muted } else { Look::Danger }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pen.button(logs_footer_rect(i as i32, cw, ch), t(label), look, hover == Some(hit));
     }
 }
 
+/// Backup tab: status and library gauge, four figures, destination, and the release in progress
+/// (or, if there is none and it fits, the photos-by-year chart).
 #[allow(clippy::too_many_arguments)]
-fn paint_backup_body(
+fn paint_dashboard(
     l: &mut Canvas,
     v: &View,
     dark: bool,
     scale: f32,
     hover: Option<Hit>,
     pulse: f32,
-    top_offset: i32,
-    accounts: Option<&AccountsView>,
-    _settings: Option<&SettingsView>,
-    free: Option<&FreeSpaceView>,
+    accounts: &AccountsView,
+    free: &FreeSpaceView,
+    settings: &SettingsView,
+) {
+    use crate::i18n::{miles, tf};
+    let mut pen = Pen::new(l, dark, scale);
+    let p = pen.p;
+    let (cw, ch) = pen.size();
+    let disp = footer(v);
+    pen.background();
+
+    // Status. While working: percentage and bar of the round. At rest: how many files are safe.
+    let r @ (x, y, w, h) = backup_status_rect(cw);
+    pen.hero(r, match v.indicator {
+        Indicator::Live | Indicator::UpToDate => Hero::Good,
+        Indicator::Waiting | Indicator::Paused => Hero::Paused,
+        Indicator::SignIn | Indicator::Attention => Hero::Attention,
+        Indicator::Error => Hero::Error,
+    });
+    let (ix, iw) = (x + 22, w - 44);
+    pen.text_fit([20, 16], &v.title, WHITE, (ix, y + 16, iw, 28), Align::Left);
+    let size = if pen.width(13, false, &v.line) <= iw { 13 } else { 12 };
+    pen.text(size, false, &v.line, HERO_SOFT, (ix, y + 45, iw, 20), Align::Left);
+    let working = v.fraction != Some(v.library);
+    let figure = match v.fraction {
+        Some(f) if working => format!("{}%", (f * 100.0).floor() as u32),
+        Some(_) if v.verified > 0 => miles(v.verified),
+        _ => String::new(),
+    };
+    let fw = pen.width(34, true, &figure) + 12;
+    pen.text(34, true, &figure, WHITE, (ix, y + 72, fw, 42), Align::Left);
+    if working {
+        pen.hero_bar((ix, y + 120, iw, 8), v.fraction, pulse);
+        pen.text(12, false, &v.now, HERO_SOFT, (ix, y + h - 27, iw, 18), Align::Left);
+    } else {
+        if v.verified > 0 {
+            pen.text(13, false, t(T::DashProtegidos), HERO_SOFT, (ix + fw, y + 87, iw - fw, 20), Align::Left);
+        }
+        pen.text(13, false, &v.now, HERO_SOFT, (ix, y + h - 34, iw, 20), Align::Left);
+    }
+
+    // Library: how much of it is already on this PC.
+    let r @ (x, y, w, h) = backup_gauge_rect(cw);
+    pen.card(r, false);
+    pen.text(13, true, t(T::DashBiblioteca), p.text, (x + 16, y + 11, w - 32, 20), Align::Left);
+    let radius = 58;
+    let (gx, gy, gr, _) = pen.px((x + w / 2, y + 98, radius, 0));
+    pen.l.gauge((gx, gy), gr, 15.0 * scale, v.library as f32, p.track, p.accent);
+    let pct = format!("{}%", (v.library * 100.0).floor() as u32);
+    pen.text(22, true, &pct, p.text, (x + w / 2 - 44, y + 71, 88, 28), Align::Center);
+    let detail = v.total_line.split_once(": ").map_or(v.total_line.as_str(), |(_, d)| d);
+    let (files, size) = detail.split_once(" · ").unwrap_or((detail, ""));
+    pen.text(12, false, files, p.text, (x + 8, y + h - 45, w - 16, 17), Align::Center);
+    pen.text(12, false, size, p.secondary, (x + 8, y + h - 28, w - 16, 17), Align::Center);
+
+    // Figures. The speed may carry a note in parentheses ("41.8 MB/s (last round)"): shown smaller.
+    let (speed, note) = match v.speed.split_once(" (") {
+        Some((a, b)) => (a, b.trim_end_matches(')')),
+        None => (v.speed.as_str(), ""),
+    };
+    let free_value = crate::tray::panel::bytes_dec(free.all_bytes);
+    let free_note = tf(T::LibItems, &[("n", &miles(free.all_items))]);
+    let errors_color = if v.errors == "0" { p.text } else { p.red };
+    for (i, (label, value, note, c)) in [
+        (v.speed_label, speed, note, p.text),
+        (t(T::DashKpiListado), v.listing.as_str(), "", p.text),
+        (t(T::FilaErrores), v.errors.as_str(), "", errors_color),
+        (t(T::DashKpiLiberar), free_value.as_str(), free_note.as_str(), if free.all_bytes > 0 { p.accent } else { p.secondary }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r @ (x, y, w, _) = backup_kpi_rect(i as i32, cw);
+        let clickable = i as i32 == KPI_FREE;
+        let hot = clickable && hover == Some(Hit::BackupFreeKpi);
+        pen.card(r, hot);
+        pen.text(12, false, label, p.secondary, (x + 16, y + 12, w - if clickable { 48 } else { 24 }, 18), Align::Left);
+        pen.text_fit([20, 14], value, c, (x + 16, y + 33, w - 24, 27), Align::Left);
+        pen.text(11, false, note, p.secondary, (x + 16, y + 62, w - 24, 16), Align::Left);
+        if clickable {
+            let b = (x + w - 34, y + 9, 24, 24);
+            pen.fill(b, 12, p.accent_btn, if hot { 1.0 } else if dark { 0.35 } else { 0.10 });
+            pen.icon(9, CHEVRON, if hot { WHITE } else { p.accent }, b);
+        }
+    }
+
+    if let Some(r @ (x, y, w, h)) = backup_dest_card_rect(disp, cw, ch) {
+        pen.card(r, hover == Some(Hit::BackupDestChip));
+        pen.badge((x + 14, y + 11), 34, "\u{E8B7}", p.accent);
+        let dest = accounts.base_dest.as_deref().unwrap_or_else(|| t(T::CuentasSinDestino));
+        pen.text(12, false, t(T::CopiaCarpeta), p.secondary, (x + 60, y + 9, w - 170, 18), Align::Left);
+        pen.text(13, true, dest, p.text, (x + 60, y + 27, w - 170, 20), Align::Left);
+        pen.text(12, true, t(T::CopiaAbrir), p.accent, (x + w - 106, y, 90, h), Align::Right);
+    }
+    if let (Some(lv), Some(r)) = (&v.release, backup_release_card_rect(disp, cw, ch)) {
+        paint_release_card(&mut pen, r, lv, pulse, hover == Some(Hit::BackupReleaseCard), 0);
+    }
+    if let Some(r) = backup_chart_rect(disp, cw, ch) {
+        paint_year_chart(&mut pen, r, settings);
+    }
+
+    pen.footer_bar(false);
+    for b in disp.buttons() {
+        let (label, look) = match b {
+            Button::Pause => (v.primary.text(), Look::Primary),
+            Button::Release => (t(T::BotLiberar), Look::Plain),
+            Button::Folder => (t(T::BotCarpeta), Look::Plain),
+        };
+        pen.button(desktop_button_rect_in(b, disp, cw, ch), label, look, hover == Some(Hit::BackupButton(b)));
+    }
+}
+
+/// Everything the year chart depends on: area, theme, scale, language (its title), and data.
+type ChartKey = (Area, bool, u32, &'static str, Vec<(i32, u64, u64)>);
+
+thread_local! {
+    /// Last year chart painted: it stays the same while the rest of the tab is animated.
+    static CHART: std::cell::RefCell<Option<(ChartKey, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Items per capture year: solid = saved on this PC, striped = only in iCloud.
+fn paint_year_chart(pen: &mut Pen, r: Area, settings: &SettingsView) {
+    let mut years = settings.available_years();
+    years.retain(|&(_, total, _)| total > 0);
+    years.sort_unstable();
+    let (x, y, w, h) = pen.px(r);
+    let area = (x.floor() as i32, y.floor() as i32, (x + w).ceil() as i32, (y + h).ceil() as i32);
+    let key = (r, pen.dark, pen.s.to_bits(), t(T::DashChartTit), years);
+    CHART.with_borrow_mut(|chart| match chart {
+        Some((k, saved)) if *k == key => pen.l.copy_area(area, saved, false),
+        _ => {
+            draw_year_chart(pen, r, &key.4);
+            let mut saved = Vec::new();
+            pen.l.copy_area(area, &mut saved, true);
+            *chart = Some((key, saved));
+        }
+    });
+}
+
+fn draw_year_chart(pen: &mut Pen, r: Area, years: &[(i32, u64, u64)]) {
+    let Some(max) = years.iter().map(|y| y.1).max() else { return };
+    let p = pen.p;
+    let (x, y, w, h) = r;
+    pen.card(r, false);
+    pen.text(13, true, t(T::DashChartTit), p.text, (x + 18, y + 12, w / 2, 20), Align::Left);
+    let mut lx = x + w - 18;
+    for (key, solid) in [(T::DashChartFaltan, false), (T::DashChartSalvos, true)] {
+        let tw = pen.width(11, false, t(key)) + 2;
+        lx -= tw;
+        pen.text(11, false, t(key), p.secondary, (lx, y + 13, tw, 18), Align::Left);
+        lx -= 17;
+        let mark = (lx, y + 17, 11, 11);
+        if solid {
+            pen.fill(mark, 6, p.accent_btn, 1.0);
+        } else {
+            let area = pen.px(mark);
+            pen.l.hatch(area, 6.0 * pen.s, p.gray, pen.s * 0.8);
+        }
+        lx -= 16;
+    }
+    let (top, base) = (y + 58, y + h - 32);
+    let slot = (w - 36) / years.len() as i32;
+    let bw = (slot - 12).clamp(14, 56);
+    for (i, &(year, total, pending)) in years.iter().enumerate() {
+        let sx = x + 18 + i as i32 * slot;
+        let height = |n: u64| ((base - top) as f64 * n as f64 / max as f64).round() as i32;
+        let full = height(total).max(8);
+        let bx = sx + (slot - bw) / 2;
+        let radius = (bw / 2).min(14);
+        let saved = total.saturating_sub(pending);
+        let sh = match saved {
+            0 => 0,
+            _ if pending == 0 => full,
+            _ => height(saved).clamp(6, full),
+        };
+        if pending > 0 {
+            // Only what the solid part leaves visible, plus its rounded corners.
+            let part = (bx, base - full, bw, if sh > 0 { (full - sh + radius * 2).min(full) } else { full });
+            pen.fill(part, radius, p.track, 0.6);
+            let area = pen.px(part);
+            pen.l.hatch(area, radius as f32 * pen.s, p.gray, pen.s);
+        }
+        if sh > 0 {
+            pen.fill((bx, base - sh, bw, sh), radius, p.accent_btn, 1.0);
+        }
+        pen.text(11, true, &crate::i18n::miles(total), p.text, (sx, base - full - 18, slot, 16), Align::Center);
+        pen.text(11, false, &year.to_string(), p.secondary, (sx, base + 7, slot, 16), Align::Center);
+    }
+}
+
+fn paint_compact_panel(
+    l: &mut Canvas,
+    v: &View,
+    dark: bool,
+    scale: f32,
+    hover: Option<Hit>,
+    pulse: f32,
 ) {
     let p = if dark { &DARK } else { &LIGHT };
     let e = |x: i32| x as f32 * scale;
@@ -6007,15 +4798,10 @@ fn paint_backup_body(
     let canvas_w = (w / scale).round() as i32;
     let canvas_h = (h / scale).round() as i32;
     let disp = footer(v);
-    let min_h = disp.height + top_offset;
+    let min_h = disp.height;
     let eff_h = canvas_h.max(min_h);
     let footer_y = eff_h - FOOTER_HEIGHT;
-    let is_desktop = top_offset > 0;
-    let (ox, cw) = if is_desktop {
-        desktop_bounds(canvas_w)
-    } else {
-        content_bounds(canvas_w)
-    };
+    let (ox, cw) = content_bounds(canvas_w);
     let btn_hover = match hover {
         Some(Hit::BackupButton(b)) => Some(b),
         _ => None,
@@ -6044,15 +4830,12 @@ fn paint_backup_body(
         Indicator::Paused | Indicator::SignIn | Indicator::Attention => p.orange,
         Indicator::Error => p.red,
     };
-    let f_hero = Font::new(e(24), true);
-    let f_kpi = Font::new(e(19), true);
     let f_title = Font::new(e(19), true);
     let f_name = Font::new(e(14), true);
     let f_btn = Font::new(e(13), true);
     let f_norm = Font::new(e(13), false);
     let f_sm = Font::new(e(12), false);
     let f_sm_b = Font::new(e(12), true);
-    let f_icon = Font::family(e(14), false, "Segoe MDL2 Assets");
 
     let release_color = v.release.as_ref().map(|lv| match lv.tone {
         ReleaseTone::Active => p.amber,
@@ -6064,607 +4847,7 @@ fn paint_backup_body(
         .fraction
         .map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
 
-    if is_desktop {
-        // ---- Desktop Bento Dashboard (Donezo / Analytics inspired) ----
-        // Row 1: 3 Bento KPI Cards.
-        let (k0x, k0y, k0w, k0h) = backup_kpi_rect(0, canvas_w);
-        l.box_fill(e(k0x), e(k0y), e(k0w), e(k0h), e(12), p.accent_btn, 1.0);
-        // Subtle inner highlight ring on top-right badge & bottom pill.
-        l.box_fill(
-            e(k0x + k0w - 40),
-            e(k0y + 12),
-            e(28),
-            e(28),
-            e(14),
-            [255, 255, 255],
-            0.18,
-        );
-        l.box_fill(
-            e(k0x + 12),
-            e(k0y + k0h - 30),
-            e(k0w - 24),
-            e(20),
-            e(10),
-            [255, 255, 255],
-            0.16,
-        );
 
-        let (k1x, k1y, k1w, k1h) = backup_kpi_rect(1, canvas_w);
-        l.box_fill(e(k1x), e(k1y), e(k1w), e(k1h), e(12), p.card_border, 1.0);
-        l.box_fill(
-            e(k1x) + 1.0,
-            e(k1y) + 1.0,
-            e(k1w) - 2.0,
-            e(k1h) - 2.0,
-            e(11),
-            p.card,
-            1.0,
-        );
-        l.box_fill(
-            e(k1x + k1w - 40),
-            e(k1y + 12),
-            e(28),
-            e(28),
-            e(14),
-            p.accent_btn,
-            if dark { 0.22 } else { 0.12 },
-        );
-
-        let (k2x, k2y, k2w, k2h) = backup_kpi_rect(2, canvas_w);
-        let free_hov = hover == Some(Hit::BackupFreeKpi);
-        l.box_fill(
-            e(k2x),
-            e(k2y),
-            e(k2w),
-            e(k2h),
-            e(12),
-            if free_hov { p.accent } else { p.card_border },
-            1.0,
-        );
-        l.box_fill(
-            e(k2x) + 1.0,
-            e(k2y) + 1.0,
-            e(k2w) - 2.0,
-            e(k2h) - 2.0,
-            e(11),
-            if free_hov { p.btn_hover } else { p.card },
-            1.0,
-        );
-        l.box_fill(
-            e(k2x + k2w - 40),
-            e(k2y + 12),
-            e(28),
-            e(28),
-            e(14),
-            if free_hov { p.accent_btn } else { p.track },
-            if free_hov { 1.0 } else { 0.65 },
-        );
-
-        // Row 2: Main Sync Progress & 2x2 Telemetry Bento Card.
-        let main_y = e(TAB_BAR_H + 182);
-        let main_h = e(196);
-        l.box_fill(left_x, main_y, usable_w, main_h, e(12), p.card_border, 1.0);
-        l.box_fill(
-            left_x + 1.0,
-            main_y + 1.0,
-            usable_w - 2.0,
-            main_h - 2.0,
-            e(11),
-            p.card,
-            1.0,
-        );
-        if pct_str.is_some() {
-            l.box_fill(
-                left_x + usable_w - e(72),
-                main_y + e(14),
-                e(56),
-                e(24),
-                e(12),
-                p.accent_btn,
-                if dark { 0.24 } else { 0.12 },
-            );
-        }
-        let (bar_x, bar_y, bar_w, bar_h) = (left_x + e(16), main_y + e(46), usable_w - e(32), e(9));
-        l.box_fill(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0, p.track, 1.0);
-        match v.fraction {
-            Some(f) if f > 0.0 => l.box_fill(
-                bar_x,
-                bar_y,
-                (bar_w * f as f32).max(bar_h),
-                bar_h,
-                bar_h / 2.0,
-                p.accent_btn,
-                1.0,
-            ),
-            Some(_) => {}
-            None => {
-                let seg = bar_w * 0.3;
-                let x = bar_x - seg + (bar_w + seg) * pulse;
-                let (x0, x1) = (x.max(bar_x), (x + seg).min(bar_x + bar_w));
-                if x1 > x0 {
-                    l.box_fill(x0, bar_y, x1 - x0, bar_h, bar_h / 2.0, p.accent_btn, 1.0);
-                }
-            }
-        }
-        // Horizontal + vertical dividers inside 2x2 telemetry grid.
-        l.box_fill(
-            left_x + e(16),
-            main_y + e(108),
-            usable_w - e(32),
-            scale.round().max(1.0),
-            0.0,
-            p.line,
-            0.85,
-        );
-        l.box_fill(
-            left_x + e(16),
-            main_y + e(150),
-            usable_w - e(32),
-            scale.round().max(1.0),
-            0.0,
-            p.line,
-            0.55,
-        );
-        l.box_fill(
-            left_x + usable_w / 2.0,
-            main_y + e(118),
-            scale.round().max(1.0),
-            e(66),
-            0.0,
-            p.line,
-            0.7,
-        );
-
-        // Row 3: Active Release Banner OR Destination Folder Card.
-        if let (Some(lv), Some(color)) = (&v.release, release_color) {
-            if let Some((rx, ry, rw, rh)) = backup_release_card_rect(disp, canvas_w, canvas_h) {
-                let border = if release_card_hover {
-                    p.accent
-                } else {
-                    p.card_border
-                };
-                let bg = if release_card_hover {
-                    p.btn_hover
-                } else {
-                    p.card
-                };
-                l.box_fill(e(rx), e(ry), e(rw), e(rh), e(12), border, 1.0);
-                l.box_fill(
-                    e(rx) + 1.0,
-                    e(ry) + 1.0,
-                    e(rw) - 2.0,
-                    e(rh) - 2.0,
-                    e(11),
-                    bg,
-                    1.0,
-                );
-                l.box_fill(e(rx) + 1.0, e(ry + 10), e(4), e(rh - 20), e(2), color, 1.0);
-                let (bx, by, bw) = (e(rx) + pad, e(ry + 58), e(rw) - 2.0 * pad);
-                l.box_fill(bx, by, bw, e(6), e(3), p.track, 1.0);
-                match lv.fraction {
-                    Some(f) if f > 0.0 => {
-                        l.box_fill(bx, by, (bw * f as f32).max(e(6)), e(6), e(3), color, 1.0)
-                    }
-                    Some(_) => {}
-                    None => {
-                        let seg = bw * 0.3;
-                        let x = bx - seg + (bw + seg) * pulse;
-                        let (x0, x1) = (x.max(bx), (x + seg).min(bx + bw));
-                        if x1 > x0 {
-                            l.box_fill(x0, by, x1 - x0, e(6), e(3), color, 1.0);
-                        }
-                    }
-                }
-            }
-        } else if let Some((dx, dy, dw, dh)) = backup_dest_card_rect(disp, canvas_w, canvas_h) {
-            let dst_hov = hover == Some(Hit::BackupDestChip);
-            l.box_fill(
-                e(dx),
-                e(dy),
-                e(dw),
-                e(dh),
-                e(12),
-                if dst_hov { p.accent } else { p.card_border },
-                1.0,
-            );
-            l.box_fill(
-                e(dx) + 1.0,
-                e(dy) + 1.0,
-                e(dw) - 2.0,
-                e(dh) - 2.0,
-                e(11),
-                if dst_hov { p.btn_hover } else { p.card },
-                1.0,
-            );
-            l.box_fill(
-                e(dx + 12),
-                e(dy + 11),
-                e(36),
-                e(36),
-                e(10),
-                p.accent_btn,
-                if dark { 0.22 } else { 0.12 },
-            );
-            l.box_fill(
-                e(dx + dw - 94),
-                e(dy + 15),
-                e(82),
-                e(28),
-                e(14),
-                if dst_hov { p.accent_btn } else { p.btn },
-                1.0,
-            );
-            if !dst_hov {
-                l.box_fill(
-                    e(dx + dw - 94),
-                    e(dy + 15),
-                    e(82),
-                    e(28),
-                    e(14),
-                    p.btn_border,
-                    1.0,
-                );
-                l.box_fill(e(dx + dw - 93), e(dy + 16), e(80), e(26), e(13), p.btn, 1.0);
-            }
-        }
-
-        // Footer buttons (desktop pane aligned).
-        for b in disp.buttons() {
-            let (bx, by, bw, bh) = desktop_button_rect_in(b, disp, canvas_w, eff_h);
-            let (bg, border) = match b {
-                Button::Pause => (
-                    if btn_hover == Some(b) {
-                        p.accent_btn_hover
-                    } else {
-                        p.accent_btn
-                    },
-                    p.accent_btn,
-                ),
-                Button::Release | Button::Folder => (
-                    if btn_hover == Some(b) {
-                        p.btn_hover
-                    } else {
-                        p.btn
-                    },
-                    p.btn_border,
-                ),
-            };
-            l.box_fill(e(bx), e(by), e(bw), e(bh), e(8), border, 1.0);
-            l.box_fill(
-                e(bx) + 1.0,
-                e(by) + 1.0,
-                e(bw) - 2.0,
-                e(bh) - 2.0,
-                e(7),
-                bg,
-                1.0,
-            );
-        }
-
-        // ---- Desktop Text ----
-        let dc = l.dc;
-        unsafe { gdi::GdiFlush() };
-        text(
-            dc,
-            &f_title,
-            t(T::DashTitulo),
-            p.text,
-            (left_x, e(TAB_BAR_H + 12), usable_w, e(26)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm,
-            &v.total_line,
-            p.secondary,
-            (left_x, e(TAB_BAR_H + 38), usable_w, e(18)),
-            Align::Left,
-        );
-
-        // KPI 0: Hero Emerald Card text.
-        text(
-            dc,
-            &f_sm_b,
-            t(T::DashKpiProgreso),
-            [225, 245, 236],
-            (e(k0x + 14), e(k0y + 14), e(k0w - 58), e(18)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_icon,
-            "\u{E73E}",
-            [255, 255, 255],
-            (e(k0x + k0w - 40), e(k0y + 12), e(28), e(28)),
-            Align::Center,
-        );
-        let hero_val = pct_str.as_deref().unwrap_or_else(|| v.indicator.text());
-        text(
-            dc,
-            &f_hero,
-            hero_val,
-            [255, 255, 255],
-            (e(k0x + 14), e(k0y + 38), e(k0w - 28), e(32)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm,
-            &v.title,
-            [240, 252, 246],
-            (e(k0x + 20), e(k0y + k0h - 30), e(k0w - 40), e(20)),
-            Align::Left,
-        );
-
-        // KPI 1: Speed / Activity Card text.
-        text(
-            dc,
-            &f_sm_b,
-            v.speed_label,
-            p.secondary,
-            (e(k1x + 14), e(k1y + 14), e(k1w - 58), e(18)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_icon,
-            "\u{EC4A}",
-            p.accent,
-            (e(k1x + k1w - 40), e(k1y + 12), e(28), e(28)),
-            Align::Center,
-        );
-        text(
-            dc,
-            &f_kpi,
-            &v.speed,
-            p.text,
-            (e(k1x + 14), e(k1y + 40), e(k1w - 28), e(28)),
-            Align::Left,
-        );
-        let now_sub = format!("{}: {}", t(T::FilaAhora), v.now);
-        text(
-            dc,
-            &f_sm,
-            &now_sub,
-            p.secondary,
-            (e(k1x + 14), e(k1y + k1h - 28), e(k1w - 28), e(18)),
-            Align::Left,
-        );
-
-        // KPI 2: Freeable iCloud Space Card text.
-        let (free_bytes, free_items) = free
-            .map(|fr| (fr.all_bytes, fr.all_items))
-            .unwrap_or((0, 0));
-        text(
-            dc,
-            &f_sm_b,
-            t(T::DashKpiLiberar),
-            p.secondary,
-            (e(k2x + 14), e(k2y + 14), e(k2w - 58), e(18)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm_b,
-            "↗",
-            if free_hov { [255, 255, 255] } else { p.text },
-            (e(k2x + k2w - 40), e(k2y + 12), e(28), e(28)),
-            Align::Center,
-        );
-        let free_val = crate::tray::panel::bytes_dec(free_bytes);
-        let free_col = if free_bytes > 0 { p.green } else { p.secondary };
-        text(
-            dc,
-            &f_kpi,
-            &free_val,
-            free_col,
-            (e(k2x + 14), e(k2y + 40), e(k2w - 28), e(28)),
-            Align::Left,
-        );
-        let free_sub = if free_items > 0 {
-            format!(
-                "{} · {}",
-                crate::i18n::miles(free_items),
-                t(T::DashKpiAbrir)
-            )
-        } else {
-            t(T::DashKpiAbrir).to_string()
-        };
-        text(
-            dc,
-            &f_sm,
-            &free_sub,
-            if free_hov { p.accent } else { p.secondary },
-            (e(k2x + 14), e(k2y + k2h - 28), e(k2w - 28), e(18)),
-            Align::Left,
-        );
-
-        // Row 2: Main Sync Progress & 2x2 Telemetry text.
-        text(
-            dc,
-            &f_name,
-            &v.title,
-            p.text,
-            (left_x + e(16), main_y + e(14), usable_w - e(96), e(24)),
-            Align::Left,
-        );
-        if let Some(pct) = &pct_str {
-            text(
-                dc,
-                &f_sm_b,
-                pct,
-                p.accent,
-                (left_x + usable_w - e(72), main_y + e(14), e(56), e(24)),
-                Align::Center,
-            );
-        }
-        text(
-            dc,
-            &f_norm,
-            &v.line,
-            p.text,
-            (left_x + e(16), main_y + e(62), usable_w - e(32), e(18)),
-            Align::Left,
-        );
-        text(
-            dc,
-            &f_sm,
-            &v.total_line,
-            p.secondary,
-            (left_x + e(16), main_y + e(82), usable_w - e(32), e(18)),
-            Align::Left,
-        );
-
-        let grid_rows = [
-            (t(T::FilaAhora), &v.now),
-            (v.speed_label, &v.speed),
-            (t(T::FilaListado), &v.listing),
-            (t(T::FilaErrores), &v.errors),
-        ];
-        let half_w = usable_w / 2.0 - e(28);
-        for (i, (name, val)) in grid_rows.iter().enumerate() {
-            let (col_i, row_i) = (i % 2, i / 2);
-            let gx = if col_i == 0 {
-                left_x + e(16)
-            } else {
-                left_x + usable_w / 2.0 + e(14)
-            };
-            let gy = main_y + e(112 + row_i as i32 * 40);
-            text(
-                dc,
-                &f_sm,
-                name,
-                p.secondary,
-                (gx, gy, half_w, e(36)),
-                Align::Left,
-            );
-            let name_w = text_width(dc, &f_sm, name) + e(10);
-            text(
-                dc,
-                &f_sm_b,
-                val,
-                p.text,
-                (gx + name_w, gy, (half_w - name_w).max(e(40)), e(36)),
-                Align::Right,
-            );
-        }
-
-        // Row 3: Release or Destination text.
-        if let (Some(lv), Some(color)) = (&v.release, release_color) {
-            if let Some((rx, ry, rw, _)) = backup_release_card_rect(disp, canvas_w, canvas_h) {
-                let (x, width) = (e(rx) + pad, e(rw) - 2.0 * pad);
-                text(
-                    dc,
-                    &f_name,
-                    &lv.title,
-                    p.text,
-                    (x, e(ry + 10), width, e(20)),
-                    Align::Left,
-                );
-                let r_pct = lv
-                    .fraction
-                    .map(|fr| format!("{}%", (fr.clamp(0.0, 1.0) * 100.0).round() as u32));
-                let sub_w = if r_pct.is_some() {
-                    width - e(52)
-                } else {
-                    width
-                };
-                text(
-                    dc,
-                    &f_sm_b,
-                    &lv.subtitle,
-                    color,
-                    (x, e(ry + 32), sub_w, e(18)),
-                    Align::Left,
-                );
-                if let Some(pct) = &r_pct {
-                    text(
-                        dc,
-                        &f_btn,
-                        pct,
-                        color,
-                        (x + width - e(48), e(ry + 31), e(48), e(18)),
-                        Align::Right,
-                    );
-                }
-                text(
-                    dc,
-                    &f_sm,
-                    &lv.line,
-                    p.text,
-                    (x, e(ry + 68), width, e(18)),
-                    Align::Left,
-                );
-                text(
-                    dc,
-                    &f_sm,
-                    &lv.line2,
-                    p.secondary,
-                    (x, e(ry + 86), width, e(18)),
-                    Align::Left,
-                );
-            }
-        } else if let Some((dx, dy, dw, dh)) = backup_dest_card_rect(disp, canvas_w, canvas_h) {
-            let dst_hov = hover == Some(Hit::BackupDestChip);
-            let dest_str = accounts
-                .and_then(|a| a.base_dest.as_deref())
-                .unwrap_or_else(|| t(T::CuentasSinDestino));
-            text(
-                dc,
-                &f_icon,
-                "\u{E8B7}",
-                p.accent,
-                (e(dx + 12), e(dy + 11), e(36), e(36)),
-                Align::Center,
-            );
-            text(
-                dc,
-                &f_sm_b,
-                t(T::CopiaCarpeta),
-                p.secondary,
-                (e(dx + 58), e(dy + 10), e(dw - 160), e(16)),
-                Align::Left,
-            );
-            text(
-                dc,
-                &f_norm,
-                dest_str,
-                p.text,
-                (e(dx + 58), e(dy + 29), e(dw - 160), e(18)),
-                Align::Left,
-            );
-            text(
-                dc,
-                &f_sm_b,
-                t(T::CopiaAbrir),
-                if dst_hov { p.accent_text } else { p.accent },
-                (e(dx + dw - 94), e(dy + 15), e(82), e(28)),
-                Align::Center,
-            );
-            let _ = dh;
-        }
-
-        for b in disp.buttons() {
-            let (bx, by, bw, bh) = desktop_button_rect_in(b, disp, canvas_w, eff_h);
-            let (label, color) = match b {
-                Button::Pause => (v.primary.text(), p.accent_text),
-                Button::Release => (t(T::BotLiberar), p.text),
-                Button::Folder => (t(T::BotCarpeta), p.text),
-            };
-            let font = if b == Button::Pause { &f_btn } else { &f_norm };
-            text(
-                dc,
-                font,
-                label,
-                color,
-                (e(bx), e(by), e(bw), e(bh)),
-                Align::Center,
-            );
-        }
-        return;
-    }
-
-    // ---- Classic compact single-view layout (used by panel_demo & unit tests) ----
     let extra_v = (eff_h - min_h).max(0);
     let oy = (extra_v / 3).min(72);
     let side = e(20).round() as i32;
@@ -7036,6 +5219,109 @@ mod tests {
                 "{:.2}",
                 contrast(p.amber, p.card)
             );
+        }
+    }
+
+    #[test]
+    fn body_and_status_text_is_readable_in_both_themes() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (role, c) in [
+                ("text", p.text),
+                ("secondary", p.secondary),
+                ("accent", p.accent),
+                ("green", p.green),
+                ("orange", p.orange),
+                ("red", p.red),
+            ] {
+                for (surface, bg) in [("card", p.card), ("bg", p.bg)] {
+                    let ratio = contrast(c, bg);
+                    assert!(ratio >= 4.5, "{name}: {role} on {surface} = {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    /// Every action of the window can be clicked, also at the minimum size.
+    #[test]
+    fn every_action_is_reachable_by_mouse() {
+        use crate::registry::{DeleteSession, PeriodAvailability};
+        use crate::tray::panel::{view, Measurements, ReleaseTone, ReleaseView};
+        use crate::tray::state::{Phase, UiState};
+        let release = ReleaseView {
+            title: "Deleting".into(),
+            subtitle: String::new(),
+            line: "50 %".into(),
+            line2: String::new(),
+            fraction: Some(0.5),
+            tone: ReleaseTone::Active,
+        };
+        let mut backup = view(&UiState::no_data(Phase::Idle), Measurements::default(), 0);
+        backup.release = Some(release.clone());
+        let free = FreeSpaceView {
+            all_items: 10,
+            all_bytes: 20_000_000_000,
+            periods_spec: Some("2021".into()),
+            has_deleted_csv: true,
+            release_can_pause: true,
+            active_release: Some(release),
+            recent_deletions: vec![DeleteSession {
+                session: "s1".into(),
+                items: 1,
+                bytes: 1,
+                deleted_at: "2026-01-01T00:00:00Z".into(),
+            }],
+            ..Default::default()
+        };
+        let settings = SettingsView {
+            use_periods: true,
+            available_periods: vec![PeriodAvailability { year: 2021, month: 1, total: 1, pending: 0 }],
+            ..Default::default()
+        };
+        let logs = LogsView::default();
+        for (cw, ch) in [(760, 604), (DEFAULT_WIDTH, DEFAULT_HEIGHT), (1920, 1040)] {
+            let mut seen: Vec<Hit> = Vec::new();
+            for tab in Tab::ALL {
+                let sessions: &[bool] = if tab == Tab::Accounts { &[true, false] } else { &[true] };
+                for &signed_in in sessions {
+                    for scroll in (0..=1500).step_by(300) {
+                        let fr = FreeSpaceView { scroll, ..free.clone() };
+                        let st = SettingsView { scroll, ..settings.clone() };
+                        for y in (0..ch).step_by(9) {
+                            for x in (0..cw).step_by(12) {
+                                let hit = hit_at(
+                                    x as f64, y as f64, tab, footer(&backup), 2, signed_in, &fr, &st, &logs, cw, ch,
+                                );
+                                if let Some(h) = hit.filter(|h| !seen.contains(h)) {
+                                    seen.push(h);
+                                }
+                            }
+                        }
+                        if !matches!(tab, Tab::FreeSpace | Tab::Settings) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut expected = vec![
+                Hit::BackupReleaseCard, Hit::BackupFreeKpi, Hit::BackupAccountChip, Hit::BackupModeChip,
+                Hit::BackupDestChip, Hit::AccountRow(0), Hit::AccountRow(1), Hit::AccountsSyncAll,
+                Hit::AccountsOpenDest, Hit::AddAccount, Hit::SignInActive, Hit::LogoutActive, Hit::ChangeDest,
+                Hit::FreeActivePause, Hit::FreeActiveOpen, Hit::FreeQuickOrder, Hit::FreeRestore(0),
+                Hit::FreeOpenIcloud, Hit::FreeOpenWizard, Hit::FreeVerifyAll, Hit::FreeVerifyFolder,
+                Hit::FreeResetAndVerify, Hit::FreeViewDeleted, Hit::SetAutoCheck, Hit::SetInterval,
+                Hit::SetAutoSave, Hit::SetConcurrency, Hit::SetScopeAll, Hit::SetScopePeriods,
+                Hit::SetPeriodsInput, Hit::SetCheckNow, Hit::SetToggleYear(2021), Hit::SetExpandYear(2021),
+                Hit::SetMediaFilter, Hit::SetMinFreeGb, Hit::SetQuietHours, Hit::SetVerifyDays,
+                Hit::SetFreeAlertGb, Hit::SetNotifyMode, Hit::SetDomain, Hit::SetLanguage, Hit::SetAutostart,
+                Hit::SetAutoUpdate, Hit::SettingsSave, Hit::SettingsReset, Hit::LogsRefresh, Hit::LogsCopy,
+                Hit::LogsExportZip, Hit::LogsOpenFolder, Hit::LogsClear, Hit::HelpOpenFolder,
+            ];
+            expected.extend(Tab::ALL.map(Hit::Tab));
+            expected.extend(FREE_QUICK_GBS.iter().map(|&gb| Hit::FreeQuickGoal(gb)));
+            expected.extend(free.presets().iter().map(|&p| Hit::FreePresetRow(p)));
+            expected.extend(footer(&backup).buttons().into_iter().map(Hit::BackupButton));
+            let missing: Vec<_> = expected.iter().filter(|h| !seen.contains(h)).collect();
+            assert!(missing.is_empty(), "{cw}x{ch}: unreachable {missing:?}");
         }
     }
 

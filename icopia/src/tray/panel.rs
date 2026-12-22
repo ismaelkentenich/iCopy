@@ -247,6 +247,9 @@ pub struct View {
     pub fraction: Option<f64>,
     /// Round progress (or, when idle, last and next check).
     pub line: String,
+    /// Copied and verified fraction of the library (0–1), and its number of files.
+    pub library: f64,
+    pub verified: u64,
     /// Totals for the entire photo library.
     pub total_line: String,
     pub now: String,
@@ -323,6 +326,11 @@ pub fn release_view(p: &ReleaseProgress, now_unix: i64) -> Option<ReleaseView> {
     let v = match sit {
         Situation::InProgress => {
             let (subtitle, fraction, line) = match p.phase {
+                ReleasePhase::Listing if p.total > 0 && p.done > p.total => (
+                    T::LibConsultando,
+                    None,
+                    tf(T::LibListandoMasDe, &[("v", &miles(p.done)), ("t", &miles(p.total)), ("eta", &eta)]),
+                ),
                 ReleasePhase::Listing if p.total > 0 => (
                     T::LibConsultando,
                     p.fraction(),
@@ -444,7 +452,8 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
             plural(n, T::TitCopiando1, T::TitCopiandoN)
         }
         Phase::Verifying { .. } => t(T::TitVerificando).into(),
-        Phase::Idle if ind == Indicator::UpToDate && e.total > 0 => t(T::TitAlDia).into(),
+        // Only claims the photos are safe when every file is copied and verified.
+        Phase::Idle if ind == Indicator::UpToDate && e.total > 0 && e.verified >= e.total && d.with_error == 0 => t(T::TitAlDia).into(),
         Phase::Idle if e.total == 0 => t(T::TitVacio).into(),
         Phase::Idle => t(T::TitEspera).into(),
         Phase::Paused => t(T::TitPausa).into(),
@@ -475,7 +484,11 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
         Phase::Listing { seen } => match d.expected_listing.filter(|&p| p > 0) {
             Some(p) => {
                 let v = *seen as u64;
-                let mut l = tf(T::ListandoPrevisto, &[("v", &miles(v)), ("p", &miles(p))]);
+                let mut l = if v > p {
+                    tf(T::ListandoMasQuePrevisto, &[("v", &miles(v)), ("p", &miles(p))])
+                } else {
+                    tf(T::ListandoPrevisto, &[("v", &miles(v)), ("p", &miles(p))])
+                };
                 if let (Some(r), true) = (list_rate, v < p) {
                     l.push_str(" · ");
                     l.push_str(&remaining(((p - v) as f64 / r) as u64));
@@ -548,6 +561,8 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
         title,
         fraction: fraction.map(|f| f.clamp(0.0, 1.0)),
         line,
+        library: total_fraction.clamp(0.0, 1.0),
+        verified: e.verified,
         total_line,
         now,
         speed_label,
@@ -623,7 +638,7 @@ mod tests {
             // Listing: indeterminate bar and seen counter.
             let mut e = UiState::with_progress(Phase::Listing { seen: 1200 }, &progress(0, 0, 0, 0));
             let v = view(&e, Measurements::default(), 1000);
-            assert_eq!((v.title.as_str(), v.fraction, v.primary), ("Revisando iCloud… (1.200 vistos)", None, PrimaryAction::Pause));
+            assert_eq!((v.title.as_str(), v.fraction, v.primary), ("Buscando fotos nuevas… (1.200 vistos)", None, PrimaryAction::Pause));
             assert_eq!(v.total_line, "Fototeca: aún vacía");
             assert_eq!(v.indicator, Indicator::Live);
             // Copying: bar tracks the round's work.
@@ -632,16 +647,16 @@ mod tests {
             e.detail.round = Some(Round { files: 210, bytes: 210 * GB, base_bytes: 0 });
             e.detail.current = Some("IMG_1 (original)".into());
             let v = view(&e, Measurements { bytes_per_sec: Some(29_310_000.0), ..Measurements::default() }, 1300);
-            assert_eq!(v.title, "Copiando 210 nuevos");
+            assert_eq!(v.title, "Guardando 210 archivos nuevos");
             assert_eq!(v.line, "51 % · 108 de 210 GB · ~58 min restantes");
             assert_eq!(v.total_line, "Fototeca: 108 de 210 archivos · 108 de 210 GB");
             assert_eq!((v.now.as_str(), v.speed.as_str(), v.listing.as_str()), ("IMG_1 (original)", "29,3 MB/s", "hace 5 min"));
-            // Idle: up to date, with last and next check; "Check now" button.
+            // Idle: up to date, with last and next check; "Check for new photos" button.
             let mut e = UiState::with_progress(Phase::Idle, &progress(210, 210, 210 * GB, 210 * GB));
             e.detail.next_round = Some(1000 + 4 * 3600);
             let v = view(&e, Measurements { bytes_per_sec: Some(5.0), ..Measurements::default() }, 1000 + 5 * 60);
-            assert_eq!((v.title.as_str(), v.indicator, v.speed.as_str()), ("Al día", Indicator::UpToDate, "sin descargas recientes"));
-            assert_eq!(v.line, "Última revisión hace 5 min · próxima en ~3 h 55 min");
+            assert_eq!((v.title.as_str(), v.indicator, v.speed.as_str()), ("Tus fotos están a salvo", Indicator::UpToDate, "— (sin descargas recientes)"));
+            assert_eq!(v.line, "Revisado hace 5 min · próxima en ~3 h 55 min");
             assert_eq!((v.fraction, v.primary), (Some(1.0), PrimaryAction::CheckNow));
         });
     }
@@ -658,7 +673,7 @@ mod tests {
             assert!(!is_new_round(&listing, &e));
             e.detail.round = Some(Round { files: 20, bytes: 80 * MB, base_bytes: 5000 * MB });
             let v = view(&e, Measurements::default(), 2000);
-            assert_eq!(v.title, "Copiando 20 nuevos");
+            assert_eq!(v.title, "Guardando 20 archivos nuevos");
             // The round is at 25% (not 99.9% of the whole library)...
             assert_eq!(v.fraction, Some(0.25));
             assert_eq!(v.line, "25 % · 20 de 80 MB");
@@ -683,7 +698,7 @@ mod tests {
             assert_eq!(indicator(&with(Phase::Error("x".into()))), Indicator::Error);
             assert_eq!(primary_action(&with(Phase::Verifying { done: 1, total: 2 })), PrimaryAction::Pause);
             let without = UiState { detail: Detail { last_listing: None, ..Detail::default() }, ..with(Phase::Idle) };
-            assert_eq!(view(&without, Measurements::default(), 0).line, "Todavía no se ha revisado iCloud");
+            assert_eq!(view(&without, Measurements::default(), 0).line, "Todavía no hemos revisado tu iCloud");
         });
     }
 
@@ -693,8 +708,8 @@ mod tests {
             let mut e = UiState::with_progress(Phase::Listing { seen: 300 }, &progress(1, 2, 1, 2));
             e.detail.refreshing_links = true;
             let v = view(&e, Measurements::default(), 1000);
-            assert_eq!((v.title.as_str(), v.indicator), ("Renovando enlaces de iCloud…", Indicator::Live));
-            assert_eq!(e.text(), "Renovando enlaces de iCloud… (300 vistos)");
+            assert_eq!((v.title.as_str(), v.indicator), ("Reconectando con iCloud…", Indicator::Live));
+            assert_eq!(e.text(), "Reconectando con iCloud… (300 vistos)");
         });
     }
 
@@ -705,7 +720,7 @@ mod tests {
             e.detail.expected_listing = Some(19_570);
             let m = Measurements { items_per_sec: Some(1000.0 / 60.0), ..Measurements::default() };
             let v = view(&e, m, 1000);
-            assert_eq!(v.now, "Consultando tu fototeca en iCloud");
+            assert_eq!(v.now, "Leyendo tu fototeca de iCloud");
             assert_eq!((v.speed_label, v.speed.as_str()), ("Ritmo", "~1.000 elementos/min"));
             assert_eq!(v.line, "3.225 de ~19.570 · ~17 min restantes");
             assert!((v.fraction.unwrap() - 3225.0 / 19570.0).abs() < 1e-9);
@@ -718,7 +733,7 @@ mod tests {
             assert_eq!((v.fraction, v.line.as_str()), (None, "Buscando fotos y vídeos nuevos"));
             // Refreshing links.
             e.detail.refreshing_links = true;
-            assert_eq!(view(&e, m, 1000).now, "Renovando enlaces de iCloud");
+            assert_eq!(view(&e, m, 1000).now, "Reconectando con iCloud");
         });
     }
 
@@ -727,15 +742,15 @@ mod tests {
         con_idioma(Idioma::Es, || {
             let up_to_date = UiState::with_progress(Phase::Idle, &progress(10, 10, 10, 10));
             let v = view(&up_to_date, Measurements::default(), 1000);
-            assert_eq!((v.now.as_str(), v.speed_label, v.speed.as_str()), ("Nada pendiente", "Velocidad media", "sin descargas recientes"));
+            assert_eq!((v.now.as_str(), v.speed_label, v.speed.as_str()), ("Nada pendiente. Todo en orden.", "Velocidad", "— (sin descargas recientes)"));
             let m = Measurements { last_round_avg: Some(12_300_000.0), ..Measurements::default() };
-            assert_eq!(view(&up_to_date, m, 1000).speed, "12,3 MB/s (última ronda)");
+            assert_eq!(view(&up_to_date, m, 1000).speed, "12,3 MB/s (última copia)");
             let waiting = UiState::with_progress(Phase::Idle, &progress(7, 10, 7, 10));
-            assert_eq!(view(&waiting, m, 1000).now, "3 archivos pendientes");
+            assert_eq!(view(&waiting, m, 1000).now, "Faltan 3 archivos por guardar");
             let paused = UiState::with_progress(Phase::Paused, &progress(9, 10, 9, 10));
-            assert_eq!(view(&paused, m, 1000).now, "1 archivo pendiente");
+            assert_eq!(view(&paused, m, 1000).now, "Falta 1 archivo por guardar");
             let empty = UiState::with_progress(Phase::Idle, &progress(0, 0, 0, 0));
-            assert_eq!(view(&empty, m, 1000).now, "Esperando la primera revisión");
+            assert_eq!(view(&empty, m, 1000).now, "La primera revisión empezará enseguida");
             for f in [Phase::SessionExpired, Phase::NoSpace, Phase::DestMissing, Phase::NoDest, Phase::Error("x".into())] {
                 let v = view(&UiState::with_progress(f, &progress(1, 2, 1, 2)), m, 1000);
                 assert!(!v.now.contains('—') && !v.speed.contains('—'), "{v:?}");
@@ -743,7 +758,7 @@ mod tests {
             // Copying without measurement yet: "midiendo…", never a dash.
             let c = UiState::with_progress(Phase::Copying { done: 0, total: 3 }, &progress(0, 3, 0, 3));
             let v = view(&c, Measurements::default(), 1000);
-            assert_eq!((v.now.as_str(), v.speed.as_str()), ("Preparando la copia", "midiendo…"));
+            assert_eq!((v.now.as_str(), v.speed.as_str()), ("Preparando tus archivos", "midiendo…"));
         });
     }
 
@@ -789,7 +804,7 @@ mod tests {
             assert_eq!(v.line, "2,350 / 11,029 · 21 % · 16.1 of 74.7 GB · ~14 min");
             assert_eq!(ago(3 * 3600), "3 h ago");
             let e = UiState::with_progress(Phase::Idle, &progress(10, 10, 10, 10));
-            assert_eq!(view(&e, Measurements::default(), 1000).title, "Up to date");
+            assert_eq!(view(&e, Measurements::default(), 1000).title, "Your photos are safe");
         });
     }
 
@@ -809,9 +824,9 @@ mod tests {
         con_idioma(Idioma::Es, || {
             let p = release(ReleasePhase::Deleting, 2_350, 11_029);
             let v = release_view(&p, 1_000_005).unwrap();
-            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("Liberando espacio en iCloud", "Borrando en iCloud…"));
+            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("Liberando espacio en iCloud", "Borrando de iCloud…"));
             assert_eq!(v.line, "2.350 / 11.029 · 21 % · 16,1 de 74,7 GB · ~14 min");
-            assert_eq!(v.line2, "Van a «Eliminado recientemente» · el PC no se toca");
+            assert_eq!(v.line2, "Van a «Eliminado recientemente» en iCloud · tus copias del PC no se tocan");
             assert_eq!(v.tone, ReleaseTone::Active);
             assert!((v.fraction.unwrap() - 2350.0 / 11029.0).abs() < 1e-9);
             assert_eq!(release_tray_text(&p, 1_000_005).unwrap(), "Liberando iCloud: 2.350 de 11.029 borrados (21 %) · ~14 min");
@@ -819,13 +834,13 @@ mod tests {
             assert_eq!(release_view(&with_failures, 1_000_005).unwrap().line2, "12 no se pudieron borrar · se reintentarán");
             // No news for over 2 min: interrupted, and tooltip stops mentioning it.
             let v = release_view(&p, 1_000_000 + 600).unwrap();
-            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("No se terminó de liberar espacio", "Se detuvo hace 10 min sin terminar"));
+            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("La liberación quedó a medias", "Última actualización hace 10 min; estado sin confirmar"));
             assert_eq!((v.line.as_str(), v.tone), ("Borrados 2.350 de 11.029 · 16,1 GB", ReleaseTone::Problem));
             assert_eq!(release_tray_text(&p, 1_000_000 + 600), None);
             // Apple asked to wait: countdown and no remaining time.
             let wait = ReleaseProgress { wait_until: Some(1_000_005 + 150), ..p.clone() };
             let v = release_view(&wait, 1_000_005).unwrap();
-            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Apple pidió esperar · reanudando en ~3 min", "2.350 / 11.029 · 21 % · 16,1 de 74,7 GB"));
+            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Apple pidió una pausa · seguimos en ~3 min", "2.350 / 11.029 · 21 % · 16,1 de 74,7 GB"));
             assert_eq!(release_tray_text(&wait, 1_000_005).unwrap(), "Liberando iCloud: Apple pidió esperar (2.350 de 11.029)");
             // Paused: no remaining time.
             let paused = ReleaseProgress { paused: true, ..p.clone() };
@@ -852,7 +867,7 @@ mod tests {
             assert_eq!(release_tray_text(&p, 1_000_000).unwrap(), "Liberando iCloud: consultando… (3.225 vistos)");
             let p = ReleaseProgress { per_sec: None, ..release(ReleasePhase::Reverifying, 100, 400) };
             let v = release_view(&p, 1_000_000).unwrap();
-            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Comprobando archivos en disco…", "100 / 400 · 25 % · 16,1 de 74,7 GB"));
+            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Comprobando tus copias en el PC…", "100 / 400 · 25 % · 16,1 de 74,7 GB"));
             let p = release(ReleasePhase::Confirming, 0, 11_029);
             let v = release_view(&p, 1_000_000).unwrap();
             assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Esperando tu confirmación…", "Listos para borrar: 11.029 elementos · 74,7 GB"));
@@ -867,9 +882,9 @@ mod tests {
             p.bytes_done = 74_700_000_000;
             p.per_sec = None;
             let v = release_view(&p, 1_000_000 + 5 * 60).unwrap();
-            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("Espacio liberado en iCloud", "Terminado hace 5 min"));
+            assert_eq!((v.title.as_str(), v.subtitle.as_str()), ("¡Listo! Espacio liberado en iCloud", "Terminado hace 5 min"));
             assert_eq!(v.line, "Liberados 74,7 GB (11.029 elementos)");
-            assert_eq!(v.line2, "Vacía «Eliminado recientemente» para recuperarlo");
+            assert_eq!(v.line2, "Vacía «Eliminado recientemente» en el iPhone para recuperar el espacio ya");
             assert_eq!((v.fraction, v.tone), (Some(1.0), ReleaseTone::Done));
             assert_eq!(release_tray_text(&p, 1_000_000 + 5 * 60), None);
             p.failed = 3;
@@ -877,7 +892,7 @@ mod tests {
             assert_eq!(release_view(&p, 1_000_000 + 24 * 3600), None);
             let f = ReleaseProgress { phase: ReleasePhase::Failed, deleted: 0, error: Some("sesión caducada".into()), ..p };
             let v = release_view(&f, 1_000_000 + 60).unwrap();
-            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Falló hace 1 min: sesión caducada", "No se borró nada de iCloud"));
+            assert_eq!((v.subtitle.as_str(), v.line.as_str()), ("Falló hace 1 min: sesión caducada", "Sin eliminaciones confirmadas"));
         });
     }
 }

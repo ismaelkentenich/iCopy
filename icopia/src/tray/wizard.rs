@@ -92,6 +92,8 @@ pub struct FinalSummary {
 pub enum ReleaseEvent {
     Plan(PlanSummary),
     ReviewFailed(String),
+    /// The plan was not confirmed in time (or no longer exists): it must be reviewed again.
+    PlanExpired,
     Finished(FinalSummary),
     Failed(String),
     Restored { restored: u64, failed: u64 },
@@ -102,6 +104,8 @@ pub enum ReleaseEvent {
 pub enum ReviewState {
     InProgress,
     Ready(PlanSummary),
+    /// Not confirmed in time: nothing was deleted.
+    Expired,
     Error(String),
 }
 
@@ -1029,6 +1033,19 @@ impl Wizard {
                     self.review = ReviewState::Error(m);
                 }
             }
+            // Only if a plan was on screen: a late notice must not disturb a new review.
+            ReleaseEvent::PlanExpired => {
+                if matches!(self.step, Step::Review | Step::Confirm | Step::Running) && matches!(self.review, ReviewState::Ready(_)) {
+                    self.step = Step::Review;
+                    self.review = ReviewState::Expired;
+                    self.progress = None;
+                    self.understood = false;
+                    self.paused = false;
+                    self.cancelling = false;
+                    self.hold.reset();
+                    self.focus = Some(Control::Primary);
+                }
+            }
             ReleaseEvent::Finished(r) => {
                 self.step = Step::Result;
                 self.result = Some(r);
@@ -1178,6 +1195,32 @@ mod tests {
             a.event(ReleaseEvent::ReviewFailed("sin red".into()));
             assert_eq!(a.review, ReviewState::Error("sin red".into()));
         });
+    }
+
+    #[test]
+    fn expired_plan_returns_to_review() {
+        for confirmed in [false, true] {
+            let mut a = wizard();
+            a.activate(Control::Primary);
+            a.event(ReleaseEvent::Plan(PlanSummary { items: 4, bytes: 4_000, ..Default::default() }));
+            a.activate(Control::Primary);
+            a.activate(Control::Understood);
+            a.press_hold(0.0);
+            if confirmed {
+                assert_eq!(a.tick(2.0), Some(Action::Execute));
+                assert_eq!(a.step, Step::Running);
+            }
+            a.event(ReleaseEvent::PlanExpired);
+            assert_eq!((a.step, &a.review, &a.progress), (Step::Review, &ReviewState::Expired, &None));
+            assert!(!a.understood);
+            assert_eq!(a.tick(9.0), None, "an ongoing hold no longer confirms");
+            // A new review is not disturbed by a late notice.
+            a.activate(Control::Primary);
+            assert_eq!(a.step, Step::Choose);
+            assert!(matches!(a.activate(Control::Primary), Some(Action::Review(_))));
+            a.event(ReleaseEvent::PlanExpired);
+            assert_eq!(a.review, ReviewState::InProgress);
+        }
     }
 
     #[test]

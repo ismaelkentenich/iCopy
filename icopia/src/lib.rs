@@ -20,6 +20,8 @@ pub mod release_progress;
 pub mod scheduler;
 pub mod source;
 pub mod tray;
+#[cfg(windows)]
+pub mod ui_font;
 pub mod updater;
 pub mod verify;
 pub mod logger;

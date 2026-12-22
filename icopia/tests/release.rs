@@ -45,6 +45,16 @@ fn scenario() -> Scenario {
 }
 
 #[test]
+fn batch_without_confirmation_records_no_deletions() {
+    let mut e = scenario();
+    let plan = release::prepare(e.dir.path(), &e.reg, 30, engine::now(), &|_, _| {}).unwrap();
+    e.source.session_expired = true;
+    let error = release::execute(e.dir.path(), &e.reg, &mut e.source, &plan.ready, &|_, _| {}).unwrap_err();
+    assert!(error.to_string().contains("No confirmation"));
+    assert_eq!(e.reg.lock().unwrap().summary().unwrap().deleted_icloud, 0);
+}
+
+#[test]
 fn prepares_only_safe_items_and_deletes() {
     let mut e = scenario();
     // V2 is altered on disk after verification
@@ -190,7 +200,7 @@ fn icloud_error_marks_progress_as_failed() {
     assert!(release::execute(e.dir.path(), &e.reg, &mut e.source, &plan.ready, &|_, _| {}).is_err());
     let p = release_progress::read(&e.reg.lock().unwrap()).unwrap();
     assert_eq!((p.phase, p.deleted), (ReleasePhase::Failed, 0));
-    assert!(p.error.unwrap().contains("deleting in iCloud"));
+    assert!(p.error.unwrap().contains("No confirmation for the current iCloud batch"));
 }
 
 #[test]

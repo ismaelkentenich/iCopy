@@ -879,7 +879,7 @@ impl Registry {
         let mut st = self.con.prepare(
             "SELECT substr(a.fecha, 1, 7) AS ym,
                     COUNT(*) AS total,
-                    COALESCE(SUM(CASE WHEN EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estado <> 'verificado') THEN 1 ELSE 0 END), 0) AS pending
+                    COALESCE(SUM(CASE WHEN NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id) OR EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estado <> 'verificado') THEN 1 ELSE 0 END), 0) AS pending
              FROM assets a
              WHERE a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND length(a.fecha) >= 7
              GROUP BY ym
