@@ -87,6 +87,8 @@ pub struct RoundPolicy {
     pub download: bool,
     /// Which media types to download locally.
     pub media_filter: crate::config::MediaFilter,
+    /// Do not download the photos of the Hidden album.
+    pub skip_hidden: bool,
     /// Minimum free disk space to reserve on `dest` (in bytes).
     pub min_free_bytes: u64,
 }
@@ -97,6 +99,7 @@ impl Default for RoundPolicy {
             periods: None,
             download: true,
             media_filter: crate::config::MediaFilter::All,
+            skip_hidden: false,
             min_free_bytes: 0,
         }
     }
@@ -383,6 +386,7 @@ pub fn run_round_with(
         return Ok(result(RoundEnd::Cancelled, 0));
     }
     let data_dir = dest.join(".icopia");
+    registry.lock().unwrap().set_skip_hidden(policy.skip_hidden)?;
     let t_list = std::time::Instant::now();
     logger::write(&data_dir, "INFO listing iCloud library...");
     let listed = match list_into_registry(registry, source, cancel, progress)? {
@@ -425,6 +429,9 @@ pub fn run_round_with(
             &data_dir,
             &format!("INFO media filter active: {:?}", policy.media_filter),
         );
+    }
+    if policy.skip_hidden {
+        logger::write(&data_dir, "INFO hidden photos are not downloaded (settings)");
     }
     let query_now = now();
     let (total, total_bytes) = registry.lock().unwrap().pending_parts_stats(

@@ -496,8 +496,35 @@ pub(in crate::tray::panel_gdi) fn paint_settings_body(
         let r = settings_second_row_rect(1, s.use_periods, canvas_w);
         let (tx, ty, ..) = pen.px((r.0 + r.2 - 50, r.1 + (r.3 - 20) / 2, 0, 0));
         let state = if s.require_second_copy { T::AjustesSi } else { T::AjustesNo };
-        pen.text(12, false, t(state), p.secondary, (r.0 + r.2 - 118, r.1, 60, r.3), Align::Right);
+        pen.text(12, false, t(state), p.secondary, (r.0 + r.2 - 134, r.1, 76, r.3), Align::Right);
         paint_toggle_switch(pen.l, p, scale, tx, ty, s.require_second_copy, hover == Some(Hit::SetRequireSecond));
+    }
+
+    // Card: hidden photos.
+    {
+        let mut pen = Pen::new(l, dark, scale);
+        pen.dy = sc;
+        let (x, y, w, _) = settings_hidden_row_rect(0, s.use_periods, canvas_w);
+        pen.section(t(T::OcultasTit), x, y - 2, w);
+        pen.card((x, y - 2, w, SET_ROW_H * 2 + 4), false);
+        let rows = [
+            (Hit::SetBackupHidden, T::OcultasCopiar, T::OcultasCopiarSub, s.backup_hidden),
+            (Hit::SetFreeHidden, T::OcultasLiberar, T::OcultasLiberarSub, s.free_hidden),
+        ];
+        for (i, (hit, title, sub, on)) in rows.into_iter().enumerate() {
+            let (x, y, w, h) = settings_hidden_row_rect(i as i32, s.use_periods, canvas_w);
+            if hover == Some(hit) {
+                pen.fill((x + 2, y, w - 4, h), 11, p.btn_hover, 0.55);
+            }
+            if i > 0 {
+                pen.line(x + 12, y, w - 24);
+            }
+            pen.text(13, true, t(title), p.text, (x + 16, y + 7, w - 152, 19), Align::Left);
+            pen.text(11, false, t(sub), p.secondary, (x + 16, y + 26, w - 152, 17), Align::Left);
+            pen.text(12, false, t(if on { T::AjustesSi } else { T::AjustesNo }), p.secondary, (x + w - 134, y, 76, h), Align::Right);
+            let (tx, ty, ..) = pen.px((x + w - 50, y + (h - 20) / 2, 0, 0));
+            paint_toggle_switch(pen.l, p, scale, tx, ty, on, hover == Some(hit));
+        }
     }
 
     let f_xs = Font::new(e(11), false);

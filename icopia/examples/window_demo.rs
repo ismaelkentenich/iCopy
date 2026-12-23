@@ -176,6 +176,8 @@ mod demo {
                 auto_update: true,
                 mirror: Some("E:\\Backup iCloud".into()),
                 require_second_copy: true,
+                backup_hidden: false,
+                free_hidden: false,
                 ..Default::default()
             };
             let logs = LogsView {

@@ -32,6 +32,8 @@ pub struct SettingsView {
     /// Folder of the second copy (saved as soon as it is chosen).
     pub mirror: Option<String>,
     pub require_second_copy: bool,
+    pub backup_hidden: bool,
+    pub free_hidden: bool,
     pub saved_flash: bool,
     /// True when the user modified settings that haven't been saved yet.
     pub dirty: bool,
@@ -456,7 +458,17 @@ pub fn settings_second_scroll(use_periods: bool, canvas_h: i32) -> i32 {
 }
 
 pub(super) fn settings_app_card_y(use_periods: bool) -> i32 {
+    settings_hidden_card_y(use_periods) + SET_ROW_H * 2 + 50
+}
+
+/// Hidden photos: after the second copy.
+fn settings_hidden_card_y(use_periods: bool) -> i32 {
     settings_second_card_y(use_periods) + SET_ROW_H * 2 + 50
+}
+
+pub(super) fn settings_hidden_row_rect(row: i32, use_periods: bool, canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, cw) = desktop_bounds(canvas_w);
+    (ox + P, settings_hidden_card_y(use_periods) + 2 + row * SET_ROW_H, cw - 2 * P, SET_ROW_H)
 }
 
 /// Total scrollable content height of Settings tab at 96 dpi.
@@ -698,6 +710,11 @@ pub(super) fn settings_hit(x: f64, y: f64, settings: &SettingsView, canvas_w: i3
     }
     for (row, hit) in [(0, Hit::SetMirrorFolder), (1, Hit::SetRequireSecond)] {
         if in_rect(x, sy, settings_second_row_rect(row, settings.use_periods, canvas_w)) {
+            return Some(hit);
+        }
+    }
+    for (row, hit) in [(0, Hit::SetBackupHidden), (1, Hit::SetFreeHidden)] {
+        if in_rect(x, sy, settings_hidden_row_rect(row, settings.use_periods, canvas_w)) {
             return Some(hit);
         }
     }

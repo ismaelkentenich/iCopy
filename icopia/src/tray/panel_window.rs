@@ -123,21 +123,6 @@ fn load_accounts_view() -> AccountsView {
     }
 }
 
-fn active_log_path(source: LogSource) -> Option<PathBuf> {
-    match source {
-        LogSource::Metrics | LogSource::Summary => None,
-        LogSource::App => {
-            let cfg = Config::load().ok()?;
-            let data_dir = cfg.account_dest()?.join(".icopia");
-            logger::latest_app_log(&data_dir)
-        }
-        LogSource::Bridge => {
-            let p = config::bridge_log();
-            p.exists().then_some(p)
-        }
-    }
-}
-
 fn active_logs_dir(source: LogSource) -> PathBuf {
     match source {
         LogSource::App | LogSource::Metrics | LogSource::Summary => Config::load()
@@ -147,6 +132,15 @@ fn active_logs_dir(source: LogSource) -> PathBuf {
             .filter(|p| p.exists() || std::fs::create_dir_all(p).is_ok())
             .unwrap_or_else(config::app_dir),
         LogSource::Bridge => config::app_dir(),
+    }
+}
+
+/// Result of a background job: `None` while it runs, `Some(None)` if it broke.
+fn finished<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(v) => Some(Some(v)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
     }
 }
 
@@ -160,7 +154,7 @@ fn library_metrics() -> anyhow::Result<Vec<String>> {
     let reg = crate::registry::Registry::open_readonly(&db)?;
     let Some(mark) = reg.list_mark()? else { return Ok(empty()) };
     let scope = cfg.parsed_backup_periods().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let summary = reg.summary()?;
+    let (saved, deleted) = reg.saved_and_deleted()?;
     let months = reg.available_periods()?;
     let selected = months.iter().filter(|m| scope.as_ref().is_none_or(|s| s.contains(&(m.year, m.month))));
     let (total, pending) = selected.fold((0, 0), |(a,b), m| (a + m.total,b + m.pending));
@@ -168,7 +162,7 @@ fn library_metrics() -> anyhow::Result<Vec<String>> {
     let library: u64 = months.iter().map(|m| m.total).sum();
     let mut lines = vec![
         tf(T::MetricsInventory, &[("date", &date), ("n", &library)]),
-        tf(T::MetricsLocal, &[("saved", &summary.complete_assets), ("deleted", &summary.deleted_icloud)]),
+        tf(T::MetricsLocal, &[("saved", &saved), ("deleted", &deleted)]),
         String::new(), t(T::MetricsScope).into(),
         tf(T::MetricsCounts, &[("total", &total), ("saved", &(total - pending)), ("pending", &pending)]),
         String::new(), t(T::MetricsMonths).into(),
@@ -180,30 +174,61 @@ fn library_metrics() -> anyhow::Result<Vec<String>> {
     Ok(lines)
 }
 
-fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported: bool) -> LogsView {
-    let path = active_log_path(source);
-    let mut lines = path
-        .as_deref()
-        .map(|p| logger::read_tail(p, MAX_LOG_LINES))
-        .unwrap_or_default();
-    if source == LogSource::Metrics {
-        lines = library_metrics().unwrap_or_else(|e| vec![e.to_string()]);
+/// Size and time of the files a source is read from: equal means there is nothing new to read.
+type LogStamp = Vec<(PathBuf, u64, Option<std::time::SystemTime>)>;
+
+/// What the Activity tab shows, read in the background: the registry of a big library takes seconds, and
+/// the disk may be asleep or at the other end of a network.
+struct LogsLoad {
+    source: LogSource,
+    only_problems: bool,
+    stamp: LogStamp,
+    /// `None`: nothing changed.
+    content: Option<(Option<String>, Vec<String>)>,
+}
+
+fn load_logs(source: LogSource, only_problems: bool, known: Option<LogStamp>, clear: bool) -> LogsLoad {
+    let data_dir = || Config::load().ok().and_then(|c| c.account_dest()).map(|d| d.join(".icopia"));
+    if clear {
+        match source {
+            LogSource::App => data_dir().iter().for_each(|d| logger::clear_app_logs(d)),
+            LogSource::Bridge => drop(logger::clear_file(&config::bridge_log())),
+            LogSource::Metrics | LogSource::Summary => {}
+        }
     }
-    if source == LogSource::Summary {
-        lines = Config::load().ok().and_then(|c| c.account_dest())
-            .and_then(|d| crate::registry::Registry::open_readonly(&d.join(".icopia").join("registro.db")).ok())
+    let files = match source {
+        LogSource::App => data_dir().map(|d| logger::app_logs(&d)).unwrap_or_default(),
+        LogSource::Bridge => vec![config::bridge_log()],
+        LogSource::Metrics | LogSource::Summary => {
+            let db = data_dir().unwrap_or_default().join("registro.db");
+            vec![config::config_path(), db.with_extension("db-wal"), db]
+        }
+    };
+    let stamp: LogStamp = files
+        .into_iter()
+        .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len(), m.modified().ok())))
+        .collect();
+    if known.as_ref() == Some(&stamp) {
+        return LogsLoad { source, only_problems, stamp, content: None };
+    }
+    let path = match source {
+        LogSource::App | LogSource::Bridge => stamp.last().map(|(p, ..)| p.display().to_string()),
+        _ => None,
+    };
+    let lines = match source {
+        LogSource::App => data_dir().map(|d| logger::read_recent(&d, MAX_LOG_LINES, only_problems)).unwrap_or_default(),
+        LogSource::Bridge => {
+            let lines = logger::read_tail(&config::bridge_log(), if only_problems { usize::MAX } else { MAX_LOG_LINES });
+            if only_problems { logger::problems(lines) } else { lines }
+        }
+        LogSource::Metrics => library_metrics().unwrap_or_else(|e| vec![e.to_string()]),
+        LogSource::Summary => data_dir()
+            .and_then(|d| crate::registry::Registry::open_readonly(&d.join("registro.db")).ok())
             .and_then(|r| r.read_meta("last_stage_summary").ok().flatten())
             .map(|s| s.lines().map(str::to_owned).collect())
-            .unwrap_or_else(|| vec![crate::i18n::t(crate::i18n::T::SummaryEmpty).to_string()]);
-    }
-    LogsView {
-        source,
-        path: path.map(|p| p.display().to_string()),
-        lines,
-        scroll: prev_scroll,
-        copied,
-        exported,
-    }
+            .unwrap_or_else(|| vec![crate::i18n::t(crate::i18n::T::SummaryEmpty).to_string()]),
+    };
+    LogsLoad { source, only_problems, stamp, content: Some((path, lines)) }
 }
 
 fn load_free_space_view() -> FreeSpaceView {
@@ -236,7 +261,7 @@ fn load_free_space_view() -> FreeSpaceView {
                     second.no_space = crate::mirror::status(&r).is_some_and(|s| s.end == crate::mirror::MirrorEnd::NoSpace);
                 }
                 (
-                    r.release_inventory_with(cfg.second_copy_rule() != crate::release::SecondCopy::Optional).unwrap_or_default(),
+                    r.release_inventory_for(&cfg).unwrap_or_default(),
                     r.delete_sessions(panel_gdi::MAX_FREE_HISTORY)
                         .unwrap_or_default(),
                 )
@@ -362,6 +387,8 @@ fn load_settings_view(cached_periods: Vec<crate::registry::PeriodAvailability>) 
         auto_update: cfg.auto_update,
         mirror: cfg.mirror.as_ref().map(|m| m.display().to_string()),
         require_second_copy: cfg.require_second_copy,
+        backup_hidden: cfg.backup_hidden,
+        free_hidden: cfg.free_hidden,
         saved_flash: false,
         dirty: false,
         save_error: None,
@@ -395,6 +422,11 @@ pub struct Panel {
     photos_rx: Option<std::sync::mpsc::Receiver<(crate::registry::GalleryQuery, PhotosLoad)>>,
     last_photos_load: Option<Instant>,
     logs: LogsView,
+    logs_rx: Option<std::sync::mpsc::Receiver<LogsLoad>>,
+    /// Asked for while another read was under way (`true`: clearing the log).
+    logs_next: Option<bool>,
+    logs_stamp: Option<LogStamp>,
+    export_rx: Option<std::sync::mpsc::Receiver<bool>>,
     logs_copied_at: Option<Instant>,
     logs_exported_at: Option<Instant>,
     modifiers: ModifiersState,
@@ -472,6 +504,10 @@ impl Panel {
             photos_rx: None,
             last_photos_load: None,
             logs: LogsView::default(),
+            logs_rx: None,
+            logs_next: None,
+            logs_stamp: None,
+            export_rx: None,
             logs_copied_at: None,
             logs_exported_at: None,
             modifiers: ModifiersState::empty(),
@@ -713,6 +749,8 @@ impl Panel {
         }
         cfg.auto_update = self.settings.auto_update;
         cfg.require_second_copy = self.settings.require_second_copy;
+        cfg.backup_hidden = self.settings.backup_hidden;
+        cfg.free_hidden = self.settings.free_hidden;
         let new_periods = if self.settings.use_periods {
             Some(self.settings.periods_input.trim().to_string())
         } else {
@@ -767,8 +805,12 @@ impl Panel {
                 self.reload_settings();
             } else if tab == Tab::Logs {
                 self.logs.scroll = 0;
-                self.reload_logs();
-                self.last_logs_load = Some(Instant::now());
+                self.logs.loading = self.logs.lines.is_empty();
+                // Metrics are read from the top.
+                if self.logs.source == LogSource::Metrics {
+                    self.logs.scroll = self.logs.lines.len().saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
+                }
+                self.request_logs(false);
             }
             self.hover = self.hit();
             self.refresh(state);
@@ -779,25 +821,67 @@ impl Panel {
         }
     }
 
-    /// Reloads process logs for the currently selected log source.
-    pub fn reload_logs(&mut self) {
-        let copied = self
-            .logs_copied_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        if !copied {
-            self.logs_copied_at = None;
+    /// Reads the selected source of the Activity tab in the background, if it has changed.
+    fn request_logs(&mut self, clear: bool) {
+        if self.logs_rx.is_some() {
+            self.logs_next = Some(clear || self.logs_next == Some(true));
+            return;
         }
-        let exported = self
-            .logs_exported_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        if !exported {
-            self.logs_exported_at = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.logs_rx = Some(rx);
+        let (source, only_problems, known) = (self.logs.source, self.logs.only_problems, self.logs_stamp.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(load_logs(source, only_problems, known, clear));
+        });
+    }
+
+    /// Another source or filter: what is on screen no longer applies.
+    fn restart_logs(&mut self) {
+        self.logs.scroll = 0;
+        self.logs.lines.clear();
+        self.logs.path = None;
+        self.logs.loading = true;
+        self.logs_stamp = None;
+        self.request_logs(false);
+    }
+
+    fn poll_logs(&mut self) {
+        let recent = |at: &mut Option<Instant>| {
+            *at = at.filter(|t| t.elapsed() < Duration::from_secs(2));
+            at.is_some()
+        };
+        self.logs.copied = recent(&mut self.logs_copied_at);
+        self.logs.exported = recent(&mut self.logs_exported_at);
+        if let Some(done) = self.export_rx.as_ref().and_then(finished) {
+            self.export_rx = None;
+            if done == Some(true) {
+                self.logs_exported_at = Some(Instant::now());
+                self.logs.exported = true;
+                platform::open(&config::app_dir());
+            }
         }
-        let visible = panel_gdi::logs_visible_lines(self.logical_h);
-        let mut next = load_logs_view(self.logs.source, self.logs.scroll, copied, exported);
-        let max_scroll = next.lines.len().saturating_sub(visible);
-        next.scroll = if next.source == LogSource::Metrics && self.logs.lines != next.lines { max_scroll } else { next.scroll.min(max_scroll) };
-        self.logs = next;
+        let Some(done) = self.logs_rx.as_ref().and_then(finished) else { return };
+        self.logs_rx = None;
+        self.last_logs_load = Some(Instant::now());
+        // Read for what was selected before: the next one is already asked for.
+        if let Some(load) = done.filter(|l| (l.source, l.only_problems) == (self.logs.source, self.logs.only_problems)) {
+            self.logs_stamp = Some(load.stamp);
+            if let Some((path, lines)) = load.content {
+                let visible = panel_gdi::logs_visible_lines(self.logical_h);
+                let (before, max) = (self.logs.lines.len().saturating_sub(visible), lines.len().saturating_sub(visible));
+                // Logs start at the end; metrics at the top, and stay where they are when they change.
+                self.logs.scroll = if self.logs.source == LogSource::Metrics {
+                    max.saturating_sub(before.saturating_sub(self.logs.scroll))
+                } else {
+                    self.logs.scroll.min(max)
+                };
+                (self.logs.path, self.logs.lines) = (path, lines);
+            }
+        }
+        match self.logs_next.take() {
+            Some(clear) => self.request_logs(clear),
+            None => self.logs.loading = false,
+        }
     }
 
     fn copy_logs(&mut self) {
@@ -922,7 +1006,7 @@ impl Panel {
     pub fn show_window(&mut self, state: &UiState) {
         self.reload_accounts();
         if self.tab == Tab::Logs {
-            self.reload_logs();
+            self.request_logs(false);
         }
         self.footer = panel_gdi::footer(&self.current_view(state));
         self.update_min_size();
@@ -973,7 +1057,7 @@ impl Panel {
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
     /// release bar moves; async SQLite loads are polled quickly while in flight).
     pub fn interval(&self, state: &UiState) -> Duration {
-        if self.free_rx.is_some() || self.periods_rx.is_some() || self.photos_rx.is_some() || self.tab == Tab::Photos && self.photos.thumbs.pending() {
+        if self.free_rx.is_some() || self.periods_rx.is_some() || self.photos_rx.is_some() || self.logs_rx.is_some() || self.export_rx.is_some() || self.tab == Tab::Photos && self.photos.thumbs.pending() {
             return Duration::from_millis(60);
         }
         let animate_release = self
@@ -1011,6 +1095,7 @@ impl Panel {
     pub fn refresh(&mut self, state: &UiState) {
         self.poll_async_loads(state);
         self.poll_photos();
+        self.poll_logs();
         if self.is_visible() && !self.is_minimized() {
             match self.tab {
                 Tab::Backup | Tab::Accounts => {
@@ -1060,10 +1145,10 @@ impl Panel {
                 Tab::Logs => {
                     if self
                         .last_logs_load
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(if self.logs.source == LogSource::Metrics { 15 } else { 2 }))
+                        && self.logs_rx.is_none()
                     {
-                        self.reload_logs();
-                        self.last_logs_load = Some(Instant::now());
+                        self.request_logs(false);
                     }
                 }
                 Tab::Photos => {
@@ -1705,8 +1790,13 @@ impl Panel {
                     }
                     Hit::SetMirrorFolder => return Some(Action::ChooseMirror),
                     Hit::SetMirrorOff => return Some(Action::StopMirror),
-                    Hit::SetRequireSecond => {
-                        self.settings.require_second_copy = !self.settings.require_second_copy;
+                    Hit::SetRequireSecond | Hit::SetBackupHidden | Hit::SetFreeHidden => {
+                        let on = match clicked {
+                            Hit::SetBackupHidden => &mut self.settings.backup_hidden,
+                            Hit::SetFreeHidden => &mut self.settings.free_hidden,
+                            _ => &mut self.settings.require_second_copy,
+                        };
+                        *on = !*on;
                         self.settings.dirty = true;
                         self.paint(state);
                         self.blit();
@@ -1925,6 +2015,8 @@ impl Panel {
                         self.settings.language = def.language;
                         self.settings.auto_update = def.auto_update;
                         self.settings.require_second_copy = def.require_second_copy;
+                        self.settings.backup_hidden = def.backup_hidden;
+                        self.settings.free_hidden = def.free_hidden;
                         self.settings.dirty = true;
                         self.settings.open_dropdown = None;
                         self.settings.scroll = 0;
@@ -2035,15 +2127,19 @@ impl Panel {
                     Hit::LogsSource(src) => {
                         if src != self.logs.source {
                             self.logs.source = src;
-                            self.logs.scroll = 0;
-                            self.reload_logs();
+                            self.restart_logs();
                             self.refresh(state);
                         }
                         return None;
                     }
+                    Hit::LogsOnlyProblems => {
+                        self.logs.only_problems = !self.logs.only_problems;
+                        self.restart_logs();
+                        self.refresh(state);
+                        return None;
+                    }
                     Hit::LogsRefresh => {
-                        self.logs.scroll = 0;
-                        self.reload_logs();
+                        self.restart_logs();
                         self.refresh(state);
                         return None;
                     }
@@ -2054,10 +2150,12 @@ impl Panel {
                         return None;
                     }
                     Hit::LogsExportZip => {
-                        if crate::diag::export_bundle(&config::app_dir()).is_ok() {
-                            self.logs_exported_at = Some(Instant::now());
-                            self.logs.exported = true;
-                            platform::open(&config::app_dir());
+                        if self.export_rx.is_none() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.export_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::diag::export_bundle(&config::app_dir()).is_ok());
+                            });
                         }
                         self.paint(state);
                         self.blit();
@@ -2068,11 +2166,9 @@ impl Panel {
                         return None;
                     }
                     Hit::LogsClear => {
-                        if let Some(p) = active_log_path(self.logs.source) {
-                            let _ = logger::clear_file(&p);
-                        }
                         self.logs.scroll = 0;
-                        self.reload_logs();
+                        self.logs_stamp = None;
+                        self.request_logs(true);
                         self.refresh(state);
                         return None;
                     }

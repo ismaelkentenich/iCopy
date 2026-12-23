@@ -1,7 +1,7 @@
 //! Free space: delete from iCloud only what is copied, verified, and re-verified.
 use crate::criteria::Criteria;
 use crate::layout;
-use crate::registry::{Candidate, Registry};
+use crate::registry::{Candidate, Eligible, Registry};
 use crate::release_progress::{self, ReleasePhase, Tracker};
 use crate::source::IcloudSource;
 use crate::verify;
@@ -26,6 +26,8 @@ pub struct ReleasePlan {
     pub bytes: u64,
     /// Copied, but left out because the second copy does not have them yet.
     pub no_second_copy: u64,
+    /// Hidden photos that stay in iCloud because the user chose so.
+    pub kept_hidden: u64,
     /// Everything in `ready` was also re-verified in the second copy.
     pub second_copy: bool,
     /// Ready parts with atypical structure, confirmed by double download.
@@ -39,6 +41,20 @@ pub enum SecondCopy {
     Optional,
     /// Only what is also in this folder, re-verified there.
     Required(PathBuf),
+}
+
+/// What the user decided about what may be deleted from iCloud.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rules {
+    pub second: SecondCopy,
+    /// Hidden photos are never deleted from iCloud.
+    pub keep_hidden: bool,
+}
+
+impl Rules {
+    pub fn eligible(&self) -> Eligible {
+        Eligible { second_copy: self.second != SecondCopy::Optional, keep_hidden: self.keep_hidden }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,21 +157,21 @@ pub fn prepare_cancellable(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<ReleasePlan> {
-    prepare_with_copies(dest, registry, criteria, now, &SecondCopy::Optional, progress, cancel)
+    prepare_with_copies(dest, registry, criteria, now, &Rules::default(), progress, cancel)
 }
 
-/// Like `prepare_cancellable`, also requiring the second copy if `second` says so.
+/// Like `prepare_cancellable`, under the user's `rules`.
 pub fn prepare_with_copies(
     dest: &Path,
     registry: &Mutex<Registry>,
     criteria: &Criteria,
     now: i64,
-    second: &SecondCopy,
+    rules: &Rules,
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<ReleasePlan> {
     let mut tracker = Tracker::resume(registry, Some(criteria.days()));
-    let r = prepare_with(dest, registry, criteria, now, second, progress, &mut tracker, cancel);
+    let r = prepare_with(dest, registry, criteria, now, rules, progress, &mut tracker, cancel);
     match &r {
         Ok(plan) if plan.ready.is_empty() => tracker.discard(),
         Ok(plan) => tracker.phase(ReleasePhase::Confirming, plan.ready.len() as u64, plan.bytes),
@@ -171,12 +187,12 @@ fn prepare_with(
     registry: &Mutex<Registry>,
     criteria: &Criteria,
     now: i64,
-    second: &SecondCopy,
+    rules: &Rules,
     progress: &dyn Fn(usize, usize),
     tracker: &mut Tracker,
     cancel: &AtomicBool,
 ) -> Result<ReleasePlan> {
-    let mirror = match second {
+    let mirror = match &rules.second {
         SecondCopy::Optional => None,
         SecondCopy::Required(m) if m.is_dir() => Some(m.as_path()),
         SecondCopy::Required(m) => return Err(anyhow!("The second copy is not connected: {}", m.display())),
@@ -188,13 +204,13 @@ fn prepare_with(
             // Records of another folder say nothing about this one.
             reg.set_second_copy_folder(&m.to_string_lossy())?;
         }
-        reg.release_candidates_with(mark, criteria, now, mirror.is_some())?
+        reg.release_candidates_with(mark, criteria, now, rules.eligible())?
     };
     let candidates = c.candidates;
     let total = candidates.len();
     let bytes_total: u64 = candidates.iter().map(bytes_of).sum();
     tracker.phase(ReleasePhase::Reverifying, total as u64, bytes_total);
-    let mut plan = ReleasePlan { ready: vec![], excluded: vec![], unverified: c.unverified, non_releasable: c.non_releasable, no_second_copy: c.no_second_copy, second_copy: mirror.is_some(), bytes: 0, atypical: 0 };
+    let mut plan = ReleasePlan { ready: vec![], excluded: vec![], unverified: c.unverified, non_releasable: c.non_releasable, no_second_copy: c.no_second_copy, kept_hidden: c.kept_hidden, second_copy: mirror.is_some(), bytes: 0, atypical: 0 };
     let mut checked = 0u64;
     for (i, c) in candidates.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {

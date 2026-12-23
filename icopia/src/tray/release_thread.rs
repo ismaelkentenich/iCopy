@@ -25,6 +25,7 @@ pub struct PendingPlan {
     registry: Mutex<Registry>,
     source: Box<dyn IcloudSource>,
     plan: ReleasePlan,
+    rules: release::Rules,
     since: Instant,
 }
 
@@ -36,13 +37,18 @@ impl PendingPlan {
         self.since.elapsed() >= expiry
     }
 
+    /// Was reviewed under the current settings.
+    pub fn follows(&self, cfg: &Config) -> bool {
+        self.rules == cfg.release_rules()
+    }
+
     pub fn heartbeat(&self) {
         release_progress::heartbeat(&self.registry);
     }
 
     /// Discards a plan that was not confirmed in time and tells the wizard.
     pub fn expire(self, emit: &(dyn Fn(UiEvent) + Sync)) {
-        logger::write(&self.dest.join(".icopia"), "RELEASE plan expired without confirmation; nothing deleted");
+        logger::write(&self.dest.join(".icopia"), "RELEASE plan no longer valid (time or settings); nothing deleted");
         self.discard();
         emit_release(emit, ReleaseEvent::PlanExpired);
     }
@@ -130,15 +136,15 @@ pub fn review(
     drop(tracker);
     // Once freed, iCloud no longer says which albums they were in.
     engine::sync_albums(&dest, &registry, source.as_mut(), 0);
-    let second = cfg.second_copy_rule();
-    if let SecondCopy::Required(m) = &second {
+    let rules = cfg.release_rules();
+    if let SecondCopy::Required(m) = &rules.second {
         if !m.is_dir() {
             let m = tf(T::AvSegundaFalta, &[("d", &m.display())]);
             release_progress::mark_failed(&registry, &m);
             return fail(m);
         }
     }
-    let plan = match release::prepare_with_copies(&dest, &registry, criteria, engine::now(), &second, &|_, _| {}, cancel) {
+    let plan = match release::prepare_with_copies(&dest, &registry, criteria, engine::now(), &rules, &|_, _| {}, cancel) {
         Ok(p) => p,
         Err(e) => return fail(format!("{e:#}")),
     };
@@ -183,6 +189,7 @@ pub fn review(
         non_releasable: plan.non_releasable,
         atypical: plan.atypical,
         no_second_copy: plan.no_second_copy,
+        kept_hidden: plan.kept_hidden,
         second_copy: plan.second_copy,
         list,
         top_years,
@@ -198,7 +205,7 @@ pub fn review(
         logger::write(&data_dir, &format!("RELEASE excluded {} ({}): {m}", c.base_name, c.asset_id));
     }
     emit_release(emit, ReleaseEvent::Plan(summary));
-    (!plan.ready.is_empty()).then(|| PendingPlan { dest, registry, source, plan, since: Instant::now() })
+    (!plan.ready.is_empty()).then(|| PendingPlan { dest, registry, source, plan, rules, since: Instant::now() })
 }
 
 /// Confirmation received without a plan (it had already expired): never leave the wizard waiting.

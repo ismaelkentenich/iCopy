@@ -72,6 +72,7 @@ mod demo {
                 non_releasable: 31,
                 atypical: 12,
                 no_second_copy: 37,
+                kept_hidden: 37,
                 second_copy: true,
                 list: Some("plan_liberar.csv".into()),
                 top_years: vec![(2024, 1800, 18_400_000_000), (2023, 1200, 11_200_000_000)],

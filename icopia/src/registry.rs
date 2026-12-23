@@ -59,6 +59,17 @@ pub struct ReleaseCandidates {
     pub non_releasable: u64,
     /// Copied and verified, but not in the second copy yet (only counted when it is required).
     pub no_second_copy: u64,
+    /// Hidden photos left out because the user keeps them in iCloud.
+    pub kept_hidden: u64,
+}
+
+/// Which items "Free up space" may consider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Eligible {
+    /// Only those that are also recorded in the second copy.
+    pub second_copy: bool,
+    /// Never the hidden ones.
+    pub keep_hidden: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -251,6 +262,13 @@ const ALL_ELIGIBLE_SQL: &str = "(?4 IS NULL)";
 const VIDEOS_ONLY_SQL: &str = "(?4 IS NULL AND EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')))";
 const PHOTOS_ONLY_SQL: &str = "(?4 IS NULL AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')))";
 
+/// Present when hidden photos are not to be downloaded (see `set_skip_hidden`).
+const SKIP_HIDDEN_KEY: &str = "sin_ocultas";
+/// Asset `a` is not a hidden photo left out by choice.
+const NOT_SKIPPED: &str = "(a.oculto = 0 OR NOT EXISTS(SELECT 1 FROM meta WHERE clave = 'sin_ocultas'))";
+/// Assets with something left to copy. Reads only those, through the index on `estado`.
+const INCOMPLETE: &str = "(SELECT asset_id FROM partes WHERE estado < 'verificado' OR estado > 'verificado')";
+
 const IN_LAST_LIST: &str = "a.visto_en_lista = CAST((SELECT valor FROM meta WHERE clave = 'marca_lista') AS INTEGER)";
 
 /// Every part of asset `a` is recorded in the second copy with the same content.
@@ -398,6 +416,7 @@ impl Registry {
         ensure_column(&con, "partes", "sin_prueba", "INTEGER NOT NULL DEFAULT 0")?;
         // Release session in which it was deleted: used to restore it as a whole.
         ensure_column(&con, "assets", "sesion_borrado", "TEXT")?;
+        con.execute_batch("CREATE INDEX IF NOT EXISTS assets_ocultos ON assets(id) WHERE oculto = 1;")?;
         rename_part_kinds(&con)?;
         Ok(Registry { con })
     }
@@ -443,6 +462,19 @@ impl Registry {
         Ok(self.con.query_row("SELECT valor FROM meta WHERE clave = ?1", params![key], |r| r.get(0)).optional()?)
     }
 
+    /// Hidden photos not yet saved stop (or start again) counting as pending, here and for whoever reads
+    /// this registry. Those already saved stay as they are.
+    pub fn set_skip_hidden(&mut self, skip: bool) -> Result<()> {
+        if self.read_meta(SKIP_HIDDEN_KEY)?.is_some() == skip {
+            return Ok(());
+        }
+        if skip {
+            self.save_meta(SKIP_HIDDEN_KEY, "1")
+        } else {
+            self.delete_meta(SKIP_HIDDEN_KEY)
+        }
+    }
+
     pub fn delete_meta(&mut self, key: &str) -> Result<()> {
         self.con.execute("DELETE FROM meta WHERE clave = ?1", params![key])?;
         Ok(())
@@ -466,6 +498,12 @@ impl Registry {
         self.pending_parts_filtered(now, month, periods, crate::config::MediaFilter::All)
     }
 
+    /// Every part without a verified file, including the hidden photos left out by choice: to recognize
+    /// files that are already in the folder.
+    pub fn unverified_parts(&self) -> Result<Vec<PartJob>> {
+        self.pending_where(i64::MAX, None, None, "1 = 1", "1 = 1")
+    }
+
         /// Like `pending_parts_in`, also applying a `MediaFilter` (photos only, videos only, skip Live MOV).
     /// Lightweight `(count, total_bytes)` of pending parts matching the round filters, without allocating `PartJob`s.
     pub fn pending_parts_stats(
@@ -483,7 +521,7 @@ impl Registry {
              WHERE p.estado <> 'verificado' AND p.proximo_intento <= ?1 AND a.borrado_icloud IS NULL
                AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
                AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
-               AND {media_sql}"
+               AND {media_sql} AND {NOT_SKIPPED}"
         );
         let (n, bytes): (i64, i64) = self.con.query_row(&sql, params![now, month, periods_json], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok((n.max(0) as usize, bytes.max(0) as u64))
@@ -512,7 +550,7 @@ impl Registry {
              WHERE p.estado <> 'verificado' AND p.proximo_intento <= ?1 AND a.borrado_icloud IS NULL
                AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
                AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
-               AND {media_sql}
+               AND {media_sql} AND {NOT_SKIPPED}
                {cursor_sql}
              ORDER BY a.fecha_unix, p.asset_id, {TIPO_RANK_SQL}
              LIMIT ?7"
@@ -541,15 +579,18 @@ impl Registry {
         periods: Option<&BTreeSet<(i32, u8)>>,
         media: crate::config::MediaFilter,
     ) -> Result<Vec<PartJob>> {
+        self.pending_where(now, month, periods, media_filter_sql(media), NOT_SKIPPED)
+    }
+
+    fn pending_where(&self, now: i64, month: Option<&str>, periods: Option<&BTreeSet<(i32, u8)>>, media_sql: &str, hidden_sql: &str) -> Result<Vec<PartJob>> {
         let periods_json = periods_to_json(periods);
-        let media_sql = media_filter_sql(media);
         let sql = format!(
             "SELECT {JOB_COLUMNS}
              FROM partes p JOIN assets a ON a.id = p.asset_id
              WHERE p.estado <> 'verificado' AND p.proximo_intento <= ?1 AND a.borrado_icloud IS NULL
                AND {IN_LAST_LIST} AND (?2 IS NULL OR a.mes = ?2)
                AND (?3 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?3)))
-               AND {media_sql}
+               AND {media_sql} AND {hidden_sql}
              ORDER BY a.fecha_unix, p.asset_id, {TIPO_RANK_SQL}"
         );
         let mut st = self.con.prepare(&sql)?;
@@ -597,7 +638,7 @@ impl Registry {
         });
         let sql = format!(
             "SELECT MIN(p.proximo_intento) FROM partes p JOIN assets a ON a.id = p.asset_id
-             WHERE p.estado <> 'verificado' AND a.borrado_icloud IS NULL AND {IN_LAST_LIST}
+             WHERE p.estado <> 'verificado' AND a.borrado_icloud IS NULL AND {IN_LAST_LIST} AND {NOT_SKIPPED}
                AND (?1 IS NULL OR a.mes = ?1)
                AND (?2 IS NULL OR substr(a.fecha, 1, 7) IN (SELECT value FROM json_each(?2)))"
         );
@@ -718,16 +759,15 @@ impl Registry {
     /// Like `release_candidates`, restricted to these capture years (if provided).
     pub fn release_candidates_in(&self, mark: i64, cutoff_unix: i64, years: Option<&BTreeSet<i32>>) -> Result<ReleaseCandidates> {
         let years_json = years.map(|a| serde_json::to_string(a).expect("years as JSON"));
-        self.release_candidates_filtered(mark, cutoff_unix, IN_YEARS, years_json, false)
+        self.release_candidates_filtered(mark, cutoff_unix, IN_YEARS, years_json, Eligible::default())
     }
 
     /// Like `release_candidates`, applying any `Criteria` (days, target size, media filter, years, or months).
     pub fn release_candidates_for(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64) -> Result<ReleaseCandidates> {
-        self.release_candidates_with(mark, criteria, now, false)
+        self.release_candidates_with(mark, criteria, now, Eligible::default())
     }
 
-    /// `second_copy`: only items that are also recorded in the second copy.
-    pub fn release_candidates_with(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64, second_copy: bool) -> Result<ReleaseCandidates> {
+    pub fn release_candidates_with(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64, only: Eligible) -> Result<ReleaseCandidates> {
         use crate::criteria::{Criteria as C, ReleaseMedia as M};
         let cutoff = criteria.cutoff(now);
         let media_pred = |m: M| match m {
@@ -736,16 +776,16 @@ impl Registry {
             M::Photos => PHOTO_PRED_SQL,
         };
         match criteria {
-            C::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None, second_copy),
-            C::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None, second_copy),
-            C::PhotosOnly(_) => self.release_candidates_filtered(mark, cutoff, PHOTOS_ONLY_SQL, None, second_copy),
+            C::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None, only),
+            C::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None, only),
+            C::PhotosOnly(_) => self.release_candidates_filtered(mark, cutoff, PHOTOS_ONLY_SQL, None, only),
             C::TargetBytes { bytes, largest_first, media } => {
                 let sql = match media {
                     M::All => ALL_ELIGIBLE_SQL,
                     M::Videos => VIDEOS_ONLY_SQL,
                     M::Photos => PHOTOS_ONLY_SQL,
                 };
-                let mut rc = self.release_candidates_filtered(mark, cutoff, sql, None, second_copy)?;
+                let mut rc = self.release_candidates_filtered(mark, cutoff, sql, None, only)?;
                 if *bytes == 0 {
                     rc.candidates.clear();
                     return Ok(rc);
@@ -768,29 +808,44 @@ impl Registry {
             }
             C::Years(y) => {
                 let json = Some(serde_json::to_string(y).expect("years as JSON"));
-                self.release_candidates_filtered(mark, cutoff, IN_YEARS, json, second_copy)
+                self.release_candidates_filtered(mark, cutoff, IN_YEARS, json, only)
             }
             C::Months(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
-                self.release_candidates_filtered(mark, cutoff, IN_MONTHS, json, second_copy)
+                self.release_candidates_filtered(mark, cutoff, IN_MONTHS, json, only)
             }
             C::ExcludeMonths(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
-                self.release_candidates_filtered(mark, cutoff, NOT_IN_MONTHS, json, second_copy)
+                self.release_candidates_filtered(mark, cutoff, NOT_IN_MONTHS, json, only)
             }
             C::PeriodMedia { months, keep, media } => {
                 let ym: Vec<String> = months.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
                 let base_sql = if *keep { NOT_IN_MONTHS } else { IN_MONTHS };
                 let sql = format!("({base_sql} AND {})", media_pred(*media));
-                self.release_candidates_filtered(mark, cutoff, &sql, json, second_copy)
+                self.release_candidates_filtered(mark, cutoff, &sql, json, only)
             }
         }
     }
 
-    fn release_candidates_filtered(&self, mark: i64, cutoff_unix: i64, filter_sql: &str, filter_param: Option<String>, second_copy: bool) -> Result<ReleaseCandidates> {
+    fn release_candidates_filtered(&self, mark: i64, cutoff_unix: i64, filter_sql: &str, filter_param: Option<String>, only: Eligible) -> Result<ReleaseCandidates> {
+        let Eligible { second_copy, keep_hidden } = only;
+        let kept_hidden: i64 = if keep_hidden {
+            self.con.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM assets a
+                     WHERE a.biblioteca = ?3 AND a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND MAX(a.fecha_unix, COALESCE(a.agregado_unix, a.fecha_unix)) < ?2
+                       AND a.oculto = 1 AND {filter_sql}"
+                ),
+                params![mark, cutoff_unix, PERSONAL_LIBRARY, filter_param],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
+        let filter_sql = &format!("{filter_sql} AND {}", if keep_hidden { "a.oculto = 0" } else { "1 = 1" });
         let second_sql = if second_copy { IN_SECOND_COPY } else { "1 = 1" };
         let mut st = self.con.prepare(&format!(
             "SELECT a.id, a.nombre_base, a.fecha FROM assets a
@@ -861,7 +916,7 @@ impl Registry {
         } else {
             0
         };
-        Ok(ReleaseCandidates { candidates, unverified: not_ready as u64, non_releasable: non_releasable as u64, no_second_copy: no_second_copy as u64 })
+        Ok(ReleaseCandidates { candidates, unverified: not_ready as u64, non_releasable: non_releasable as u64, no_second_copy: no_second_copy as u64, kept_hidden: kept_hidden as u64 })
     }
 
     pub fn mark_deleted(&mut self, asset_id: &str, when: &str) -> Result<()> {
@@ -932,6 +987,16 @@ impl Registry {
 
     /// `second_copy`: items missing from the second copy count as not copied.
     pub fn release_inventory_with(&self, second_copy: bool) -> Result<Vec<InventoryRow>> {
+        self.release_inventory_only(Eligible { second_copy, keep_hidden: false })
+    }
+
+    /// `release_inventory` under the user's rules.
+    pub fn release_inventory_for(&self, cfg: &crate::config::Config) -> Result<Vec<InventoryRow>> {
+        self.release_inventory_only(cfg.release_rules().eligible())
+    }
+
+    fn release_inventory_only(&self, Eligible { second_copy, keep_hidden }: Eligible) -> Result<Vec<InventoryRow>> {
+        let hidden_sql = if keep_hidden { "a.oculto = 0" } else { "1 = 1" };
         let second_sql = if second_copy { IN_SECOND_COPY } else { "1 = 1" };
         let Some(mark) = self.list_mark()? else { return Ok(vec![]) };
         let mut st = self.con.prepare(&format!(
@@ -944,7 +1009,7 @@ impl Registry {
                     EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estructura_atipica = 1),
                     EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original'
                            AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))
-             FROM assets a WHERE a.borrado_icloud IS NULL AND a.visto_en_lista = ?1",
+             FROM assets a WHERE a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND {hidden_sql}",
         ))?;
         let rows = st.query_map(params![mark, PERSONAL_LIBRARY], |r| {
             let date: String = r.get(0)?;
@@ -967,15 +1032,16 @@ impl Registry {
     /// Capture periods (`YYYY-MM`) present in the latest iCloud listing, newest to oldest.
     pub fn available_periods(&self) -> Result<Vec<PeriodAvailability>> {
         let Some(mark) = self.list_mark()? else { return Ok(vec![]) };
-        let mut st = self.con.prepare(
+        let mut st = self.con.prepare(&format!(
             "SELECT substr(a.fecha, 1, 7) AS ym,
                     COUNT(*) AS total,
-                    COALESCE(SUM(CASE WHEN NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id) OR EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estado <> 'verificado') THEN 1 ELSE 0 END), 0) AS pending
+                    COALESCE(SUM(NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id) OR a.id IN {INCOMPLETE}), 0) AS pending
              FROM assets a
              WHERE a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND length(a.fecha) >= 7
+               AND ({NOT_SKIPPED} OR a.id NOT IN {INCOMPLETE})
              GROUP BY ym
              ORDER BY ym DESC",
-        )?;
+        ))?;
         let rows = st.query_map(params![mark], |r| {
             let ym: String = r.get(0)?;
             let year = ym.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -988,6 +1054,15 @@ impl Registry {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|p| p.year > 0 && (1..=12).contains(&p.month)).collect())
+    }
+
+    /// Items with every file saved, and items deleted from iCloud.
+    pub fn saved_and_deleted(&self) -> Result<(u64, u64)> {
+        let sql = format!(
+            "SELECT (SELECT COUNT(*) FROM assets a WHERE EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id) AND a.id NOT IN {INCOMPLETE}),
+                    (SELECT COUNT(*) FROM assets WHERE borrado_icloud IS NOT NULL)"
+        );
+        Ok(self.con.query_row(&sql, [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?)
     }
 
     pub fn summary(&self) -> Result<Summary> {
@@ -1004,25 +1079,19 @@ impl Registry {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
         let assets: i64 = self.con.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
-        let complete: i64 = self.con.query_row(
-            "SELECT COUNT(*) FROM assets a WHERE EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id)
-               AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estado <> 'verificado')",
-            [],
-            |r| r.get(0),
-        )?;
-        let deleted: i64 = self.con.query_row("SELECT COUNT(*) FROM assets WHERE borrado_icloud IS NOT NULL", [], |r| r.get(0))?;
+        let (complete, deleted) = self.saved_and_deleted()?;
         let atypical: i64 =
             self.con.query_row("SELECT COUNT(*) FROM partes WHERE estado = 'verificado' AND estructura_atipica = 1", [], |r| r.get(0))?;
         Ok(Summary {
             assets: assets as u64,
-            complete_assets: complete as u64,
+            complete_assets: complete,
             parts: parts as u64,
             verified: verified as u64,
             pending: pending as u64,
             with_error: with_error as u64,
             total_bytes: total_bytes as u64,
             verified_bytes: verified_bytes as u64,
-            deleted_icloud: deleted as u64,
+            deleted_icloud: deleted,
             atypical_structure: atypical as u64,
         })
     }
@@ -1055,6 +1124,18 @@ impl Registry {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?,
         };
+        // Hidden photos left out by choice are not missing.
+        let (n, errors, bytes) = if self.read_meta(SKIP_HIDDEN_KEY)?.is_some() {
+            self.con.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(p.estado = 'error'), 0), COALESCE(SUM(p.tamano), 0)
+                 FROM assets a CROSS JOIN partes p ON p.asset_id = a.id WHERE a.oculto = 1 AND p.estado <> 'verificado'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )?
+        } else {
+            (0, 0, 0)
+        };
+        let (parts, with_error, total_bytes) = (parts - n, with_error - errors, total_bytes - bytes);
         Ok(Progress {
             parts: parts as u64,
             verified: verified as u64,
@@ -1490,6 +1571,37 @@ mod tests {
             r.upsert_asset(a, mark).unwrap();
         }
         r.save_list_mark(mark).unwrap();
+    }
+
+    #[test]
+    fn hidden_photos_left_out_are_not_pending_but_saved_ones_count() {
+        use crate::config::MediaFilter::All;
+        let mut r = Registry::in_memory().unwrap();
+        let d = "2020-05-10T12:00:00-03:00";
+        let mut assets = vec![asset("A", "PrimarySync", d, &[(PartKind::Original, 10)]), asset("H", "PrimarySync", d, &[(PartKind::Original, 100)]), asset("S", "PrimarySync", d, &[(PartKind::Original, 1000)])];
+        assets[1].hidden = true;
+        assets[2].hidden = true;
+        list_all(&mut r, &assets, 7);
+        mark_copied(&mut r, "S", PartKind::Original);
+        for _ in 0..20 {
+            r.record_failure("H", PartKind::Original, "x", 1).unwrap();
+        }
+        let seen = |r: &Registry| {
+            let ids: Vec<String> = r.pending_parts(1 << 40, None).unwrap().into_iter().map(|p| p.asset_id).collect();
+            assert_eq!(r.pending_parts_stats(1 << 40, None, None, All).unwrap().0, ids.len());
+            let p = r.progress().unwrap();
+            let months = r.available_periods().unwrap();
+            (ids, (p.verified, p.parts, p.with_error, p.total_bytes), (months[0].total, months[0].pending))
+        };
+        let before = seen(&r);
+        assert_eq!(before, (vec!["A".to_string(), "H".into()], (1, 3, 1, 1110), (3, 2)));
+        r.set_skip_hidden(true).unwrap();
+        r.set_skip_hidden(true).unwrap();
+        assert_eq!(seen(&r), (vec!["A".to_string()], (1, 2, 0, 1010), (2, 1)));
+        assert_eq!(r.unverified_parts().unwrap().len(), 2, "recovery still recognizes their files");
+        assert_eq!(r.saved_and_deleted().unwrap(), (1, 0));
+        r.set_skip_hidden(false).unwrap();
+        assert_eq!(seen(&r), before, "turning it on again brings them back");
     }
 
     fn mark_copied(r: &mut Registry, id: &str, kind: PartKind) {

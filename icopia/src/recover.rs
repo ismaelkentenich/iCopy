@@ -193,7 +193,7 @@ pub fn adopt_files(dest: &Path, registry: &Mutex<Registry>, cancel: &AtomicBool,
         if reg.read_meta(ADOPT_KEY)?.is_none() {
             return Ok(None);
         }
-        (reg.pending_parts(i64::MAX, None)?, reg.known_paths()?)
+        (reg.unverified_parts()?, reg.known_paths()?)
     };
     // Unknown files by registry path in lowercase.
     let mut files: HashMap<String, (String, u64)> = HashMap::new();

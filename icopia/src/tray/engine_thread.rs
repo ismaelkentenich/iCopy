@@ -11,7 +11,7 @@ use crate::mirror::{self, MirrorEnd};
 use crate::power::KeepAwake;
 use crate::registry::Registry;
 use crate::recover;
-use crate::release::{DeleteControl, SecondCopy};
+use crate::release::DeleteControl;
 use crate::scheduler;
 use crate::source::IcloudSource;
 use crate::tray::release_thread::{self, PendingPlan};
@@ -209,7 +209,10 @@ fn saved_progress(cfg: &Config) -> crate::registry::Progress {
     cfg.account_dest()
         .filter(|d| d.is_dir())
         .and_then(|d| open_registry(&d).ok())
-        .and_then(|r| r.progress().ok())
+        .and_then(|mut r| {
+            let _ = r.set_skip_hidden(!cfg.backup_hidden);
+            r.progress().ok()
+        })
         .unwrap_or_default()
 }
 
@@ -320,6 +323,8 @@ fn event_loop(
                 match plan.take() {
                     // The heartbeat may not have run yet: never delete with an expired plan.
                     Some(p) if p.expired(control.policy.plan_expiry) => p.expire(emit),
+                    // Neither with one made before the user changed what may be deleted.
+                    Some(p) if !p.follows(&load_config()) => p.expire(emit),
                     Some(p) => {
                         control.pause.store(false, Ordering::SeqCst);
                         control.cancel.store(false, Ordering::SeqCst);
@@ -707,6 +712,7 @@ fn one_round(
         periods: periods.clone(),
         download,
         media_filter: cfg.media_filter,
+        skip_hidden: !cfg.backup_hidden,
         min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
     };
     let mut r = engine::run_round_with(
@@ -748,7 +754,7 @@ fn one_round(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if now_ts - last_alert >= 86_400 {
-            if let Ok(inv) = reg.release_inventory_with(cfg.second_copy_rule() != SecondCopy::Optional) {
+            if let Ok(inv) = reg.release_inventory_for(cfg) {
                 let sel =
                     crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now_ts);
                 let threshold = cfg.free_alert_gb.saturating_mul(1_000_000_000);

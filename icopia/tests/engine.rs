@@ -51,6 +51,33 @@ fn copies_live_photo_and_jpg_into_monthly_folders() {
 }
 
 #[test]
+fn hidden_photos_are_not_requested_when_they_are_left_out() {
+    let (a, h) = (jpeg(2000), jpeg(3000));
+    let s = server(vec![("/a", Behavior::Serve(a.clone())), ("/h", Behavior::Serve(h.clone()))]);
+    let mut hidden = asset("H1", "IMG_0002", AUG, "PrimarySync", vec![part(PartKind::Original, &h, s.url("/h"), "JPG")]);
+    hidden.hidden = true;
+    let mut f = FakeSource {
+        assets: vec![asset("A1", "IMG_0001", AUG, "PrimarySync", vec![part(PartKind::Original, &a, s.url("/a"), "JPG")]), hidden],
+        ..Default::default()
+    };
+    let d = tempfile::tempdir().unwrap();
+    let reg = new_registry();
+    let mut go = |skip_hidden| {
+        let policy = engine::RoundPolicy { skip_hidden, ..Default::default() };
+        let opt = RoundOptions { concurrency: 2, month: None };
+        engine::run_round_with(d.path(), &reg, &mut f, &download::client(), &opt, &policy, &AtomicBool::new(false), &|_: ProgressEvent| {}).unwrap()
+    };
+    let r = go(true);
+    assert_eq!((r.end, r.verified), (RoundEnd::Complete, 1));
+    assert!(s.requests_to("/h").is_empty());
+    let p = reg.lock().unwrap().progress().unwrap();
+    assert_eq!((p.verified, p.parts), (1, 1), "nothing is missing");
+    assert_eq!(go(false).verified, 1, "back on: it is copied");
+    assert_eq!(go(true).verified, 0);
+    assert_eq!(reg.lock().unwrap().progress().unwrap().verified, 2, "the saved one stays");
+}
+
+#[test]
 fn resumes_after_cut() {
     let h = heic(3_000_000);
     let s = server(vec![("/h", Behavior::CutFirstTime { data: h.clone(), after: 1_000_000 })]);

@@ -94,7 +94,7 @@ pub fn export_bundle(out_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(out_dir)?;
     let cfg = Config::current();
     let mut summary = format!(
-        "iCopy v{}\nOS: {} ({})\nauto_check: {}\ninterval_hours: {}\nauto_save: {}\nconcurrency: {}\nmedia_filter: {:?}\nmin_free_gb: {}\nquiet_hours: {:?}\nverify_interval_days: {}\nfree_alert_gb: {}\nnotify_mode: {:?}\ndomain: {:?}\nsync_all_accounts: {}\naccounts_count: {}\nbackup_periods_set: {}\n",
+        "iCopy v{}\nOS: {} ({})\nauto_check: {}\ninterval_hours: {}\nauto_save: {}\nconcurrency: {}\nmedia_filter: {:?}\nmin_free_gb: {}\nquiet_hours: {:?}\nverify_interval_days: {}\nfree_alert_gb: {}\nnotify_mode: {:?}\ndomain: {:?}\nsync_all_accounts: {}\naccounts_count: {}\nbackup_hidden: {}\nfree_hidden: {}\nbackup_periods_set: {}\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -111,6 +111,8 @@ pub fn export_bundle(out_dir: &Path) -> std::io::Result<PathBuf> {
         cfg.domain,
         cfg.sync_all_accounts,
         cfg.all_accounts().len(),
+        cfg.backup_hidden,
+        cfg.free_hidden,
         cfg.effective_backup_periods().is_some(),
     );
 
@@ -128,9 +130,7 @@ pub fn export_bundle(out_dir: &Path) -> std::io::Result<PathBuf> {
                 }
             }
         }
-        if let Some(log_path) = logger::latest_app_log(&data_dir) {
-            app_log_bytes = logger::read_tail(&log_path, 1500).join("\n").into_bytes();
-        }
+        app_log_bytes = logger::read_recent(&data_dir, 1500, false).join("\n").into_bytes();
     }
 
     let bridge_log_bytes = {

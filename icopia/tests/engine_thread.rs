@@ -475,6 +475,84 @@ fn expired_plan_is_reported_and_never_deletes() {
     assert_eq!(release_progress::read(&reg), None);
 }
 
+#[test]
+fn changing_what_may_be_deleted_after_the_review_asks_for_another_one() {
+    use icopia::criteria::Criteria;
+    use icopia::release::{DeleteControl, Policy};
+    use icopia::release_progress;
+    use icopia::tray::wizard::ReleaseEvent;
+    let d = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(d.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(Mutex::new(Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    }));
+    let source = Arc::new(Mutex::new(FakeSource {
+        assets: vec![asset(
+            "A1",
+            "IMG_0001",
+            "2024-08-10T19:37:18-04:00",
+            "PrimarySync",
+            vec![part(PartKind::Original, &d, s.url("/a"), "JPG")],
+        )],
+        ..Default::default()
+    }));
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let f2 = source.clone();
+    let control = Arc::new(DeleteControl {
+        policy: Policy::fast(),
+        ..Default::default()
+    });
+    let h = engine_thread::spawn_with(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        control,
+        {
+            let cfg = cfg.clone();
+            Box::new(move || cfg.lock().unwrap().clone())
+        },
+        Box::new(move |_| Ok(Box::new(Shared(f2.clone())) as Box<dyn IcloudSource>)),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let wait_for = |pred: &dyn Fn(&UiEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(e) = rx_ev.recv_timeout(Duration::from_millis(200)) {
+                if pred(&e) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    };
+    let release = || match wait_for(&|e| matches!(e, UiEvent::Release(_))) {
+        Some(UiEvent::Release(e)) => e,
+        _ => panic!("no release event"),
+    };
+    wait_for(&|e| matches!(e, UiEvent::State(e) if e.phase == Phase::Idle && e.verified == 1))
+        .expect("round");
+    tx.send(Command::ReleaseReview(Criteria::KeepDays(30))).unwrap();
+    assert!(matches!(release(), ReleaseEvent::Plan(p) if p.items == 1));
+    cfg.lock().unwrap().free_hidden = false;
+    tx.send(Command::ReleaseExecute).unwrap();
+    assert_eq!(release(), ReleaseEvent::PlanExpired);
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert!(source.lock().unwrap().deleted.is_empty());
+    let reg = icopia::registry::Registry::open_readonly(&icopia::layout::on_disk(
+        dest.path(),
+        r"me@x.com\.icopia\registro.db",
+    ))
+    .unwrap();
+    assert_eq!(release_progress::read(&reg), None);
+}
+
 /// Choosing the folder of the second copy fills it without contacting iCloud, and "Recover" brings back
 /// a lost registry, a damaged file (from the second copy), and a file that is only in iCloud.
 #[test]

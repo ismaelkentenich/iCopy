@@ -42,6 +42,10 @@ This optional feature is available in the Windows wizard or through `icopia free
 
 Only items in the personal library whose parts were copied and verified can qualify. iCopy rechecks local files immediately before removal. It always retains at least the most recent 30 days, considering both capture and addition dates. Shared Library items are excluded. Removal affects iCloud, never the local copies. Items move to Apple's Recently Deleted area; use the wizard's restore action or `icopia restore --last` if needed. Review the plan and make sure the destination remains available throughout the operation.
 
+## Hidden photos
+
+**Settings → Hidden photos** has two switches for the iPhone's Hidden album. **Back up hidden photos**: when off, they are not downloaded; those already on the PC stay there, because iCopy never deletes from the PC (delete them yourself if you want them gone, from the second copy too). **Include them when freeing up space**: when off, they are never deleted from iCloud. On Mac, the first one is in the menu, and the second is `"free_hidden": false` in `config.json`.
+
 ## Photos, second copy, and recovery
 
 On Windows, the **Photos** tab shows what is saved by month, with search by date, name, or album. In **Settings → Second copy**, choose a folder on another disk or NAS to keep everything twice; by default, only items verified in both copies can then be freed from iCloud. If the disk was replaced or the registry is damaged, use **Free up space → More options → Recover the backup**. Albums and favorites are saved in `iCopy-catalog.json`, next to the photos.

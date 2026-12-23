@@ -61,6 +61,7 @@ impl Bridge {
         if let Some(p) = log.parent() {
             std::fs::create_dir_all(p)?;
         }
+        crate::logger::rotate(log);
         let stderr = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
         cmd.arg("--cookies")
             .arg(session_dir)

@@ -159,6 +159,7 @@ pub fn main() {
     let i_logout = MenuItem::new(t(T::MenuCerrarSesion), true, None);
     let i_sync_all = CheckMenuItem::new(t(T::CuentasSyncTodas), true, cfg.sync_all_accounts, None);
     let i_auto_check = CheckMenuItem::new(t(T::AjustesAutoCheck), true, cfg.auto_check, None);
+    let i_hidden = CheckMenuItem::new(t(T::OcultasCopiar), true, cfg.backup_hidden, None);
     let i_auto_save = CheckMenuItem::new(t(T::AjustesAutoSave), true, cfg.auto_save, None);
     let i_diag = MenuItem::new(t(T::BotExportarDiag), true, None);
     let i_auto = CheckMenuItem::new(t(T::MenuAutoMac), true, autostart::is_enabled(), None);
@@ -195,6 +196,7 @@ pub fn main() {
         &PredefinedMenuItem::separator(),
         &i_auto_check,
         &i_auto_save,
+        &i_hidden,
         &i_diag,
         &i_auto,
         &i_upd_auto,
@@ -350,6 +352,13 @@ pub fn main() {
             } else if id == *i_auto_save.id() {
                 if !save(|c| c.auto_save = i_auto_save.is_checked()) {
                     i_auto_save.set_checked(!i_auto_save.is_checked());
+                }
+            } else if id == *i_hidden.id() {
+                if !save(|c| c.backup_hidden = i_hidden.is_checked()) {
+                    i_hidden.set_checked(!i_hidden.is_checked());
+                } else if !paused && (copying || Config::current().auto_check) {
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Command::Reconfigure);
                 }
             } else if id == *i_diag.id() {
                 if icopia::diag::export_bundle(&config::app_dir()).is_ok() {

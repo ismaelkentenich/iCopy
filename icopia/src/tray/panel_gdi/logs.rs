@@ -1,5 +1,6 @@
 //! Activity tab: logs and metrics.
 use super::*;
+use crate::logger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogSource {
@@ -21,6 +22,16 @@ pub struct LogsView {
     pub copied: bool,
     /// Brief "Exported!" feedback flag after exporting diagnostic `.zip`.
     pub exported: bool,
+    /// Only warnings and errors.
+    pub only_problems: bool,
+    /// Being read for the first time.
+    pub loading: bool,
+}
+
+impl LogsView {
+    pub fn is_log(&self) -> bool {
+        matches!(self.source, LogSource::App | LogSource::Bridge)
+    }
 }
 
 pub(super) const LOGS_CARD_TOP: i32 = TAB_BAR_H + 76;
@@ -62,26 +73,20 @@ pub(super) fn logs_purpose(source: LogSource) -> T {
 }
 
 pub(super) fn log_line_color(line: &str, p: &Palette) -> Rgb {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains("ERROR")
-        || upper.contains("CORRUPT")
-        || upper.contains("EXCEPTION")
-        || upper.contains("TRACEBACK")
-        || upper.contains("FAIL ")
-        || upper.contains("FAILED")
-    {
-        p.red
-    } else if upper.contains("WARN")
-        || upper.contains("RETRY")
-        || upper.contains("503")
-        || upper.contains("429")
-    {
-        p.orange
-    } else if upper.contains(" OK ") {
-        p.secondary
-    } else {
-        p.text
+    use logger::Level::*;
+    match logger::level(line) {
+        Some(Error) => p.red,
+        Some(Warning) => p.orange,
+        Some(Ok) => p.secondary,
+        None if line.starts_with(logger::DAY_MARK) => p.secondary,
+        _ => p.text,
     }
+}
+
+/// "Only problems": for the logs, not for metrics or the summary.
+pub(super) fn logs_problems_rect(canvas_w: i32) -> (i32, i32, i32, i32) {
+    let (ox, w) = desktop_bounds(canvas_w);
+    (ox + w - P - 130, LOGS_CARD_TOP - 32, 130, 26)
 }
 
 pub(super) fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale: f32, hover: Option<Hit>) {
@@ -118,7 +123,11 @@ pub(super) fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale
         LogSource::Metrics | LogSource::Summary => "",
         _ => logs.path.as_deref().unwrap_or_else(|| t(T::LogsSinArchivo)),
     };
-    pen.text(12, false, path, p.secondary, (x + 2, LOGS_CARD_TOP - 27, w - 4, 18), Align::Left);
+    pen.text(12, false, path, p.secondary, (x + 2, LOGS_CARD_TOP - 27, w - if logs.is_log() { 144 } else { 4 }, 18), Align::Left);
+    if logs.is_log() {
+        let look = if logs.only_problems { Look::Primary } else { Look::Plain };
+        pen.button(logs_problems_rect(cw), t(T::LogsSoloProblemas), look, hover == Some(Hit::LogsOnlyProblems));
+    }
 
     // Lines.
     let card_h = (ch - FOOTER_HEIGHT - 12 - LOGS_CARD_TOP).max(40);
@@ -132,12 +141,21 @@ pub(super) fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale
         paint_scrollbar(pen.l, p, scale, track, visible as f32 / total as f32, pos, hover == Some(Hit::Scrollbar));
     }
     if total == 0 {
-        pen.text(13, false, t(T::LogsVacio), p.secondary, (x + 16, LOGS_CARD_TOP + 12, w - 32, 24), Align::Left);
+        let label = if logs.loading {
+            T::ActividadCargando
+        } else if logs.is_log() && logs.only_problems {
+            T::LogsSinProblemas
+        } else {
+            T::LogsVacio
+        };
+        pen.text(13, false, t(label), p.secondary, (x + 16, LOGS_CARD_TOP + 12, w - 32, 24), Align::Left);
     }
     let end = total - scroll;
     let mono = Font::family(12.0 * scale, false, "Consolas");
     for (row, line) in logs.lines[end.saturating_sub(visible)..end].iter().enumerate() {
         let r = pen.px((x + 14, LOGS_CARD_TOP + 10 + row as i32 * LOGS_LINE_H, w - 34, LOGS_LINE_H));
+        // Far more than fits: measuring an endless line (a server's answer) is what takes time.
+        let line = line.char_indices().nth(400).map_or(line.as_str(), |(i, _)| &line[..i]);
         text(pen.l.dc, &mono, line, log_line_color(line, p), r, Align::Left);
     }
 
@@ -159,7 +177,10 @@ pub(super) fn paint_logs_body(l: &mut Canvas, logs: &LogsView, dark: bool, scale
 }
 
 /// Clickable element of the Activity body.
-pub(super) fn logs_hit(x: f64, y: f64, canvas_w: i32, canvas_h: i32) -> Option<Hit> {
+pub(super) fn logs_hit(x: f64, y: f64, logs: &LogsView, canvas_w: i32, canvas_h: i32) -> Option<Hit> {
+    if logs.is_log() && in_rect(x, y, logs_problems_rect(canvas_w)) {
+        return Some(Hit::LogsOnlyProblems);
+    }
     if in_rect(x, y, logs_source_rect(LogSource::Metrics, canvas_w)) { return Some(Hit::LogsSource(LogSource::Metrics)); }
     if in_rect(x, y, logs_source_rect(LogSource::Summary, canvas_w)) {
         return Some(Hit::LogsSource(LogSource::Summary));
@@ -186,4 +207,23 @@ pub(super) fn logs_hit(x: f64, y: f64, canvas_w: i32, canvas_h: i32) -> Option<H
         return Some(Hit::LogsClear);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_problems_is_offered_for_logs_and_overlaps_nothing() {
+        for (w, h) in [(760, 604), (1000, 720), (1600, 900)] {
+            let r = logs_problems_rect(w);
+            let (x, y) = ((r.0 + r.2 / 2) as f64, (r.1 + r.3 / 2) as f64);
+            let hit = |source| logs_hit(x, y, &LogsView { source, ..Default::default() }, w, h);
+            assert_eq!(hit(LogSource::App), Some(Hit::LogsOnlyProblems));
+            assert_eq!(hit(LogSource::Bridge), Some(Hit::LogsOnlyProblems));
+            assert_eq!((hit(LogSource::Metrics), hit(LogSource::Summary)), (None, None));
+            let pill = logs_source_rect(LogSource::Summary, w);
+            assert!(r.1 >= pill.1 + pill.3 + 3 && r.1 + r.3 <= LOGS_CARD_TOP);
+        }
+    }
 }

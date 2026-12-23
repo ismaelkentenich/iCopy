@@ -967,6 +967,9 @@ fn plan_rows(a: &Wizard) -> Vec<(Option<&'static str>, String, Tone)> {
     if r.items > 0 {
         v.push(if r.second_copy { (Some(CHECK), t(T::AsDosCopias).to_string(), Tone::Good) } else { (Some(WARN), t(T::AsUnaCopia).to_string(), Tone::Warn) });
     }
+    if r.kept_hidden > 0 {
+        v.push((Some(CHECK), tf(T::AsOcultasQuedan, &[("n", &miles(r.kept_hidden))]), Tone::Normal));
+    }
     if r.no_second_copy > 0 {
         v.push((Some(WARN), tf(T::AsFaltaSegunda, &[("n", &miles(r.no_second_copy))]), Tone::Warn));
     }

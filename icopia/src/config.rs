@@ -48,6 +48,10 @@ pub struct Config {
     pub mirror: Option<PathBuf>,
     /// With a second copy configured: only free up from iCloud what is verified in both places.
     pub require_second_copy: bool,
+    /// Download the photos of the Hidden album. Turning it off does not delete those already saved.
+    pub backup_hidden: bool,
+    /// Let "Free up space" delete them from iCloud (once saved and verified, like the rest).
+    pub free_hidden: bool,
     /// Per-account overrides keyed by lowercase Apple ID.
     #[serde(default)]
     pub account_overrides: BTreeMap<String, AccountOverride>,
@@ -113,6 +117,8 @@ impl Default for Config {
             accounts: Vec::new(),
             mirror: None,
             require_second_copy: true,
+            backup_hidden: true,
+            free_hidden: true,
             account_overrides: BTreeMap::new(),
             sync_all_accounts: false,
             keep_days: 30,
@@ -455,6 +461,11 @@ impl Config {
         }
     }
 
+    /// Everything "Free up space" must respect.
+    pub fn release_rules(&self) -> crate::release::Rules {
+        crate::release::Rules { second: self.second_copy_rule(), keep_hidden: !self.free_hidden }
+    }
+
     /// Returns the account destination folder and creates the `<email>` subfolder if `self.dest`
     /// exists. Returns `Ok(None)` if no destination is configured or base is missing
     /// (e.g. an external disk is disconnected).
@@ -483,6 +494,12 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_before_keep_treating_hidden_photos_like_the_rest() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(c.backup_hidden && c.free_hidden && !c.release_rules().keep_hidden);
+    }
 
     #[test]
     fn missing_file_returns_defaults() {

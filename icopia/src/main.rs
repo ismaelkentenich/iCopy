@@ -436,6 +436,7 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             periods: periods.clone(),
             download: !scan_only,
             media_filter: cfg.media_filter,
+            skip_hidden: !cfg.backup_hidden,
             min_free_bytes: cfg.min_free_gb.saturating_mul(1024 * 1024 * 1024),
         };
         let r = engine::run_round_with(
@@ -812,10 +813,10 @@ fn free_with_registry(
         }
     }
     engine::sync_albums(dest, registry, &mut bridge, 0);
-    let second = cfg.second_copy_rule();
+    let rules = cfg.release_rules();
     println!("Re-verifying each file on disk before proposing anything...");
     let plan =
-        release::prepare_with_copies(dest, registry, criteria, engine::now(), &second, &|done, total| {
+        release::prepare_with_copies(dest, registry, criteria, engine::now(), &rules, &|done, total| {
             if done % 100 == 0 || done == total {
                 eprint!("\r  {done}/{total}");
             }
@@ -834,6 +835,9 @@ fn free_with_registry(
         println!("All of them are verified in both copies. Left out, not in the second copy yet: {}", plan.no_second_copy);
     } else if !plan.ready.is_empty() {
         println!("WARNING: after this, the copy on this PC will be the only one you have.");
+    }
+    if plan.kept_hidden > 0 {
+        println!("Hidden photos staying in iCloud, as set in the settings: {}", plan.kept_hidden);
     }
     if plan.atypical > 0 {
         println!(

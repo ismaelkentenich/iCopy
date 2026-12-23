@@ -7,7 +7,7 @@ use icopia::engine::{self, RoundEnd, RoundOptions};
 use icopia::mirror::{self, BadMirror, MirrorEnd};
 use icopia::model::{IcloudAlbum, IcloudAsset, PartKind};
 use icopia::registry::{GalleryQuery, Registry};
-use icopia::release::{self, SecondCopy};
+use icopia::release::{self, Rules, SecondCopy};
 use icopia::source::FakeSource;
 use icopia::{audit, dates, download, layout, recover};
 use std::path::Path;
@@ -58,7 +58,7 @@ impl Env {
         mirror::sync(self.dest.path(), reg, self.mirror.path(), &NO, &|_, _| {}).unwrap()
     }
     fn plan(&self, reg: &Mutex<Registry>, second: &SecondCopy) -> anyhow::Result<release::ReleasePlan> {
-        release::prepare_with_copies(self.dest.path(), reg, &Criteria::KeepDays(30), engine::now(), second, &|_, _| {}, &NO)
+        release::prepare_with_copies(self.dest.path(), reg, &Criteria::KeepDays(30), engine::now(), &Rules { second: second.clone(), keep_hidden: false }, &|_, _| {}, &NO)
     }
     fn required(&self) -> SecondCopy {
         SecondCopy::Required(self.mirror.path().into())
@@ -464,4 +464,28 @@ fn catalog_cannot_point_outside_its_folder() {
     for bad in ["../a.JPG", "/a.JPG", "C:/a.JPG", "2020//a.JPG", ""] {
         assert_eq!(import(bad), 0, "{bad}");
     }
+}
+
+#[test]
+fn hidden_photos_stay_in_icloud_when_the_user_says_so() {
+    let mut e = env();
+    e.assets[1].hidden = true;
+    let reg = e.open();
+    e.round(&reg);
+    let plan = |keep_hidden| {
+        let rules = Rules { second: SecondCopy::Optional, keep_hidden };
+        release::prepare_with_copies(e.dest.path(), &reg, &Criteria::KeepDays(30), engine::now(), &rules, &|_, _| {}, &NO).unwrap()
+    };
+    let ids = |p: &release::ReleasePlan| p.ready.iter().map(|c| c.asset_id.clone()).collect::<Vec<_>>();
+    let all = plan(false);
+    assert_eq!((all.ready.len(), all.kept_hidden), (3, 0));
+    let kept = plan(true);
+    assert!(!ids(&kept).contains(&"B2".to_string()));
+    assert_eq!((kept.ready.len(), kept.kept_hidden, kept.unverified), (2, 1, 0));
+    // What the app announces beforehand is the same.
+    let count = |free_hidden| {
+        let cfg = icopia::config::Config { free_hidden, ..Default::default() };
+        reg.lock().unwrap().release_inventory_for(&cfg).unwrap().len()
+    };
+    assert_eq!((count(true), count(false)), (3, 2));
 }

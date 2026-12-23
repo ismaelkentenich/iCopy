@@ -15,6 +15,10 @@ versioning: [SemVer](https://semver.org/).
 - **Albums and favorites** are saved in `iCopy-catalog.json` next to the photos.
 - **Photos tab (Windows):** everything saved, by month, with thumbnails, search by date, name, or album, and
   filters for favorites and videos. The wizard can show the photos about to be removed before you confirm.
+- **You decide about hidden photos** (Settings → Hidden photos, or `backup_hidden` and `free_hidden` in
+  `config.json`): whether they are copied to this PC, and whether freeing up space may delete them from iCloud.
+  Both are on, as before. Turning the first one off does not delete the hidden photos already saved.
+- **Activity:** "Only problems" shows just warnings and errors, and the log now covers previous days, not only today.
 
 ### Changed
 - **Files carry their capture date** ("modified" and "created"), in the folder and in the second copy, so sorting
@@ -35,6 +39,10 @@ versioning: [SemVer](https://semver.org/).
 ### Fixed
 - **Updating from 0.3.0:** edited photos and RAW+JPEG pairs would have been downloaded again and kept twice, and
   the result of the last iCloud release was lost. A registry written by 0.3.0 is now part of the tests.
+- **The window no longer freezes in Activity.** Everything there is read in the background and only when it has
+  changed; before, a large library was read again every 2 seconds, holding up the window each time.
+- Activity painted normal lines in red or orange when they contained "failed=0" or numbers such as 503.
+- Logs no longer grow forever: 60 days of daily logs are kept, and the iCloud connection log starts over at 2 MB.
 - **Hidden photos** (the iPhone's Hidden album) no longer appear among the rest in the Photos tab. They have their
   own filter, shown only when there are any; when reviewing what will be freed they are counted but covered.
 - **The backup no longer stops silently:** after an unexpected error iCopy says so, records it in the log

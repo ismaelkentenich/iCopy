@@ -416,7 +416,7 @@ pub fn main() {
                 .map(|d| d.join(".icopia").join("registro.db"))
                 .filter(|r| r.exists())
                 .and_then(|r| Registry::open_readonly(&r).ok())
-                .and_then(|r| r.release_inventory_with(cfg.second_copy_rule() != icopia::release::SecondCopy::Optional).ok())
+                .and_then(|r| r.release_inventory_for(&cfg).ok())
                 .unwrap_or_default();
             let now = chrono::Utc::now().timestamp();
             loading_flag.store(false, Ordering::SeqCst);
@@ -847,7 +847,9 @@ pub fn main() {
                         let c = Config::current();
                         i_auto.set_checked(autostart::is_enabled());
                         i_upd_auto.set_checked(c.auto_update);
-                        if c.auto_check && !paused {
+                        // Hidden photos stop being copied right away, also in a round started by hand.
+                        let working = matches!(state.phase, Phase::Listing { .. } | Phase::Copying { .. });
+                        if (c.auto_check || working && !c.backup_hidden) && !paused {
                             restart_after_config_change(&tx, &cancel);
                         }
                     }

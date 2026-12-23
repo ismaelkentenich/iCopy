@@ -72,6 +72,7 @@ pub struct PlanSummary {
     pub atypical: u64,
     /// Left out because the second copy does not have them yet.
     pub no_second_copy: u64,
+    pub kept_hidden: u64,
     /// Everything proposed is verified in two places.
     pub second_copy: bool,
     /// `.icopia\plan_liberar.csv`

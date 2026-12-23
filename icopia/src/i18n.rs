@@ -278,6 +278,15 @@ O arquivo danificado foi guardado em:
         T::DlgConfigIlegible => "O iCopy não consegue ler seus ajustes e vai fechar para não perdê-los.
 
 {e}",
+        T::OcultasTit => "Fotos ocultas",
+        T::OcultasCopiar => "Fazer backup das fotos ocultas",
+        T::OcultasCopiarSub => "Se não, só no iCloud. As já salvas continuam no PC.",
+        T::OcultasLiberar => "Incluí-las ao liberar espaço",
+        T::OcultasLiberarSub => "Se não, nunca são apagadas do iCloud.",
+        T::AsOcultasQuedan => "Fotos ocultas que ficam no iCloud, como você escolheu: {n}",
+        T::LogsSoloProblemas => "Só problemas",
+        T::LogsSinProblemas => "Nenhum problema nos registros recentes.",
+        T::ActividadCargando => "Carregando…",
         T::AuditCounts => "Corretos: {ok} · Não encontrados: {missing} · Com outros problemas: {bad}",
         T::RoundStageSummary => "Inventariados: {listed}\nCópias válidas registradas no período: {valid}\nBaixados: {downloaded}\nValidados agora: {copied}\nFalhos: {failed} · Adiados: {deferred}\nPendentes: {pending}\nPróxima checagem: {next}",
         T::LibTabVerificarOtra => "Conferir outra pasta",
@@ -1045,6 +1054,15 @@ The damaged file was kept at:
 {e}", "iCopy cannot read its settings and will close so they are not lost.
 
 {e}";
+    OcultasTit => "Fotos ocultas", "Hidden photos";
+    OcultasCopiar => "Copiar las fotos ocultas", "Back up hidden photos";
+    OcultasCopiarSub => "Si no, solo en iCloud. Las ya guardadas siguen en el PC.", "If off, only in iCloud. Those already saved stay on the PC.";
+    OcultasLiberar => "Incluirlas al liberar espacio", "Include them when freeing up space";
+    OcultasLiberarSub => "Si no, nunca se borran de iCloud.", "If off, they are never deleted from iCloud.";
+    AsOcultasQuedan => "Fotos ocultas que se quedan en iCloud, como elegiste: {n}", "Hidden photos staying in iCloud, as you chose: {n}";
+    LogsSoloProblemas => "Solo problemas", "Only problems";
+    LogsSinProblemas => "Ningún problema en los registros recientes.", "No problems in the recent logs.";
+    ActividadCargando => "Cargando…", "Loading…";
     AuditCounts => "Correctos: {ok} · No encontrados: {missing} · Con otros problemas: {bad}", "OK: {ok} · Not found: {missing} · Other issues: {bad}";
     VerifyCancel => "Cancelar", "Cancel";
     SummaryLabel => "Resumen", "Summary";

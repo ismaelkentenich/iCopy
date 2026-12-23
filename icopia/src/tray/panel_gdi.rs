@@ -131,6 +131,8 @@ pub enum Hit {
     SetMirrorFolder,
     SetMirrorOff,
     SetRequireSecond,
+    SetBackupHidden,
+    SetFreeHidden,
     SetAutoCheck,
     SetInterval,
     SetAutoSave,
@@ -164,6 +166,7 @@ pub enum Hit {
     LogsExportZip,
     LogsOpenFolder,
     LogsClear,
+    LogsOnlyProblems,
     Scrollbar,
     HelpJumpTab(Tab),
     HelpOpenFolder,
@@ -317,7 +320,7 @@ pub fn hit_at(
         Tab::Accounts => accounts_hit(x, y, accounts_count, has_active, canvas_w, canvas_h),
         Tab::FreeSpace => free_hit(x, y, free, canvas_w, canvas_h),
         Tab::Settings => settings_hit(x, y, settings, canvas_w, canvas_h),
-        Tab::Logs => logs_hit(x, y, canvas_w, canvas_h),
+        Tab::Logs => logs_hit(x, y, logs, canvas_w, canvas_h),
         Tab::Help => help_hit(x, y, canvas_w, canvas_h),
     }
 }
@@ -579,7 +582,7 @@ mod tests {
             let mut expected = vec![
                 Hit::BackupReleaseCard, Hit::BackupFreeKpi, Hit::BackupAccountChip, Hit::BackupModeChip,
                 Hit::BackupDestChip, Hit::BackupSecondCard, Hit::FreeRecover, Hit::SetMirrorFolder, Hit::SetMirrorOff,
-                Hit::SetRequireSecond, Hit::AccountRow(0), Hit::AccountRow(1), Hit::AccountsSyncAll,
+                Hit::SetRequireSecond, Hit::SetBackupHidden, Hit::SetFreeHidden, Hit::AccountRow(0), Hit::AccountRow(1), Hit::AccountsSyncAll,
                 Hit::AccountsOpenDest, Hit::AddAccount, Hit::SignInActive, Hit::LogoutActive, Hit::ChangeDest,
                 Hit::FreeActivePause, Hit::FreeActiveOpen, Hit::FreeQuickOrder, Hit::FreeRestore(0),
                 Hit::FreeOpenIcloud, Hit::FreeOpenWizard, Hit::FreeVerifyAll, Hit::FreeVerifyFolder,
