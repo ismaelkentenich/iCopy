@@ -15,6 +15,13 @@ iCopy (internally `icopia`) is a Windows system tray app and macOS menu bar app 
 verifies every file before marking it good, and automatically resumes where it left off after any
 interruption. Once everything is safe—and only if you explicitly confirm—it can free up space in iCloud.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/social/panel-oscuro.png">
+    <img src="docs/social/panel-claro.png" alt="iCopy on Windows: backup in progress, saved files, second copy, and library by year" width="85%">
+  </picture>
+</p>
+
 ## The problem
 
 With **iCloud Photos + "Optimize iPhone Storage"**, your iPhone only keeps downsized versions; the

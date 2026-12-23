@@ -1,5 +1,5 @@
-//! Renders a single "Copying…" panel with sample data (none real) to a PNG, for the README
-//! social image. Usage:
+//! Renders a single "Copying…" panel with sample data (none real) to a PNG, for
+//! reviewing its states. Usage:
 //! `cargo run --example panel_social -- output.png [scale] [dark|light] [copying|deleting|released]`
 //! (`deleting` and `released` add the "Free up iCloud space" section).
 

@@ -1,6 +1,7 @@
 //! Renders every tab of the main window with sample data (none real), for reviewing the UI
 //! without the tray, and prints how long each one takes to paint. Usage:
-//! `cargo run --example window_demo -- output_dir [scale] [dark|light] [es|en|pt] [width] [height]`
+//! `cargo run --example window_demo -- output_dir [scale] [dark|light] [es|en|pt] [width] [height] [names]`
+//! with names = comma-separated tabs to render (e.g. `backup_copying,photos`); all of them by default.
 
 // Draws with GDI: Windows only.
 #[cfg(windows)]
@@ -68,6 +69,7 @@ mod demo {
         let lang = args.next().and_then(|s| Idioma::desde_codigo(&s)).unwrap_or(Idioma::En);
         let width: i32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(panel_gdi::DEFAULT_WIDTH);
         let height: i32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(panel_gdi::DEFAULT_HEIGHT);
+        let only: Option<Vec<String>> = args.next().map(|s| s.split(',').map(str::to_string).collect());
         std::fs::create_dir_all(&dir).unwrap();
         con_idioma(lang, || {
             let now = 1_000_000;
@@ -135,6 +137,11 @@ mod demo {
                     ..Default::default()
                 }),
                 ..Default::default()
+            };
+            // While copying, the second copy has what is already saved.
+            let mid_round = FreeSpaceView {
+                second: free.second.clone().map(|s| SecondView { files: 18_346, total: 18_346, ..s }),
+                ..free.clone()
             };
             let with_history = FreeSpaceView {
                 recent_deletions: vec![DeleteSession {
@@ -204,7 +211,7 @@ mod demo {
             let set_scrolled = SettingsView { scroll: 10_000, dirty: true, ..settings.clone() };
             #[allow(clippy::type_complexity)]
             let shots: Vec<(&str, Tab, _, &FreeSpaceView, &SettingsView, &LogsView, Option<Hit>)> = vec![
-                ("backup_copying", Tab::Backup, &busy, &free, &settings, &logs, None),
+                ("backup_copying", Tab::Backup, &busy, &mid_round, &no_periods, &logs, None),
                 ("backup_idle", Tab::Backup, &calm, &free, &no_periods, &logs, None),
                 ("backup_releasing", Tab::Backup, &with_release, &releasing, &settings, &logs, None),
                 ("free", Tab::FreeSpace, &calm, &free, &settings, &logs, Some(Hit::FreePresetRow(FreePreset::VideosOnly))),
@@ -230,6 +237,9 @@ mod demo {
             let (w, h) = ((width as f32 * scale).round() as i32, (height as f32 * scale).round() as i32);
             let mut l = Canvas::new(w, h);
             for (name, tab, v, fr, set, lg, hover) in shots {
+                if only.as_ref().is_some_and(|o| !o.iter().any(|n| n == name)) {
+                    continue;
+                }
                 let shown = match name {
                     "photos_scrolled" => PhotosView { scroll: 700, search: "2026".into(), focused: true, ..gallery.clone() },
                     "photos_review" => PhotosView { review: Some(std::sync::Arc::new(vec![String::new(); 426])), ..gallery.clone() },

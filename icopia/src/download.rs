@@ -377,15 +377,17 @@ mod tests {
     /// Tests that look at the global reader counter must not overlap.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn wait_until_no_readers() -> bool {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if active_readers() == 0 {
-                return true;
-            }
+    /// Waits for the condition itself, not a fixed time: a busy machine only makes it slower.
+    fn wait_for_readers(count: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while active_readers() != count && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        active_readers() == 0
+        active_readers() == count
+    }
+
+    fn wait_until_no_readers() -> bool {
+        wait_for_readers(0, Duration::from_secs(3))
     }
 
     /// Spawns a local server that sends HTTP 200 headers + `prefix` bytes, then keeps the
@@ -403,7 +405,8 @@ mod tests {
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.write_all(prefix);
                 let _ = stream.flush();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                // Safety net only: tests set `release`.
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !release.load(Ordering::Relaxed) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -517,10 +520,10 @@ mod tests {
                 )
             }));
         }
-        std::thread::sleep(Duration::from_millis(300));
         assert!(
-            active_readers() > 0,
-            "readers should be active while connections are open"
+            wait_for_readers(12, Duration::from_secs(20)),
+            "every download should be reading its open connection: {}",
+            active_readers()
         );
         cancel.store(true, Ordering::SeqCst);
         for h in handles {
