@@ -137,6 +137,88 @@ impl PhotosView {
     }
 }
 
+impl PhotosView {
+    /// Clickable elements in view.
+    pub(super) fn targets(&self, w: i32, h: i32) -> Vec<(Hit, Area)> {
+        let mut v = Vec::new();
+        if !self.search.is_empty() {
+            v.push((Hit::PhotosClear, clear_rect(self.has_hidden, w)));
+        }
+        v.push((Hit::PhotosSearch, search_rect(self.has_hidden, w)));
+        v.extend(self.filters().iter().enumerate().map(|(i, &(f, _))| (Hit::PhotosFilter(f), filter_rect(i, self.has_hidden, w))));
+        v.extend([false, true].map(|older| (Hit::PhotosJump(older), arrow_rect(older, w))));
+        if self.review.is_some() {
+            v.push((Hit::PhotosShowAll, show_all_rect(w)));
+        }
+        let l = self.layout(w, h);
+        let scroll = self.scroll.clamp(0, l.max_scroll());
+        for s in &l.sections {
+            let first = l.cell_rect(s, s.start).1 - scroll;
+            if first >= h {
+                break;
+            }
+            // Only the rows in view.
+            let row = |y: i32| ((y - first).max(0) / (l.cell + GAP)) as usize * l.cols;
+            for i in (s.start + row(l.top)).min(s.end)..(s.start + row(h) + l.cols).min(s.end) {
+                let (x, y, cw, ch) = l.cell_rect(s, i);
+                let y = y - scroll;
+                if y + ch > l.top && y < h {
+                    v.push((Hit::Photo(i), (x, y, cw, ch)));
+                }
+            }
+        }
+        v
+    }
+
+    /// Photo next to `i` in that direction.
+    pub fn neighbor(&self, i: usize, dx: i32, dy: i32, w: i32, h: i32) -> usize {
+        let last = self.items.len().saturating_sub(1);
+        if dy == 0 {
+            return i.saturating_add_signed(dx as isize).min(last);
+        }
+        let l = self.layout(w, h);
+        let at = l.sections.partition_point(|s| s.start <= i).saturating_sub(1);
+        let Some(s) = l.sections.get(at) else { return i.min(last) };
+        let (row, col, rows) = ((i - s.start) / l.cols, (i - s.start) % l.cols, (s.end - s.start).div_ceil(l.cols));
+        let pick = |s: &Section, row: usize| (s.start + row * l.cols + col).min(s.end - 1);
+        match (dy > 0, row) {
+            (true, r) if r + 1 < rows => pick(s, r + 1),
+            (true, _) => l.sections.get(at + 1).map_or(i, |s| pick(s, 0)),
+            (false, r) if r > 0 => pick(s, r - 1),
+            (false, _) if at > 0 => pick(&l.sections[at - 1], (l.sections[at - 1].end - l.sections[at - 1].start - 1) / l.cols),
+            _ => i,
+        }
+    }
+
+    /// Scroll with which photo `i` is seen whole.
+    pub fn scroll_to(&self, i: usize, w: i32, h: i32) -> i32 {
+        let l = self.layout(w, h);
+        let now = self.scroll.clamp(0, l.max_scroll());
+        let Some(s) = l.sections.iter().find(|s| (s.start..s.end).contains(&i)) else { return now };
+        let (_, y, _, ch) = l.cell_rect(s, i);
+        // The first row brings its month along.
+        let above = if i < s.start + l.cols { MONTH_H } else { GAP };
+        now.min(y - above - l.top).max(y + ch + GAP - h).clamp(0, l.max_scroll())
+    }
+
+    /// What a screen reader says about a photo. A hidden one is not revealed.
+    pub(super) fn describe(&self, i: usize) -> String {
+        let Some(item) = self.items.get(i) else { return String::new() };
+        if item.hidden && self.filter != PhotoFilter::Hidden {
+            return t(T::FotoOculta).into();
+        }
+        let day = item.date.get(8..10).and_then(|d| d.parse::<u32>().ok()).map_or(String::new(), |d| format!("{d}, "));
+        let mut out = format!("{}, {day}{}", item.name, i18n::mes_largo(item.date.get(..7).unwrap_or_default()));
+        for (on, what) in [(item.video, T::AccVideo), (item.favorite, T::AccFavorita)] {
+            if on {
+                out.push_str(", ");
+                out.push_str(t(what));
+            }
+        }
+        out
+    }
+}
+
 impl Layout {
     fn max_scroll(&self) -> i32 {
         (self.height - self.view_h).max(0)

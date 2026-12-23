@@ -1,6 +1,8 @@
 //! Pieces of the tray app that do not depend on the event loop.
 //! Models (state, panel, wizard, hover, icon, threads) are cross-platform; GDI drawing and
 //! Win32 windows exist only on Windows (on macOS the UI uses the menu bar and webview).
+#[cfg(windows)]
+pub mod access;
 pub mod autostart;
 pub mod hover;
 pub mod icon;
@@ -23,3 +25,5 @@ pub mod wizard;
 pub mod wizard_gdi;
 #[cfg(windows)]
 pub mod wizard_window;
+#[cfg(windows)]
+pub mod window_fit;

@@ -95,6 +95,55 @@ pub struct Canvas {
     pub(super) bits: *mut u8,
     pub width: i32,
     pub height: i32,
+    /// Paints nothing: only notes the texts (see `read_texts`).
+    dry: bool,
+}
+
+/// A text of the window and where it goes (physical pixels).
+pub(crate) struct Painted {
+    pub(crate) text: String,
+    pub(crate) rect: (f32, f32, f32, f32),
+    pub(crate) size: i32,
+    pub(crate) bold: bool,
+}
+
+impl Painted {
+    pub(crate) fn center(&self) -> (f32, f32) {
+        let (x, y, w, h) = self.rect;
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    /// Symbols of the icon font.
+    pub(crate) fn is_icon(&self) -> bool {
+        self.text.chars().all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+    }
+}
+
+thread_local! {
+    static PAINTED: std::cell::RefCell<Option<Vec<Painted>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Texts that `paint` leaves visible on a canvas of this size, without drawing: what a screen reader
+/// is told is always what the window says.
+pub(crate) fn read_texts(width: i32, height: i32, paint: impl FnOnce(&mut Canvas)) -> Vec<Painted> {
+    let mut l = Canvas::new(1, 1);
+    (l.dry, l.width, l.height) = (true, width, height);
+    PAINTED.set(Some(Vec::new()));
+    paint(&mut l);
+    PAINTED.take().unwrap_or_default()
+}
+
+/// Notes a text instead of drawing it, when only reading.
+fn note(f: &Font, s: &str, rect: (f32, f32, f32, f32)) -> bool {
+    PAINTED.with_borrow_mut(|p| {
+        let Some(p) = p else { return false };
+        p.push(Painted { text: s.to_string(), rect, size: f.size, bold: f.semibold });
+        true
+    })
+}
+
+fn reading() -> bool {
+    PAINTED.with_borrow(Option::is_some)
 }
 
 impl Canvas {
@@ -124,6 +173,7 @@ impl Canvas {
                 bits: bits as *mut u8,
                 width,
                 height,
+                dry: false,
             }
         }
     }
@@ -165,6 +215,20 @@ impl Canvas {
     /// border whose surface is about to be painted over.
     pub(super) fn box_shape(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, c: Rgb, alpha: f32, hollow: bool) {
         if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        if self.dry {
+            if alpha >= 1.0 && !hollow {
+                // Whatever is under an opaque surface is no longer seen.
+                PAINTED.with_borrow_mut(|p| {
+                    p.iter_mut().for_each(|p| {
+                        p.retain(|t| {
+                            let (cx, cy) = t.center();
+                            !(x..x + w).contains(&cx) || !(y..y + h).contains(&cy)
+                        })
+                    })
+                });
+            }
             return;
         }
         let (width, height) = (self.width, self.height);
@@ -316,6 +380,9 @@ impl Canvas {
 
     /// Mixes `c` into every pixel of a rounded rectangle; `f(x, y)` (pixels from its corner) gives color and opacity.
     pub(super) fn shade(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, f: impl Fn(f32, f32) -> (Rgb, f32)) {
+        if self.dry {
+            return;
+        }
         let (width, height) = (self.width, self.height);
         let r = r.min(w / 2.0).min(h / 2.0);
         let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
@@ -350,6 +417,9 @@ impl Canvas {
     /// Diagonal gradient with faint concentric rings coming from the bottom-right corner. Computing it is
     /// the most expensive part of a frame, so the finished surface is kept and copied.
     pub(super) fn gradient(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, from: Rgb, to: Rgb, scale: f32) {
+        if self.dry {
+            return;
+        }
         let (x, y, w, h) = (x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32);
         if w <= 0 || h <= 0 {
             return;
@@ -446,6 +516,9 @@ impl Canvas {
 
     /// Saves the pixels of an area `(x0, y0, x1, y1)` into `saved`, or puts them back.
     pub(super) fn copy_area(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32), saved: &mut Vec<u8>, save: bool) {
+        if self.dry {
+            return;
+        }
         let (x0, x1, width) = (x0.clamp(0, self.width), x1.clamp(0, self.width), self.width);
         let (y0, y1) = (y0.clamp(0, self.height), y1.clamp(0, self.height));
         let len = ((x1 - x0).max(0) * 4) as usize;
@@ -469,6 +542,9 @@ impl Canvas {
 
     /// Unpremultiplied RGBA image.
     pub(crate) fn image(&mut self, rgba: &[u8], n: i32, x: i32, y: i32) {
+        if self.dry {
+            return;
+        }
         let width = self.width;
         let px = self.pixels_mut();
         for j in 0..n {
@@ -488,6 +564,9 @@ impl Canvas {
 impl Canvas {
     /// Opaque BGRA square of `n` pixels with rounded corners, clipped to the canvas.
     pub(super) fn thumb(&mut self, bgra: &[u8], n: i32, (x, y): (i32, i32), r: f32) {
+        if self.dry {
+            return;
+        }
         let (width, height) = (self.width, self.height);
         let px = self.pixels_mut();
         let corner = r.ceil() as i32;
@@ -621,6 +700,16 @@ pub(crate) fn text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f
     if s.is_empty() {
         return; // DrawTextW with a dangling empty string pointer fails
     }
+    if reading() {
+        let w = text_width(dc, f, s).min(r.2);
+        let x = r.0 + match al {
+            Align::Left => 0.0,
+            Align::Center => (r.2 - w) / 2.0,
+            Align::Right => r.2 - w,
+        };
+        note(f, s, (x, r.1, w, r.3));
+        return;
+    }
     let w: Vec<u16> = s.encode_utf16().collect();
     let mut rc = RECT {
         left: r.0.round() as i32,
@@ -682,7 +771,7 @@ pub(crate) fn text_width(dc: gdi::HDC, f: &Font, s: &str) -> f32 {
 
 /// Multi-line text (word-wrapped), aligned top-left.
 pub(crate) fn wrapped_text(dc: gdi::HDC, f: &Font, s: &str, c: Rgb, r: (f32, f32, f32, f32)) {
-    if s.is_empty() {
+    if s.is_empty() || note(f, s, r) {
         return;
     }
     let w: Vec<u16> = s.encode_utf16().collect();

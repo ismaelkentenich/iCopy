@@ -149,7 +149,11 @@ mod demo {
                 other => panic!("unknown step: {other}"),
             }
             assert!(Step::ALL.contains(&a.step));
-            let (w, h) = wizard_gdi::size(scale);
+            // Optional size of the window: WIZARD_SIZE=860x700
+            if let Some((w, h)) = std::env::var("WIZARD_SIZE").ok().and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))) {
+                a.size = (w, h);
+            }
+            let (w, h) = wizard_gdi::size(&a, scale);
             let mut l = Canvas::new(w, h);
             wizard_gdi::paint(&mut l, &a, dark, scale, t, now);
             let px = l.pixels();

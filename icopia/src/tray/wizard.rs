@@ -8,11 +8,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Window client area size at 96 dpi.
+/// Size the content was designed for; in a smaller window it is drawn smaller.
 pub const WIDTH: i32 = 620;
 pub const HEIGHT: i32 = 700;
+const MAX_WIDTH: i32 = 860;
 pub const M: i32 = 28;
 pub const CONTENT_Y: i32 = 114;
-pub const FOOTER_Y: i32 = HEIGHT - 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -244,6 +245,8 @@ impl HoldButton {
 }
 
 pub struct Wizard {
+    /// Size of the window (96 dpi pixels).
+    pub size: (i32, i32),
     pub step: Step,
     pub mode: Mode,
     pub media: ReleaseMedia,
@@ -281,6 +284,7 @@ impl Wizard {
     pub fn new(inventory: Vec<InventoryRow>, now: i64) -> Wizard {
         let years = criteria::by_years(&inventory, now);
         let mut a = Wizard {
+            size: (WIDTH, HEIGHT),
             step: Step::Choose,
             mode: Mode::Days,
             media: ReleaseMedia::All,
@@ -325,7 +329,9 @@ impl Wizard {
             self.target_largest_first,
             std::mem::take(&mut self.chosen_months),
         );
+        let size = self.size;
         *self = Wizard::new(inventory, now);
+        self.size = size;
         self.mode = mode;
         self.media = media;
         self.period_action = period_action;
@@ -444,6 +450,29 @@ impl Wizard {
 
     // ---- Layout (96 dpi) ----
 
+    /// The content is a centered column that widens with the window up to `MAX_WIDTH`.
+    fn column(&self) -> i32 {
+        self.size.0.clamp(WIDTH, MAX_WIDTH)
+    }
+
+    pub fn left(&self) -> i32 {
+        (self.size.0 - self.column()).max(0) / 2 + M
+    }
+
+    fn right(&self) -> i32 {
+        self.left() + self.inner()
+    }
+
+    /// Width of the column without its margins.
+    pub fn inner(&self) -> i32 {
+        self.column() - 2 * M
+    }
+
+    /// The footer stays at the bottom of the window.
+    fn footer_y(&self) -> i32 {
+        self.size.1.max(HEIGHT) - 64
+    }
+
     /// Completed step circle under `(x, y)` in the top step header (`y` around `64`), if navigable back.
     pub fn step_nav_at(&self, x: f64, y: f64) -> Option<Step> {
         if !(56.0..=92.0).contains(&y) || matches!(self.step, Step::Choose | Step::Running | Step::Result) {
@@ -452,11 +481,11 @@ impl Wizard {
         if self.step == Step::Review && self.review == ReviewState::InProgress {
             return None;
         }
-        let usable = (WIDTH - 2 * M) as f64;
+        let usable = self.inner() as f64;
         let seg = usable / Step::ALL.len() as f64;
         for (i, &st) in Step::ALL.iter().enumerate() {
             if st < self.step {
-                let x0 = M as f64 + i as f64 * seg;
+                let x0 = self.left() as f64 + i as f64 * seg;
                 if x >= x0 && x < x0 + seg {
                     return Some(st);
                 }
@@ -493,24 +522,24 @@ impl Wizard {
             ReleaseMedia::Photos => 2,
         };
         let (w, gap) = (66, 3);
-        let x0 = WIDTH - M - (3 * w + 2 * gap);
+        let x0 = self.right() - (3 * w + 2 * gap);
         Rect::new(x0 + i * (w + gap), 118, w, 26)
     }
 
     pub fn days_mode_rect(&self) -> Rect {
         if self.mode == Mode::Days {
-            Rect::new(M, 160, WIDTH - 2 * M, 38)
+            Rect::new(self.left(), 160, self.inner(), 38)
         } else {
-            Rect::new(M, 158, WIDTH - 2 * M, 42)
+            Rect::new(self.left(), 158, self.inner(), 42)
         }
     }
 
     pub fn year_rect(&self, i: usize) -> Rect {
         let cols = self.year_columns();
-        let width = WIDTH - 2 * M - 22;
+        let width = self.inner() - 22;
         let w = (width - 8 * (cols - 1)) / cols;
         let (r, c) = (i as i32 / cols, i as i32 % cols);
-        Rect::new(M + 22 + c * (w + 8), 316 + r * 36, w, 33)
+        Rect::new(self.left() + 22 + c * (w + 8), 316 + r * 36, w, 33)
     }
 
     pub fn year_check_rect(&self, i: usize) -> Rect {
@@ -526,67 +555,69 @@ impl Wizard {
     pub fn month_rect(&self, month: u8) -> Rect {
         let idx = (month.saturating_sub(1)) as i32;
         let cols = 4;
-        let width = WIDTH - 2 * M - 22;
+        let width = self.inner() - 22;
         let w = (width - 8 * (cols - 1)) / cols;
         let (r, c) = (idx / cols, idx % cols);
-        Rect::new(M + 22 + c * (w + 8), 350 + r * 46, w, 40)
+        Rect::new(self.left() + 22 + c * (w + 8), 350 + r * 46, w, 40)
     }
 
     pub fn preset_rect(&self, i: usize) -> Rect {
         let w = 80;
-        Rect::new(M + 22 + i as i32 * (w + 8), 204, w, 28)
+        Rect::new(self.left() + 22 + i as i32 * (w + 8), 204, w, 28)
     }
 
     pub fn target_mode_rect(&self) -> Rect {
         if self.mode == Mode::Target {
-            Rect::new(M, 214, WIDTH - 2 * M - 168, 38)
+            Rect::new(self.left(), 214, self.inner() - 168, 38)
         } else {
             let y = if self.mode == Mode::Days { 250 } else { 212 };
-            Rect::new(M, y, WIDTH - 2 * M, 42)
+            Rect::new(self.left(), y, self.inner(), 42)
         }
     }
 
     pub fn target_order_rect(&self, largest: bool) -> Rect {
-        let x = if largest { WIDTH - M - 78 } else { WIDTH - M - 160 };
+        let x = if largest { self.right() - 78 } else { self.right() - 160 };
         Rect::new(x, 218, 78, 26)
     }
 
     pub fn target_preset_rect(&self, i: usize) -> Rect {
         let w = 88;
-        Rect::new(M + 22 + i as i32 * (w + 8), 258, w, 28)
+        Rect::new(self.left() + 22 + i as i32 * (w + 8), 258, w, 28)
     }
 
     /// Footer buttons: (secondary, primary).
     pub fn footer_rect(&self, c: Control) -> Rect {
-        let (w, h, y) = (132, 34, FOOTER_Y + 15);
+        let (w, h, y) = (132, 34, self.footer_y() + 15);
         match c {
-            Control::Primary => Rect::new(WIDTH - M - w, y, w, h),
-            _ => Rect::new(WIDTH - M - 2 * w - 8, y, w, h),
+            Control::Primary => Rect::new(self.right() - w, y, w, h),
+            _ => Rect::new(self.right() - 2 * w - 8, y, w, h),
         }
     }
 
     /// "By years and months": positioned cleanly below `DaysMode` and `TargetMode`.
     pub fn years_mode_rect(&self) -> Rect {
         match self.mode {
-            Mode::Days | Mode::Target => Rect::new(M, 304, WIDTH - 2 * M, 42),
-            Mode::Years => Rect::new(M, 268, WIDTH - 2 * M - 296, 26),
+            Mode::Days | Mode::Target => Rect::new(self.left(), 304, self.inner(), 42),
+            Mode::Years => Rect::new(self.left(), 268, self.inner() - 296, 26),
         }
     }
 
     pub fn select_all_periods_rect(&self) -> Rect {
-        Rect::new(WIDTH - M - 290, 268, 62, 26)
+        Rect::new(self.right() - 290, 268, 62, 26)
     }
 
     pub fn clear_periods_rect(&self) -> Rect {
-        Rect::new(WIDTH - M - 224, 268, 66, 26)
+        Rect::new(self.right() - 224, 268, 66, 26)
     }
 
     pub fn period_action_rect(&self, keep: bool) -> Rect {
-        let x = if keep { WIDTH - M - 74 } else { WIDTH - M - 152 };
+        let x = if keep { self.right() - 74 } else { self.right() - 152 };
         Rect::new(x, 268, 74, 26)
     }
 
-    pub const HOLD_RECT: Rect = Rect::new(M, 394, WIDTH - 2 * M, 58);
+    pub fn hold_rect(&self) -> Rect {
+        Rect::new(self.left(), 394, self.inner(), 58)
+    }
 
     /// Visible controls for the current step, in tab order, with their rectangles.
     pub fn controls(&self) -> Vec<(Control, Rect)> {
@@ -610,8 +641,8 @@ impl Wizard {
                 v.push((Control::YearsMode, self.years_mode_rect()));
                 if self.mode == Mode::Years {
                     if let Some(y) = self.expanded_year {
-                        v.push((Control::BackToYears, Rect::new(M + 22, 316, 116, 28)));
-                        v.push((Control::ToggleWholeYear(y), Rect::new(WIDTH - M - 120, 316, 120, 28)));
+                        v.push((Control::BackToYears, Rect::new(self.left() + 22, 316, 116, 28)));
+                        v.push((Control::ToggleWholeYear(y), Rect::new(self.right() - 120, 316, 120, 28)));
                         for m in 1..=12u8 {
                             v.push((Control::Month(y, m), self.month_rect(m)));
                         }
@@ -633,28 +664,28 @@ impl Wizard {
             Step::Review => {
                 if let ReviewState::Ready(r) = &self.review {
                     if r.list.is_some() && r.items > 0 {
-                        v.push((Control::ViewPhotos, Rect::new(M, 572, 152, 34)));
-                        v.push((Control::ViewList, Rect::new(M + 162, 572, 152, 34)));
-                        v.push((Control::OpenFolder, Rect::new(M + 324, 572, 152, 34)));
+                        v.push((Control::ViewPhotos, Rect::new(self.left(), 572, 152, 34)));
+                        v.push((Control::ViewList, Rect::new(self.left() + 162, 572, 152, 34)));
+                        v.push((Control::OpenFolder, Rect::new(self.left() + 324, 572, 152, 34)));
                     }
                 }
             }
             Step::Confirm => {
-                v.push((Control::Understood, Rect::new(M, 322, WIDTH - 2 * M, 54)));
-                v.push((Control::Hold, Self::HOLD_RECT));
+                v.push((Control::Understood, Rect::new(self.left(), 322, self.inner(), 54)));
+                v.push((Control::Hold, self.hold_rect()));
             }
             Step::Running => {
-                v.push((Control::HideToTray, Rect::new(M, FOOTER_Y + 15, 184, 34)));
+                v.push((Control::HideToTray, Rect::new(self.left(), self.footer_y() + 15, 184, 34)));
             }
             Step::Result => {
                 if self.result.as_ref().is_some_and(|r| r.csv.is_some()) {
-                    v.push((Control::ViewDeleted, Rect::new(M, 334, 172, 34)));
+                    v.push((Control::ViewDeleted, Rect::new(self.left(), 334, 172, 34)));
                 }
                 if self.result.as_ref().is_some_and(|r| r.deleted > 0) {
-                    v.push((Control::OpenIcloudPhotos, Rect::new(M + 182, 334, 172, 34)));
+                    v.push((Control::OpenIcloudPhotos, Rect::new(self.left() + 182, 334, 172, 34)));
                 }
                 if self.result.as_ref().is_some_and(|r| r.deleted > 0) && !matches!(self.restore, RestoreState::Done { .. }) {
-                    v.push((Control::Restore, Rect::new(M + 364, 334, 200, 34)));
+                    v.push((Control::Restore, Rect::new(self.left() + 364, 334, 200, 34)));
                 }
             }
         }
@@ -1269,13 +1300,14 @@ mod tests {
         }
         let mut a = Wizard::new(inv, NOW);
         a.activate(Control::YearsMode);
-        for step in Step::ALL {
+        for (size, step) in [(WIDTH, HEIGHT), (740, 700), (1366, 681), (2560, 1400)].into_iter().flat_map(|s| Step::ALL.map(|p| (s, p))) {
+            a.size = size;
             a.step = step;
             a.review = ReviewState::Ready(PlanSummary { items: 1, list: Some("x".into()), ..Default::default() });
             a.result = Some(FinalSummary { deleted: 1, csv: Some("y".into()), ..Default::default() });
             let cs = a.controls();
             for (i, (c, r)) in cs.iter().enumerate() {
-                assert!(r.x >= M && r.x + r.w <= WIDTH - M + 1 && r.y >= CONTENT_Y && r.y + r.h <= HEIGHT, "{step:?} {c:?} {r:?}");
+                assert!(r.x >= M && r.x + r.w <= size.0 - M + 1 && r.y >= CONTENT_Y && r.y + r.h <= size.1.max(HEIGHT), "{size:?} {step:?} {c:?} {r:?}");
                 for (c2, r2) in &cs[i + 1..] {
                     let overlaps = r.x < r2.x + r2.w && r2.x < r.x + r.w && r.y < r2.y + r2.h && r2.y < r.y + r.h;
                     assert!(!overlaps, "{step:?}: {c:?} and {c2:?}");

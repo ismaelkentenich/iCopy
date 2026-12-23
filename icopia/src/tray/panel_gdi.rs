@@ -15,6 +15,7 @@ mod free;
 mod help;
 mod home;
 mod logs;
+pub mod nav;
 pub mod photos;
 mod settings;
 mod widgets;

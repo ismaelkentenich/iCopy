@@ -741,11 +741,20 @@ pub fn main() {
                     p.toggle(center_of(&rect), &state);
                 }
             }
-            Event::WindowEvent {
-                window_id, event, ..
-            } if panel.as_ref().is_some_and(|p| p.id() == window_id) => {
+            // The second kind: a screen reader asked for something.
+            ev @ (Event::WindowEvent { .. } | Event::RedrawRequested(_))
+                if panel.as_ref().is_some_and(|p| match &ev {
+                    Event::WindowEvent { window_id, .. } => p.id() == *window_id,
+                    Event::RedrawRequested(id) => p.id() == *id && p.asked(),
+                    _ => false,
+                }) =>
+            {
                 let p = panel.as_mut().expect("panel");
-                match p.event(&event, &state) {
+                let action = match &ev {
+                    Event::WindowEvent { event, .. } => p.event(event, &state),
+                    _ => p.answer(&state),
+                };
+                match action {
                     Some(Action::Primary(PrimaryAction::Pause)) => {
                         paused = true;
                         i_pause.set_text(t(T::MenuReanudar));
@@ -948,8 +957,8 @@ pub fn main() {
                     None => {}
                 }
                 if matches!(
-                    event,
-                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                    ev,
+                    Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. }
                 ) {
                     p.refresh(&state);
                 }
@@ -965,6 +974,10 @@ pub fn main() {
             }
             Event::RedrawRequested(id) if wizard.as_ref().is_some_and(|a| a.id() == id) => {
                 if let Some(a) = wizard.as_mut() {
+                    if let Some(act) = a.answer() {
+                        show_plan_photos(&act, panel.as_mut(), &state);
+                        handle_wizard(act, a);
+                    }
                     a.refresh();
                 }
             }

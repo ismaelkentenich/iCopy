@@ -1,13 +1,15 @@
 //! "Free up iCloud space" wizard window: standard (with title bar), centered,
-//! light or dark theme, mouse and keyboard support. Work runs on the engine thread.
+//! light or dark theme, mouse and keyboard support, adapts to its size. Work runs on the engine thread.
 use crate::i18n::{t, T};
+use crate::tray::access::{id_of, Access, Ask};
 use crate::tray::panel_gdi::{self, Canvas};
 use crate::tray::panel_window::bring_to_front;
 use crate::tray::taskbar_progress::{self, TaskbarState};
 use crate::tray::wizard::{Action, Control, ReviewState, Step, Wizard, HEIGHT, WIDTH};
+use crate::tray::window_fit;
 use crate::tray::wizard_gdi;
 use std::time::{Duration, Instant};
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalSize, PhysicalSize};
 use tao::event::{ElementState, MouseButton, WindowEvent};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::keyboard::KeyCode;
@@ -17,11 +19,15 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi as gdi;
 
 pub struct WizardWindow {
+    /// Before the window, so that it is closed first.
+    access: Access,
     window: Window,
     canvas: Option<Canvas>,
     scale: f32,
     dark: bool,
     pub model: Wizard,
+    /// Already placed on the screen once: from then on it keeps the size chosen by the user.
+    placed: bool,
     t0: Instant,
     cursor: (f64, f64),
     shift: bool,
@@ -58,14 +64,12 @@ impl WizardWindow {
     pub fn new<E>(target: &EventLoopWindowTarget<E>, model: Wizard) -> WizardWindow {
         let window = WindowBuilder::new()
             .with_title(t(T::AsVentana))
-            .with_resizable(false)
-            .with_maximizable(false)
-            .with_visible(false)
+                        .with_visible(false)
             .with_inner_size(LogicalSize::new(WIDTH as f64, HEIGHT as f64))
             .build(target)
             .expect("wizard window");
         set_icons(hwnd(&window));
-        WizardWindow { window, canvas: None, scale: 1.0, dark: false, model, t0: Instant::now(), cursor: (-1.0, -1.0), shift: false, hold_key: None }
+        WizardWindow { access: Access::new(window.hwnd()), window, canvas: None, scale: 1.0, dark: false, model, placed: false, t0: Instant::now(), cursor: (-1.0, -1.0), shift: false, hold_key: None }
     }
 
     pub fn id(&self) -> WindowId {
@@ -91,39 +95,33 @@ impl WizardWindow {
         }
     }
 
-    /// Shows the window centered on the monitor where the mouse is, with focus.
+    /// Shows the window with focus, centered on the monitor where the mouse is and inside its usable area.
     pub fn show(&mut self) {
         self.apply_theme();
         self.update_title();
         unsafe {
-            use windows_sys::Win32::Foundation::{POINT, RECT};
-            use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
             use windows_sys::Win32::UI::WindowsAndMessaging as wm;
             let v = hwnd(&self.window);
-            if !self.is_visible() {
-                let mut p = POINT { x: 0, y: 0 };
-                wm::GetCursorPos(&mut p);
-                let monitor = gdi::MonitorFromPoint(p, gdi::MONITOR_DEFAULTTOPRIMARY);
-                let mut info: gdi::MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
-                gdi::GetMonitorInfoW(monitor, &mut info);
-                let (mut dx, mut dy) = (96u32, 96u32);
-                GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let scale = dx as f32 / 96.0;
-                let mut r = RECT { left: 0, top: 0, right: (WIDTH as f32 * scale).round() as i32, bottom: (HEIGHT as f32 * scale).round() as i32 };
-                let style = wm::GetWindowLongW(v, wm::GWL_STYLE) as u32;
-                let ex_style = wm::GetWindowLongW(v, wm::GWL_EXSTYLE) as u32;
-                AdjustWindowRectExForDpi(&mut r, style, 0, ex_style, dx);
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                let tr = info.rcWork;
-                let x = tr.left + (tr.right - tr.left - w) / 2;
-                let y = tr.top + (tr.bottom - tr.top - h) / 2;
-                wm::SetWindowPos(v, std::ptr::null_mut(), x, y, w, h, wm::SWP_NOZORDER);
+            if !self.is_visible() && wm::IsZoomed(v) == 0 && wm::IsIconic(v) == 0 {
+                self.update_min_size();
+                window_fit::place(v, if self.placed { self.inner_size() } else { (WIDTH, HEIGHT) });
+                self.placed = true;
             }
-            wm::ShowWindow(v, wm::SW_SHOWNORMAL);
+            wm::ShowWindow(v, if wm::IsIconic(v) != 0 { wm::SW_RESTORE } else { wm::SW_SHOW });
             bring_to_front(v);
         }
         self.refresh();
+    }
+
+    /// Inside of the window in 96 dpi pixels.
+    fn inner_size(&self) -> (i32, i32) {
+        let (s, scale) = (self.window.inner_size(), window_fit::screen_scale(hwnd(&self.window)));
+        ((s.width as f32 / scale).round() as i32, (s.height as f32 / scale).round() as i32)
+    }
+
+    fn update_min_size(&self) {
+        let (w, h) = window_fit::min_size(window_fit::screen_scale(hwnd(&self.window)), (WIDTH, HEIGHT));
+        self.window.set_min_inner_size(Some(PhysicalSize::new(w, h)));
     }
 
     pub fn hide(&mut self) {
@@ -169,17 +167,23 @@ impl WizardWindow {
         let (w, h) = unsafe {
             let mut r = std::mem::zeroed();
             windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(v, &mut r);
-            self.scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(v).max(96) as f32 / 96.0;
             (r.right, r.bottom)
         };
         if w <= 0 || h <= 0 {
             return;
         }
+        self.scale = window_fit::content_scale(window_fit::screen_scale(v), (w, h), (WIDTH, HEIGHT));
+        self.model.size = ((w as f32 / self.scale).round() as i32, (h as f32 / self.scale).round() as i32);
         if self.canvas.as_ref().is_none_or(|l| l.width != w || l.height != h) {
             self.canvas = Some(Canvas::new(w, h));
         }
         let l = self.canvas.as_mut().expect("canvas");
         wizard_gdi::paint(l, &self.model, self.dark, self.scale, self.t0.elapsed().as_secs_f64(), chrono::Utc::now().timestamp());
+        if self.access.active() {
+            let items = wizard_gdi::items(&self.model, self.scale, chrono::Utc::now().timestamp());
+            let title = format!("{} — {}", t(T::AsVentana), self.model.step.name());
+            self.access.update(&title, &items, self.model.focus.map(|c| id_of(format!("{c:?}"))), self.scale);
+        }
         // Update Windows taskbar button progress overlay.
         match self.model.step {
             Step::Review if self.model.review == ReviewState::InProgress => {
@@ -223,15 +227,29 @@ impl WizardWindow {
         r
     }
 
+    /// Does what a screen reader asked for, if anything. It cannot press the button that frees up space:
+    /// that one is always held down by a person.
+    pub fn answer(&mut self) -> Option<Action> {
+        let (id, ask) = self.access.next()?;
+        let c = self.model.controls().into_iter().map(|(c, _)| c).find(|c| id_of(format!("{c:?}")) == id)?;
+        if !self.model.enabled(c) {
+            return None;
+        }
+        self.model.focus = Some(c);
+        (ask == Ask::Press && c != Control::Hold).then(|| self.activate(c))?
+    }
+
     /// Handles a window event. Returns what to request from the tray.
     pub fn event(&mut self, e: &WindowEvent) -> Option<Action> {
         let action = match e {
             WindowEvent::CloseRequested => Some(Action::Close),
             WindowEvent::ScaleFactorChanged { .. } => {
                 set_icons(hwnd(&self.window));
+                self.update_min_size();
                 None
             }
-            WindowEvent::Focused(false) => {
+            // Nor does the hold go on if what is being pressed moves.
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
                 self.model.release_hold();
                 self.hold_key = None;
                 None

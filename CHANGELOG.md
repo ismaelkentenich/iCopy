@@ -19,6 +19,12 @@ versioning: [SemVer](https://semver.org/).
   `config.json`): whether they are copied to this PC, and whether freeing up space may delete them from iCloud.
   Both are on, as before. Turning the first one off does not delete the hidden photos already saved.
 - **Activity:** "Only problems" shows just warnings and errors, and the log now covers previous days, not only today.
+- **Keyboard and screen readers (Windows):** the whole window and the free-up wizard can be used without a mouse,
+  with a visible outline on the focused item, and tell Narrator, NVDA, and similar programs what each item is, its
+  state, and its value. Freeing up space still requires holding the confirmation button (hold Space): a screen
+  reader cannot press it with a single command.
+- **Windows that fit your screen (Windows):** the main window and the free-up wizard open inside the visible area
+  of the screen, and both can be resized and maximized. In a small window, everything shrinks instead of being cut.
 
 ### Changed
 - **Files carry their capture date** ("modified" and "created"), in the folder and in the second copy, so sorting
@@ -37,6 +43,8 @@ versioning: [SemVer](https://semver.org/).
   update signatures). CI now checks them on every change and every week, and Dependabot proposes updates.
 
 ### Fixed
+- **The free-up wizard was cut off on small screens** (such as 1366×768), hiding part of its bottom buttons.
+- **The Windows app could freeze for good** if another window took the focus at the very moment a key was pressed.
 - **Updating from 0.3.0:** edited photos and RAW+JPEG pairs would have been downloaded again and kept twice, and
   the result of the last iCloud release was lost. A registry written by 0.3.0 is now part of the tests.
 - **The window no longer freezes in Activity.** Everything there is read in the background and only when it has

@@ -3,10 +3,11 @@
 use crate::criteria::{self, Selection, DAY_PRESETS, TARGET_GB_PRESETS};
 use crate::i18n::{decimal1, idioma, mes_anio, miles, t, tf, Idioma, T};
 use crate::tray::panel::{bytes_dec, release_view, ReleaseTone, ReleaseView};
-use crate::tray::panel_gdi::{text, text_width, wrapped_text, Align, Canvas, Font, Palette, Rgb, DARK, LIGHT};
+use crate::tray::access::{id_of, phrase, Item, Kind};
+use accesskit::Toggled;
+use crate::tray::panel_gdi::{read_texts, Painted, text, text_width, wrapped_text, Align, Canvas, Font, Palette, Rgb, DARK, LIGHT};
 use crate::tray::wizard::{
     preset_text, Control, HoldButton, Mode, PeriodAction, Rect, RestoreState, ReviewState, Step, Wizard, CONTENT_Y,
-    M, WIDTH,
 };
 
 /// Glyphs from "Segoe MDL2 Assets".
@@ -46,8 +47,8 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
         icon: Font::family(e(14), false, "Segoe MDL2 Assets"),
         icon_sm: Font::family(e(11), false, "Segoe MDL2 Assets"),
     };
-    let usable_w = (WIDTH - 2 * M) as f32 * scale;
-    let x0 = e(M);
+    let usable_w = a.inner() as f32 * scale;
+    let x0 = e(a.left());
 
     // Background and header divider under steps.
     l.box_fill(0.0, 0.0, w, h, 0.0, p.bg, 1.0);
@@ -274,7 +275,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 l.box_fill(x0 + 1.5, e(330), e(4), e(38), e(2), p.green, 1.0);
             }
 
-            let r = Wizard::HOLD_RECT;
+            let r = a.hold_rect();
             let active = a.enabled(Control::Hold);
             let (x, y, ww, hh) = er(r);
             if active {
@@ -555,7 +556,9 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
                 text(dc, &f.h, &y.to_string(), p.text, (x0 + e(144), e(316), usable_w - e(272), e(28)), Align::Center);
             }
             if a.mode == Mode::Years && a.years.is_empty() || a.inventory.is_empty() {
-                wrapped_text(dc, &f.norm, t(T::AsSinInventario), p.secondary, (x0 + e(22), e(320), usable_w - e(28), e(44)));
+                // Inside the open card, or else below the three of them.
+                let y = if a.mode == Mode::Years { 320 } else { 362 };
+                wrapped_text(dc, &f.norm, t(T::AsSinInventario), p.secondary, (x0 + e(22), e(y), usable_w - e(28), e(44)));
             }
 
             // Bottom preview summary card.
@@ -705,7 +708,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             } else {
                 wrapped_text(dc, &f.norm, t(T::AsEntiendo), p.text, (understood.0, e(331), understood.1, e(40)));
             }
-            let r = Wizard::HOLD_RECT;
+            let r = a.hold_rect();
             let active = a.enabled(Control::Hold);
             let color = if active { [255, 255, 255] } else { p.secondary };
             let hold_lbl = if a.hold.is_pressed() {
@@ -939,6 +942,72 @@ enum Tone {
 }
 
 /// Summary rows for the review step: `(icon, text, tone)`.
+/// Contents of the wizard for screen readers: its controls, with what is painted on them, and the other texts.
+pub fn items(a: &Wizard, scale: f32, now_unix: i64) -> Vec<Item> {
+    let (w, h) = size(a, scale);
+    let un = |v: f32| v / scale;
+    let texts: Vec<_> = read_texts(w, h, |l| paint(l, a, false, scale, 0.0, now_unix)).into_iter().filter(|p| !p.is_icon()).collect();
+    let owner = |p: &Painted| a.control_at(un(p.center().0) as f64, un(p.center().1) as f64);
+    let area = |r: (f32, f32, f32, f32)| (un(r.0).round() as i32, un(r.1).round() as i32, un(r.2).round() as i32, un(r.3).round() as i32);
+    let mut all: Vec<Item> = a
+        .controls()
+        .into_iter()
+        .map(|(c, r)| {
+            let own = phrase(texts.iter().filter(|p| owner(p) == Some(c)).map(|p| p.text.as_str()));
+            let name = a.name(c);
+            let some_of = |n: usize| if n == 0 { Toggled::False } else if n == 12 { Toggled::True } else { Toggled::Mixed };
+            let (kind, on) = match c {
+                Control::DaysMode => (Kind::Radio, Some((a.mode == Mode::Days).into())),
+                Control::TargetMode => (Kind::Radio, Some((a.mode == Mode::Target).into())),
+                Control::YearsMode => (Kind::Radio, Some((a.mode == Mode::Years).into())),
+                Control::Preset(i) => (Kind::Radio, Some((a.preset == i).into())),
+                Control::TargetPreset(i) => (Kind::Radio, Some((a.target_custom_gb.is_none() && a.target_preset == i).into())),
+                Control::TargetOrderOldest => (Kind::Radio, Some((!a.target_largest_first).into())),
+                Control::TargetOrderLargest => (Kind::Radio, Some(a.target_largest_first.into())),
+                Control::PeriodActionDelete => (Kind::Radio, Some((a.period_action == PeriodAction::Delete).into())),
+                Control::PeriodActionKeep => (Kind::Radio, Some((a.period_action == PeriodAction::Keep).into())),
+                Control::MediaFilter(m) => (Kind::Radio, Some((a.media == m).into())),
+                Control::Year(y) => (Kind::Check, Some(some_of(a.selected_months_in_year(y)))),
+                Control::Month(y, m) => (Kind::Check, Some(a.chosen_months.contains(&(y, m)).into())),
+                Control::Understood => (Kind::Check, Some(a.understood.into())),
+                _ => (Kind::Button, None),
+            };
+            Item {
+                id: id_of(format!("{c:?}")),
+                kind,
+                on,
+                name: match c {
+                    Control::ExpandYear(y) => tf(T::AccVerMeses, &[("y", &y)]),
+                    _ if own.contains(&name) => own,
+                    _ if name.contains(&own) => name,
+                    _ => phrase([name.as_str(), own.as_str()]),
+                },
+                hint: (c == Control::Hold).then(|| t(T::AccMantener).into()),
+                disabled: !a.enabled(c),
+                press: c != Control::Hold,
+                rect: (r.x, r.y, r.w, r.h),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let big = (15.0 * scale).round() as i32;
+    all.extend(texts.iter().filter(|p| owner(p).is_none() && p.text.chars().any(char::is_alphabetic)).map(|p| {
+        let r = area(p.rect);
+        let heading = p.bold && p.size >= big;
+        Item {
+            id: id_of((r.0, r.1)),
+            kind: if heading { Kind::Heading } else { Kind::Label },
+            name: p.text.clone(),
+            // What the wizard is doing and how it ended; not the figures that keep changing.
+            live: heading && !p.text.starts_with(|c: char| c.is_ascii_digit()),
+            rect: r,
+            ..Default::default()
+        }
+    }));
+    all.sort_by_key(|i| (i.rect.1, i.rect.0));
+    all
+}
+
 fn plan_rows(a: &Wizard) -> Vec<(Option<&'static str>, String, Tone)> {
     let ReviewState::Ready(r) = &a.review else { return vec![] };
     let mut v = Vec::new();
@@ -1087,6 +1156,29 @@ fn checkbox_colored(l: &mut Canvas, p: &Palette, x: f32, y: f32, side: f32, chec
 }
 
 /// Canvas size in pixels for a given scale.
-pub fn size(scale: f32) -> (i32, i32) {
-    ((WIDTH as f32 * scale).round() as i32, (crate::tray::wizard::HEIGHT as f32 * scale).round() as i32)
+pub fn size(a: &Wizard, scale: f32) -> (i32, i32) {
+    ((a.size.0 as f32 * scale).round() as i32, (a.size.1 as f32 * scale).round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_reader_knows_every_control_but_cannot_free_up_space_by_itself() {
+        let mut a = Wizard::new(vec![], 1_790_000_000);
+        for (step, mode) in [(Step::Choose, Mode::Days), (Step::Choose, Mode::Target), (Step::Choose, Mode::Years), (Step::Confirm, Mode::Days)] {
+            (a.step, a.mode) = (step, mode);
+            let all = items(&a, 1.5, 1_790_000_000);
+            for (c, _) in a.controls() {
+                let i = all.iter().find(|i| i.id == id_of(format!("{c:?}"))).unwrap();
+                assert!(!i.name.is_empty(), "{c:?}");
+                assert_eq!(i.press, c != Control::Hold);
+                assert_eq!(i.disabled, !a.enabled(c));
+            }
+            assert!(all.iter().any(|i| i.kind == Kind::Heading));
+        }
+        let hold = items(&a, 1.0, 0).into_iter().find(|i| i.id == id_of("Hold")).unwrap();
+        assert!(hold.hint.is_some(), "says how to do it with the keyboard");
+    }
 }

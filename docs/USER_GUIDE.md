@@ -50,6 +50,26 @@ Only items in the personal library whose parts were copied and verified can qual
 
 On Windows, the **Photos** tab shows what is saved by month, with search by date, name, or album. In **Settings → Second copy**, choose a folder on another disk or NAS to keep everything twice; by default, only items verified in both copies can then be freed from iCloud. If the disk was replaced or the registry is damaged, use **Free up space → More options → Recover the backup**. Albums and favorites are saved in `iCopy-catalog.json`, next to the photos.
 
+## Window size
+
+On Windows, the main window and the free-up wizard can be resized by their edges or maximized. In a small window, the contents shrink so that every button stays in sight.
+
+## Keyboard and screen readers
+
+On Windows, everything in the main window and the free-up wizard works without a mouse:
+
+| Key | What it does |
+|---|---|
+| Tab, Shift+Tab | Next or previous item |
+| Enter or Space | Press the item |
+| Up, Down (on the side menu) | Change section |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next or previous section, from anywhere |
+| Arrows (on the photos) | Move from photo to photo |
+| Up, Down (on an open list) | Change the option; Enter accepts it |
+| Esc | Close the open list, or hide the window |
+
+Screen readers such as Narrator and NVDA get the name, state, and value of each item. To confirm the release of space, move to the confirmation button and hold Space for 2 seconds; a screen reader cannot press it for you, so nothing is deleted by accident. Photos from the Hidden album are only announced as "Hidden".
+
 ## Settings and recovery
 
 The app is available in English, Spanish, and Portuguese. It follows the system language; on Windows you can choose another one in **Settings → Language**.

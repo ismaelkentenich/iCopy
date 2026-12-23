@@ -10,14 +10,14 @@ The main flow is: list assets, select parts, download to `.part`, verify, atomic
 | --- | --- |
 | CLI and configuration | `icopia/src/main.rs`, `config.rs`, `platform.rs` |
 | Copy engine | `engine.rs`, `source.rs`, `download.rs`, `verify.rs`, `layout.rs` |
-| Persistence | `registry.rs`, `audit.rs`, `logger.rs` |
+| Persistence | `registry.rs` and `registry/`, `audit.rs`, `logger.rs` |
 | Second copy and recovery | `mirror.rs`, `catalog.rs`, `recover.rs` |
 | iCloud release | `criteria.rs`, `release.rs`, `release_progress.rs` |
 | UI | `icopia/src/tray/`, `icopia/src/bin/icopia-bandeja/`, `icopia/src/bin/icopia-login/` |
 | Window drawing | `icopia/src/tray/panel_gdi.rs` (shell) and `panel_gdi/` (one module per tab, plus `canvas.rs` and `widgets.rs`) |
 | Bridge and updates | `bridge.rs`, `puente/icloud_bridge.py`, `updater.rs` |
 
-To change a tab, open its module in `panel_gdi/`: it holds the tab's state, positions, clicks (`*_hit`), and drawing. New clickable elements go in `Hit` (`panel_gdi.rs`), are handled in `panel_window.rs`, and are added to the test `every_action_is_reachable_by_mouse`. The drawing of Settings is in `panel_gdi/settings/paint.rs`.
+To change a tab, open its module in `panel_gdi/`: it holds the tab's state, positions, clicks (`*_hit`), and drawing. New clickable elements go in `Hit` (`panel_gdi.rs`), are handled in `panel_window/actions.rs`, and are added to the test `every_action_is_reachable_by_mouse`. The drawing of Settings is in `panel_gdi/settings/paint.rs`.
 
 ## Build
 
@@ -47,6 +47,8 @@ cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.
 cargo run --manifest-path icopia\Cargo.toml --example wizard_demo -- wizard.png 1.5 dark years en
 cargo run --manifest-path icopia\Cargo.toml --example window_demo -- out_dir 1 dark en
 ```
+
+`tests/interface.rs` (Windows only, part of `cargo test`) opens the real program with dummy data and uses it through UI Automation and the keyboard: windows appear on the desktop for a few seconds. It catches what unit tests cannot, such as requests lost between the window and Windows. To check a new control there, find it by its accessible name.
 
 Inspect example argument handling if a preview command changes. Do not use a real Apple account for development verification. Never commit configuration, sessions, registry databases, logs, deletion CSV files, photos, credentials, or signing keys.
 

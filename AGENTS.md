@@ -29,7 +29,8 @@ icopia/                 Rust crate (lib + 3 binaries)
   src/verify.rs         size + container structure + SHA-256
   src/audit.rs          re-checks what is saved, quarantines and repairs damaged files
   src/layout.rs         file names and folders; `on_disk` turns registry paths into real ones
-  src/registry.rs       SQLite (WAL) at <dest>\.icopia\registro.db
+  src/registry.rs       SQLite (WAL) at <dest>\.icopia\registro.db: schema, migrations, meta. The queries are in
+  src/registry/         queue (downloads), release (what may be deleted), stats, second_copy, catalog, gallery
   src/dates.rs          capture date on saved files (modified/created)
   src/mirror.rs         second copy: sync, repair from it, checks before freeing
   src/catalog.rs        iCopy-catalog.json (albums, favorites, checksums) next to the photos
@@ -40,14 +41,21 @@ icopia/                 Rust crate (lib + 3 binaries)
   src/i18n.rs           Spanish, English, and Portuguese strings (every key in the three languages)
   src/updater.rs        updates: pick version on GitHub Releases, ed25519 signature, download, apply
   src/tray/             engine_thread.rs (obeys the UI), release_thread.rs, update_thread.rs, state.rs,
-                        panel.rs (what to show), panel_window.rs (window and input), wizard.rs +
-                        wizard_gdi.rs + wizard_window.rs (free-up wizard), icon.rs, notifications.rs,
-                        thumbs.rs (gallery thumbnails from Windows)
+                        panel.rs (what to show), panel_window.rs (main window), wizard.rs +
+                        wizard_gdi.rs + wizard_window.rs (free-up wizard), window_fit.rs (window size and
+                        scale on each screen), icon.rs, notifications.rs,
+                        thumbs.rs (gallery thumbnails from Windows),
+                        access.rs (screen readers: AccessKit → UI Automation)
+  src/tray/panel_window/  what the window does: keyboard, mouse, scroll, focus (also screen readers), actions
+                          (what each click does), loads (reads in the background)
   src/tray/panel_gdi.rs   drawing of the window: tabs, clickable elements (`Hit`), sidebar, header
   src/tray/panel_gdi/     one module per tab (home, photos, free, accounts, settings, logs, help), the small
-                          tray panel (compact), and what they share (canvas, widgets)
+                          tray panel (compact), and what they share (canvas, widgets,
+                          nav: keyboard focus and names for screen readers, taken from what is painted;
+                          a test requires every `Hit` to be reachable and named)
   examples/             panel_demo, window_demo, panel_social, wizard_demo, generate_icon (render without real data)
-  tests/                integration tests with fake iCloud (tests/datos/fake_bridge.py + local HTTP)
+  tests/                integration tests with fake iCloud (tests/datos/fake_bridge.py + local HTTP);
+                        interface.rs opens the real Windows program and uses it through UI Automation
 puente/                 Python bridge on top of pyicloud_ipd (icloudpd, pinned version)
   icloud_bridge.py, tests/test_bridge.py, build.ps1 (PyInstaller → dist/puente-icloud.exe)
 docs/social/            README images and their generator (generar.py)

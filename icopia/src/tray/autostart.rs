@@ -18,6 +18,10 @@ mod imp {
     }
 
     pub fn set_enabled(enable: bool) -> std::io::Result<()> {
+        // Alternate configuration (tests): it must not replace the user's own entry.
+        if std::env::var_os("ICOPIA_DIR").is_some() {
+            return Ok(());
+        }
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PATH)?;
         if enable {
             let exe = std::env::current_exe()?;
