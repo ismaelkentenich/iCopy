@@ -13,6 +13,8 @@ pub enum PhotoFilter {
     All,
     Favorites,
     Videos,
+    /// Hidden album of the iPhone: never mixed with the rest.
+    Hidden,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,13 +28,20 @@ pub struct PhotosView {
     pub filter: PhotoFilter,
     /// Only the photos about to be freed from iCloud (ids).
     pub review: Option<Arc<Vec<String>>>,
+    /// There are hidden photos, so their filter is offered.
+    pub has_hidden: bool,
     pub loading: bool,
     pub scroll: i32,
     pub thumbs: Thumbs,
 }
 
-const FILTERS: [(PhotoFilter, T); 3] =
-    [(PhotoFilter::All, T::FotosTodas), (PhotoFilter::Favorites, T::FotosFavoritas), (PhotoFilter::Videos, T::AsFiltroVideos)];
+const FILTERS: [(PhotoFilter, T); 4] = [
+    (PhotoFilter::All, T::FotosTodas),
+    (PhotoFilter::Favorites, T::FotosFavoritas),
+    (PhotoFilter::Videos, T::AsFiltroVideos),
+    (PhotoFilter::Hidden, T::FotosOcultas),
+];
+const HIDDEN_ICON: &str = "\u{ED1A}";
 const BAR_H: i32 = 50;
 const BANNER_H: i32 = 46;
 const MONTH_H: i32 = 38;
@@ -62,8 +71,24 @@ impl PhotosView {
         let mut q = parse_search(&self.search);
         q.favorites = self.filter == PhotoFilter::Favorites;
         q.videos = self.filter == PhotoFilter::Videos;
+        q.hidden = self.filter == PhotoFilter::Hidden;
         q.ids = self.review.as_ref().map(|ids| ids.to_vec());
         q
+    }
+
+    fn filters(&self) -> &'static [(PhotoFilter, T)] {
+        &FILTERS[..if self.has_hidden { 4 } else { 3 }]
+    }
+
+    /// Forgets that hidden photos were being shown (the tab or the window was closed). `true` = they were.
+    pub fn leave_hidden(&mut self) -> bool {
+        let was = self.filter == PhotoFilter::Hidden;
+        if was {
+            self.filter = PhotoFilter::All;
+            self.items = Arc::default();
+            self.scroll = 0;
+        }
+        was
     }
 
     pub fn path(&self, index: usize) -> Option<PathBuf> {
@@ -166,19 +191,25 @@ fn arrow_rect(older: bool, canvas_w: i32) -> Area {
     (ox + cw - P - if older { 34 } else { 74 }, TAB_BAR_H + 6, 34, 34)
 }
 
-fn filter_rect(i: usize, canvas_w: i32) -> Area {
+/// The hidden filter comes last; on a narrow window it is just its icon.
+fn filter_rect(i: usize, has_hidden: bool, canvas_w: i32) -> Area {
     let (ox, cw) = desktop_bounds(canvas_w);
-    let w = if cw < 640 { 78 } else { 96 };
-    (ox + cw - P - 86 - (3 - i as i32) * (w + 6), TAB_BAR_H + 6, w, 34)
+    let (w, hidden_w) = if cw < 640 { (78, 34) } else { (96, 96) };
+    let right = ox + cw - P - 86;
+    if i == 3 {
+        return (right - hidden_w - 6, TAB_BAR_H + 6, hidden_w, 34);
+    }
+    let right = right - if has_hidden { hidden_w + 6 } else { 0 };
+    (right - (3 - i as i32) * (w + 6), TAB_BAR_H + 6, w, 34)
 }
 
-fn search_rect(canvas_w: i32) -> Area {
+fn search_rect(has_hidden: bool, canvas_w: i32) -> Area {
     let (ox, _) = desktop_bounds(canvas_w);
-    (ox + P, TAB_BAR_H + 6, (filter_rect(0, canvas_w).0 - 12 - ox - P).min(340), 34)
+    (ox + P, TAB_BAR_H + 6, (filter_rect(0, has_hidden, canvas_w).0 - 12 - ox - P).min(340), 34)
 }
 
-fn clear_rect(canvas_w: i32) -> Area {
-    let (x, y, w, h) = search_rect(canvas_w);
+fn clear_rect(has_hidden: bool, canvas_w: i32) -> Area {
+    let (x, y, w, h) = search_rect(has_hidden, canvas_w);
     (x + w - 32, y, 32, h)
 }
 
@@ -189,14 +220,14 @@ fn show_all_rect(canvas_w: i32) -> Area {
 
 /// Clickable element of the tab body at (x, y) in 96 dpi pixels.
 pub fn hit_at(x: f64, y: f64, v: &PhotosView, canvas_w: i32, canvas_h: i32) -> Option<Hit> {
-    if !v.search.is_empty() && in_rect(x, y, clear_rect(canvas_w)) {
+    if !v.search.is_empty() && in_rect(x, y, clear_rect(v.has_hidden, canvas_w)) {
         return Some(Hit::PhotosClear);
     }
-    if in_rect(x, y, search_rect(canvas_w)) {
+    if in_rect(x, y, search_rect(v.has_hidden, canvas_w)) {
         return Some(Hit::PhotosSearch);
     }
-    for (i, (f, _)) in FILTERS.into_iter().enumerate() {
-        if in_rect(x, y, filter_rect(i, canvas_w)) {
+    for (i, &(f, _)) in v.filters().iter().enumerate() {
+        if in_rect(x, y, filter_rect(i, v.has_hidden, canvas_w)) {
             return Some(Hit::PhotosFilter(f));
         }
     }
@@ -258,14 +289,20 @@ pub fn paint(canvas: &mut Canvas, v: &PhotosView, dark: bool, scale: f32, hover:
             let item = &v.items[i];
             let path = layout::on_disk(&v.root, &item.path);
             let hot = hover == Some(Hit::Photo(i));
-            match v.thumbs.get(&path, side) {
+            // Only the Hidden filter shows them; in a review they count, but without revealing them.
+            let covered = item.hidden && v.filter != PhotoFilter::Hidden;
+            let thumb = if covered { None } else { v.thumbs.get(&path, side) };
+            match thumb {
                 Some(Thumb::Ready(px)) => {
                     let (bx, by, ..) = pen.px(r);
                     pen.l.thumb(&px, side, (bx.round() as i32, by.round() as i32), 8.0 * scale);
                 }
                 other => {
                     pen.fill(r, 8, p.track, 0.55);
-                    if other.is_none() {
+                    if covered {
+                        pen.icon(22, HIDDEN_ICON, p.secondary, (rx, ry + rh / 2 - 34, rw, 30));
+                        pen.text(11, false, t(T::FotoOculta), p.secondary, (rx + 8, ry + rh / 2 + 2, rw - 16, 18), Align::Center);
+                    } else if other.is_none() {
                         missing.push(path);
                     } else {
                         // Windows cannot draw it (usually HEIC without its codec): the file is still fine.
@@ -291,7 +328,8 @@ pub fn paint(canvas: &mut Canvas, v: &PhotosView, dark: bool, scale: f32, hover:
             if hot {
                 pen.fill(r, 8, p.accent, 0.28);
                 pen.fill((rx, ry + rh - 24, rw, 24), 8, [0, 0, 0], 0.65);
-                pen.text(11, true, &item.name, WHITE, (rx + 6, ry + rh - 24, rw - 12, 24), Align::Center);
+                let name = if covered { t(T::FotoOculta) } else { &item.name };
+                pen.text(11, true, name, WHITE, (rx + 6, ry + rh - 24, rw - 12, 24), Align::Center);
             }
         }
     }
@@ -318,7 +356,7 @@ pub fn paint(canvas: &mut Canvas, v: &PhotosView, dark: bool, scale: f32, hover:
     if scroll > 0 {
         pen.fade(l.top, true);
     }
-    let r @ (sx, sy, sw, sh) = search_rect(cw);
+    let r @ (sx, sy, sw, sh) = search_rect(v.has_hidden, cw);
     let border = if v.focused { p.accent } else { p.btn_border };
     pen.frame(r, sh / 2, border, if hover == Some(Hit::PhotosSearch) { p.btn_hover } else { p.card });
     pen.icon(12, "\u{E721}", p.secondary, (sx + 8, sy, 24, sh));
@@ -330,11 +368,16 @@ pub fn paint(canvas: &mut Canvas, v: &PhotosView, dark: bool, scale: f32, hover:
         pen.text(13, false, &format!("{}{}", v.search, if v.focused { "|" } else { "" }), p.text, area, Align::Left);
     }
     if !v.search.is_empty() {
-        pen.icon(9, "\u{E711}", if hover == Some(Hit::PhotosClear) { p.text } else { p.secondary }, clear_rect(cw));
+        pen.icon(9, "\u{E711}", if hover == Some(Hit::PhotosClear) { p.text } else { p.secondary }, clear_rect(v.has_hidden, cw));
     }
-    for (i, (f, label)) in FILTERS.into_iter().enumerate() {
+    for (i, &(f, label)) in v.filters().iter().enumerate() {
         let look = if v.filter == f { Look::Primary } else { Look::Plain };
-        pen.button(filter_rect(i, cw), t(label), look, hover == Some(Hit::PhotosFilter(f)));
+        let r = filter_rect(i, v.has_hidden, cw);
+        let icon_only = r.2 < 40;
+        pen.button(r, if icon_only { "" } else { t(label) }, look, hover == Some(Hit::PhotosFilter(f)));
+        if icon_only {
+            pen.icon(13, HIDDEN_ICON, if v.filter == f { WHITE } else { p.text }, r);
+        }
     }
     for (older, glyph) in [(false, "\u{E70E}"), (true, "\u{E70D}")] {
         let r = arrow_rect(older, cw);
@@ -373,6 +416,7 @@ mod tests {
                         video: false,
                         favorite: false,
                         local_only: false,
+                        hidden: false,
                     })
                 })
                 .collect(),
@@ -399,9 +443,35 @@ mod tests {
     }
 
     #[test]
+    fn hidden_photos_are_only_drawn_in_their_filter() {
+        let d = tempfile::tempdir().unwrap();
+        let mut enc = png::Encoder::new(std::fs::File::create(d.path().join("a.png")).unwrap(), 8, 8);
+        enc.set_color(png::ColorType::Rgb);
+        enc.write_header().unwrap().write_image_data(&[255, 0, 0].repeat(64)).unwrap();
+        let mut one = items(&[("2024-07", 1)])[0].clone();
+        (one.path, one.hidden) = ("a.png".into(), true);
+        let mut v = PhotosView { root: d.path().into(), items: Arc::new(vec![one]), has_hidden: true, ..Default::default() };
+        let red = |v: &PhotosView| {
+            let mut c = Canvas::new(760, 604);
+            paint(&mut c, v, false, 1.0, None);
+            let start = std::time::Instant::now();
+            while v.thumbs.pending() && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            paint(&mut c, v, false, 1.0, None);
+            c.pixels().chunks(4).filter(|p| p[2] > 240 && p[1] < 20 && p[0] < 20).count()
+        };
+        assert_eq!(red(&v), 0);
+        v.filter = PhotoFilter::Hidden;
+        assert!(red(&v) > 1000);
+        assert!(v.leave_hidden() && v.items.is_empty() && v.filter == PhotoFilter::All);
+        assert!(!v.leave_hidden());
+    }
+
+    #[test]
     fn photos_and_controls_are_clickable_and_months_reachable() {
         for (w, h) in [(760, 604), (1016, 720), (1920, 1040)] {
-            let mut v = PhotosView { items: items(&[("2024-07", 40), ("2024-05", 3), ("2024-01", 90)]), search: "x".into(), review: Some(Arc::new(vec![])), ..Default::default() };
+            let mut v = PhotosView { items: items(&[("2024-07", 40), ("2024-05", 3), ("2024-01", 90)]), search: "x".into(), review: Some(Arc::new(vec![])), has_hidden: true, ..Default::default() };
             let mut seen = std::collections::HashSet::new();
             let max = v.max_scroll(w, h);
             assert!(max > 0);
@@ -421,6 +491,9 @@ mod tests {
             for e in expected {
                 assert!(seen.contains(&format!("{e:?}")), "{w}x{h}: {e:?}");
             }
+            v.has_hidden = false;
+            let bar = (0..w).filter_map(|x| hit_at(x as f64, (TAB_BAR_H + 20) as f64, &v, w, h));
+            assert!(!bar.collect::<Vec<_>>().contains(&Hit::PhotosFilter(PhotoFilter::Hidden)), "only offered when there are any");
             v.scroll = 0;
             let second = v.jump(true, w, h);
             v.scroll = second;

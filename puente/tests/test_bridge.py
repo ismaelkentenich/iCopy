@@ -387,6 +387,7 @@ def test_list_includes_hidden_without_duplicates(output):
     p.handle({"cmd": "list"})
     ls = lines(output)
     assert [l["asset"]["id"] for l in ls if "asset" in l] == ["A1", "H1", "S1"]
+    assert [l["asset"]["hidden"] for l in ls if "asset" in l] == [False, True, False]
     assert ls[-1] == {"ok": True, "total": 3, "skipped": 0}
     assert p.cache["H1"][0] == "PrimarySync"
 

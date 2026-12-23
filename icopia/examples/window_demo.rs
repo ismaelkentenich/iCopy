@@ -56,9 +56,10 @@ mod demo {
                 video: i % 7 == 3,
                 favorite: i % 5 == 1,
                 local_only: i % 8 == 4,
+                hidden: i % 9 == 5,
             })
         });
-        PhotosView { root: dir.into(), items: std::sync::Arc::new(items.collect()), ..Default::default() }
+        PhotosView { root: dir.into(), items: std::sync::Arc::new(items.collect()), has_hidden: true, ..Default::default() }
     }
 
     pub fn main() {
@@ -228,11 +229,13 @@ mod demo {
             let mut shots = shots;
             shots.push(("settings_second", Tab::Settings, &calm, &free, &no_periods, &logs, None));
             shots.push(("backup_single", Tab::Backup, &calm, &empty, &no_periods, &logs, None));
-            for (name, hover) in [("photos", Some(Hit::Photo(1))), ("photos_scrolled", None), ("photos_review", None), ("photos_empty", None)] {
+            for (name, hover) in [("photos", Some(Hit::Photo(1))), ("photos_scrolled", None), ("photos_review", None), ("photos_empty", None), ("photos_hidden", None)] {
                 shots.push((name, Tab::Photos, &calm, &free, &settings, &logs, hover));
             }
             let pictures = tempfile::tempdir().unwrap();
-            let gallery = photos(pictures.path());
+            let every = photos(pictures.path());
+            let only_hidden = |yes: bool| std::sync::Arc::new(every.items.iter().filter(|i| i.hidden == yes).cloned().collect::<Vec<_>>());
+            let gallery = PhotosView { items: only_hidden(false), ..every.clone() };
             shots.push(("free_bottom", Tab::FreeSpace, &calm, &bottom, &settings, &logs, None));
             let (w, h) = ((width as f32 * scale).round() as i32, (height as f32 * scale).round() as i32);
             let mut l = Canvas::new(w, h);
@@ -242,7 +245,8 @@ mod demo {
                 }
                 let shown = match name {
                     "photos_scrolled" => PhotosView { scroll: 700, search: "2026".into(), focused: true, ..gallery.clone() },
-                    "photos_review" => PhotosView { review: Some(std::sync::Arc::new(vec![String::new(); 426])), ..gallery.clone() },
+                    "photos_review" => PhotosView { review: Some(std::sync::Arc::new(vec![String::new(); 426])), ..every.clone() },
+                    "photos_hidden" => PhotosView { items: only_hidden(true), filter: panel_gdi::PhotoFilter::Hidden, ..every.clone() },
                     "photos_empty" => PhotosView { items: Default::default(), search: "abc".into(), ..gallery.clone() },
                     _ => gallery.clone(),
                 };

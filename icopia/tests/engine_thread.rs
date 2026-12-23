@@ -547,3 +547,101 @@ fn mirror_and_recover_from_the_tray() {
     tx.send(Command::Quit).unwrap();
     h.join().unwrap();
 }
+
+/// Engine whose source panics while `broken` is set, with everything it says.
+#[allow(clippy::type_complexity)]
+fn breakable_engine(
+    cfg: Config,
+    assets: Vec<IcloudAsset>,
+    broken: &Arc<AtomicBool>,
+) -> (mpsc::Sender<Command>, mpsc::Receiver<UiEvent>, std::thread::JoinHandle<()>, Arc<Mutex<FakeSource>>) {
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let source = Arc::new(Mutex::new(FakeSource { assets, ..Default::default() }));
+    let (shared, broken) = (source.clone(), broken.clone());
+    let h = engine_thread::spawn_with(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(icopia::release::DeleteControl { policy: icopia::release::Policy::fast(), ..Default::default() }),
+        Box::new(move || cfg.clone()),
+        Box::new(move |_| {
+            if broken.load(std::sync::atomic::Ordering::SeqCst) {
+                panic!("made-up failure");
+            }
+            Ok(Box::new(Shared(shared.clone())) as Box<dyn IcloudSource>)
+        }),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    (tx, rx_ev, h, source)
+}
+
+fn until(rx: &mpsc::Receiver<UiEvent>, what: &str, pred: impl Fn(&UiEvent) -> bool) -> Vec<UiEvent> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(e) = rx.recv_timeout(Duration::from_millis(200)) {
+            let found = pred(&e);
+            seen.push(e);
+            if found {
+                return seen;
+            }
+        }
+    }
+    panic!("never happened: {what}");
+}
+
+#[test]
+fn engine_survives_an_unexpected_failure() {
+    use std::sync::atomic::Ordering;
+    let d = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(d.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().into()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let a = asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d, s.url("/a"), "JPG")]);
+    let broken = Arc::new(AtomicBool::new(true));
+    let (tx, rx, h, _) = breakable_engine(cfg, vec![a], &broken);
+
+    let seen = until(&rx, "error on screen", |e| matches!(e, UiEvent::State(s) if matches!(s.phase, Phase::Error(_))));
+    assert!(seen.iter().any(|e| matches!(e, UiEvent::Notice { .. })), "the user is told");
+    let Some(UiEvent::State(state)) = seen.last() else { unreachable!() };
+    assert!(state.detail.next_round.is_some(), "and it says when it tries again");
+    let log = icopia::logger::latest_app_log(&icopia::layout::on_disk(dest.path(), r"me@x.com\.icopia")).expect("log");
+    assert!(std::fs::read_to_string(log).unwrap().contains("made-up failure"));
+
+    // Failing again does not repeat the notice, and once the cause is gone everything works.
+    tx.send(Command::CopyNow).unwrap();
+    let seen = until(&rx, "second error", |e| matches!(e, UiEvent::State(s) if matches!(s.phase, Phase::Error(_))));
+    assert!(!seen.iter().any(|e| matches!(e, UiEvent::Notice { .. })));
+    broken.store(false, Ordering::SeqCst);
+    tx.send(Command::CopyNow).unwrap();
+    until(&rx, "copied", |e| matches!(e, UiEvent::State(s) if s.phase == Phase::Idle && s.verified == 1));
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn failure_while_reviewing_is_told_to_the_wizard_and_deletes_nothing() {
+    use icopia::tray::wizard::ReleaseEvent;
+    use std::sync::atomic::Ordering;
+    let d = jpeg(1000);
+    let s = server(vec![("/a", Behavior::Serve(d.clone()))]);
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = Config { dest: Some(dest.path().into()), apple_id: Some("me@x.com".into()), ..Config::default() };
+    let a = asset("A1", "IMG_0001", "2024-08-10T19:37:18-04:00", "PrimarySync", vec![part(PartKind::Original, &d, s.url("/a"), "JPG")]);
+    let broken = Arc::new(AtomicBool::new(false));
+    let (tx, rx, h, source) = breakable_engine(cfg, vec![a], &broken);
+    until(&rx, "round", |e| matches!(e, UiEvent::State(s) if s.phase == Phase::Idle && s.verified == 1));
+    broken.store(true, Ordering::SeqCst);
+    tx.send(Command::ReleaseReview(icopia::criteria::Criteria::KeepDays(30))).unwrap();
+    until(&rx, "wizard told", |e| matches!(e, UiEvent::Release(ReleaseEvent::ReviewFailed(_))));
+    broken.store(false, Ordering::SeqCst);
+    // A confirmation left over from before is refused.
+    tx.send(Command::ReleaseExecute).unwrap();
+    until(&rx, "refused", |e| matches!(e, UiEvent::Release(ReleaseEvent::PlanExpired)));
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+    assert!(source.lock().unwrap().deleted.is_empty());
+}

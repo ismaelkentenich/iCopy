@@ -110,7 +110,7 @@ pub enum Action {
 const MAX_LOG_LINES: usize = 300;
 
 fn load_accounts_view() -> AccountsView {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::current();
     AccountsView {
         active: cfg.apple_id.clone(),
         accounts: cfg.all_accounts(),
@@ -207,7 +207,7 @@ fn load_logs_view(source: LogSource, prev_scroll: usize, copied: bool, exported:
 }
 
 fn load_free_space_view() -> FreeSpaceView {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::current();
     let active_account = cfg.apple_id.clone();
     let Some(dest) = cfg.account_dest() else {
         return FreeSpaceView {
@@ -295,16 +295,24 @@ fn load_free_space_view() -> FreeSpaceView {
     }
 }
 
+/// What the gallery reads in the background.
+#[derive(Default)]
+struct PhotosLoad {
+    root: PathBuf,
+    items: Vec<crate::registry::GalleryItem>,
+    has_hidden: bool,
+}
+
 /// Photos matching `query`, and the folder they are in.
-fn load_photos(query: &crate::registry::GalleryQuery) -> (PathBuf, Vec<crate::registry::GalleryItem>) {
+fn load_photos(query: &crate::registry::GalleryQuery) -> PhotosLoad {
     let Some(dest) = Config::load().ok().and_then(|c| c.account_dest()) else { return Default::default() };
     let db = crate::recover::db_path(&dest);
-    let items = db
+    let (items, has_hidden) = db
         .is_file()
-        .then(|| crate::registry::Registry::open_readonly(&db).and_then(|r| r.gallery(query)).ok())
+        .then(|| crate::registry::Registry::open_readonly(&db).and_then(|r| Ok((r.gallery(query)?, r.has_hidden()?))).ok())
         .flatten()
         .unwrap_or_default();
-    (dest, items)
+    PhotosLoad { root: dest, items, has_hidden }
 }
 
 fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
@@ -325,7 +333,7 @@ fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
 }
 
 fn load_settings_view(cached_periods: Vec<crate::registry::PeriodAvailability>) -> SettingsView {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::current();
     let periods = cfg
         .effective_backup_periods()
         .unwrap_or_default()
@@ -384,8 +392,7 @@ pub struct Panel {
     settings: SettingsView,
     settings_saved_at: Option<Instant>,
     photos: PhotosView,
-    #[allow(clippy::type_complexity)]
-    photos_rx: Option<std::sync::mpsc::Receiver<(crate::registry::GalleryQuery, PathBuf, Vec<crate::registry::GalleryItem>)>>,
+    photos_rx: Option<std::sync::mpsc::Receiver<(crate::registry::GalleryQuery, PhotosLoad)>>,
     last_photos_load: Option<Instant>,
     logs: LogsView,
     logs_copied_at: Option<Instant>,
@@ -528,15 +535,15 @@ impl Panel {
         self.photos.loading = true;
         let query = self.photos.query();
         std::thread::spawn(move || {
-            let (root, items) = load_photos(&query);
-            let _ = tx.send((query, root, items));
+            let load = load_photos(&query);
+            let _ = tx.send((query, load));
         });
     }
 
     fn poll_photos(&mut self) {
         let Some(rx) = &self.photos_rx else { return };
         match rx.try_recv() {
-            Ok((query, root, items)) => {
+            Ok((query, PhotosLoad { root, items, has_hidden })) => {
                 self.photos_rx = None;
                 self.last_photos_load = Some(Instant::now());
                 if query != self.photos.query() {
@@ -544,6 +551,11 @@ impl Panel {
                     return;
                 }
                 self.photos.loading = false;
+                self.photos.has_hidden = has_hidden;
+                if !has_hidden && self.photos.leave_hidden() {
+                    self.request_photos();
+                    return;
+                }
                 self.photos.root = root;
                 if *self.photos.items != items {
                     self.photos.items = std::sync::Arc::new(items);
@@ -741,6 +753,7 @@ impl Panel {
         self.settings.open_dropdown = None;
         self.free.order_dropdown_open = false;
         if tab != self.tab {
+            self.photos.leave_hidden();
             self.tab = tab;
             if tab == Tab::Accounts {
                 self.reload_accounts();
@@ -936,6 +949,9 @@ impl Panel {
 
     /// Hides the window to the system tray (backups keep running in the background).
     pub fn hide(&mut self) {
+        if self.photos.leave_hidden() {
+            self.request_photos();
+        }
         if self.is_visible() {
             use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
             unsafe { ShowWindow(self.window.hwnd() as HWND, SW_HIDE) };

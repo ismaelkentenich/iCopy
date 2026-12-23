@@ -20,7 +20,7 @@ icopia/                 Rust crate (lib + 3 binaries)
                              (menu bar: status in menu, no panel or "free up space" yet)
   src/bin/icopia-login/      sign-in: windows.rs (native controls) or macos.rs (webview with
                              recursos/web/login.html; Rust injects strings from i18n.rs)
-  src/config.rs         config.json (settings, accounts, second copy)
+  src/config.rs         config.json (settings, accounts, second copy) + config.bak.json; change with Config::update
   src/platform.rs       executable names, opening folders, single-instance lock (per OS)
   src/engine.rs         rounds: list, download, verify, renew expired links
   src/source.rs         where the photos come from (trait; a fake one for tests)

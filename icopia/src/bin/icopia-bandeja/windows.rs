@@ -2,6 +2,7 @@ use anyhow::Context;
 use icopia::bridge::Bridge;
 use icopia::config::{self, Config};
 use icopia::i18n::{t, tf, T};
+use icopia::logger;
 use icopia::platform;
 use icopia::registry::Registry;
 use icopia::release::DeleteControl;
@@ -242,12 +243,28 @@ fn restart_after_config_change(tx: &mpsc::Sender<Command>, cancel: &AtomicBool) 
     let _ = tx.send(Command::Reconfigure);
 }
 
+fn settings_dialog(level: rfd::MessageLevel, text: &str) {
+    rfd::MessageDialog::new().set_level(level).set_title("iCopy").set_description(text).set_buttons(rfd::MessageButtons::Ok).show();
+}
+
 pub fn main() {
     let Some(_instance) = platform::single_instance("bandeja") else {
         return;
     };
-    let mut cfg = Config::load().unwrap_or_default();
-    cfg.apply_language();
+    logger::log_panics(config::crash_log());
+    let mut cfg = match Config::start() {
+        Ok((c, lost)) => {
+            c.apply_language();
+            if let Some(kept) = lost {
+                settings_dialog(rfd::MessageLevel::Warning, &tf(T::DlgConfigPerdida, &[("f", &kept.display())]));
+            }
+            c
+        }
+        Err(e) => {
+            settings_dialog(rfd::MessageLevel::Error, &tf(T::DlgConfigIlegible, &[("e", &format!("{e:#}"))]));
+            return;
+        }
+    };
     if cfg.dest.is_none() {
         if let Some(p) = rfd::FileDialog::new()
             .set_title(t(T::DlgDestino))
@@ -274,7 +291,7 @@ pub fn main() {
         rx,
         cancel.clone(),
         control.clone(),
-        Box::new(|| Config::load().unwrap_or_default()),
+        Box::new(Config::current),
         Box::new(|cfg: &Config| {
             let id = cfg.apple_id.as_deref().context("no Apple ID")?;
             Ok(Box::new(Bridge::start(
@@ -393,7 +410,7 @@ pub fn main() {
         let proxy_w = proxy_wizard.clone();
         let loading_flag = wizard_loading.clone();
         std::thread::spawn(move || {
-            let cfg = Config::load().unwrap_or_default();
+            let cfg = Config::current();
             let inventory = cfg
                 .account_dest()
                 .map(|d| d.join(".icopia").join("registro.db"))
@@ -827,7 +844,7 @@ pub fn main() {
                         }
                     }
                     Some(Action::SettingsChanged) => {
-                        let c = Config::load().unwrap_or_default();
+                        let c = Config::current();
                         i_auto.set_checked(autostart::is_enabled());
                         i_upd_auto.set_checked(c.auto_update);
                         if c.auto_check && !paused {

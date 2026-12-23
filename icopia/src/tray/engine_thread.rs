@@ -1,6 +1,6 @@
 //! Thread that runs periodic rounds and obeys menu commands.
 use crate::audit;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::criteria::Criteria;
 use crate::download;
 use crate::engine::{self, ProgressEvent, RoundEnd, RoundOptions, RoundPolicy};
@@ -16,8 +16,10 @@ use crate::scheduler;
 use crate::source::IcloudSource;
 use crate::tray::release_thread::{self, PendingPlan};
 use crate::tray::state::{Phase, Round, UiEvent, UiState};
+use crate::tray::wizard::ReleaseEvent;
 use reqwest::blocking::Client;
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -98,8 +100,83 @@ pub fn spawn_with(
     emit: Emit,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        event_loop(rx, &cancel, &control, &*load_config, &*open_source, &*emit)
+        supervise(&rx, &cancel, &control, &*load_config, &*open_source, &*emit)
     })
+}
+
+/// What was being done to free up space, to tell the wizard if it fails.
+#[derive(Debug, Clone, Copy)]
+enum ReleaseStep {
+    Review,
+    Delete,
+    Restore,
+}
+
+/// What survives an unexpected failure of the engine.
+#[derive(Debug, Default)]
+struct Carry {
+    paused: bool,
+    /// Failures in a row (a finished round resets it).
+    failures: u32,
+    /// Wait before the automatic round after a failure.
+    retry: Option<Duration>,
+    release: Option<ReleaseStep>,
+}
+
+/// Wait before trying again: 1 min, doubling up to 1 h.
+fn retry_after(failures: u32) -> Duration {
+    Duration::from_secs(60 << failures.saturating_sub(1).min(6)).min(Duration::from_secs(3600))
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> &str {
+    p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("unknown")
+}
+
+/// Keeps the engine alive: an unexpected error (panic) is logged and shown, and the engine starts again.
+/// An interrupted deletion is never resumed on its own: it has to be reviewed and confirmed again.
+fn supervise(
+    rx: &Receiver<Command>,
+    cancel: &AtomicBool,
+    control: &DeleteControl,
+    load_config: &dyn Fn() -> Config,
+    open_source: &dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>>,
+    emit: &(dyn Fn(UiEvent) + Sync),
+) {
+    let mut carry = Carry::default();
+    loop {
+        // Nothing half-done is reused: registry, bridge, and locks are opened again.
+        let run = catch_unwind(AssertUnwindSafe(|| event_loop(rx, cancel, control, load_config, open_source, emit, &mut carry)));
+        let Err(panic) = run else { return };
+        carry.failures += 1;
+        let reason = panic_text(&*panic);
+        let cfg = load_config();
+        if let Some(d) = cfg.account_dest().filter(|d| d.is_dir()) {
+            logger::write(&d.join(".icopia"), &format!("ERROR engine stopped unexpectedly: {reason}; starting again"));
+        }
+        carry.retry = (!carry.paused && cfg.auto_check).then(|| retry_after(carry.failures));
+        let text = match carry.retry {
+            Some(d) => tf(T::AvMotorFallo, &[("m", &(d.as_secs() / 60))]),
+            None => t(T::AvMotorFalloManual).to_string(),
+        };
+        let release = carry.release.take().map(|step| match step {
+            ReleaseStep::Review => ReleaseEvent::ReviewFailed(text.clone()),
+            ReleaseStep::Delete => ReleaseEvent::Failed(text.clone()),
+            ReleaseStep::Restore => ReleaseEvent::RestoreFailed(text.clone()),
+        });
+        if let Some(e) = release {
+            emit(UiEvent::Release(e));
+        }
+        if carry.failures == 1 {
+            notice_err(&cfg, emit, text.clone());
+        }
+        // The registry could be what fails.
+        let progress = catch_unwind(AssertUnwindSafe(|| saved_progress(&cfg))).unwrap_or_default();
+        let mut state = UiState::with_progress(Phase::Error(text), &progress);
+        state.detail.next_round = carry.retry.map(|d| engine::now() + d.as_secs() as i64);
+        emit(UiEvent::State(state));
+        // In case it fails right at the start, before listening to anything.
+        std::thread::sleep(Duration::from_millis(250 << carry.failures.min(5)));
+    }
 }
 
 fn notice_info(cfg: &Config, emit: &(dyn Fn(UiEvent) + Sync), text: impl Into<String>) {
@@ -125,13 +202,15 @@ fn open_registry(dest: &Path) -> anyhow::Result<Registry> {
 }
 
 fn emit_summary(cfg: &Config, phase: Phase, emit: &(dyn Fn(UiEvent) + Sync)) {
-    let progress = cfg
-        .account_dest()
+    emit(UiEvent::State(UiState::with_progress(phase, &saved_progress(cfg))));
+}
+
+fn saved_progress(cfg: &Config) -> crate::registry::Progress {
+    cfg.account_dest()
         .filter(|d| d.is_dir())
         .and_then(|d| open_registry(&d).ok())
         .and_then(|r| r.progress().ok())
-        .unwrap_or_default();
-    emit(UiEvent::State(UiState::with_progress(phase, &progress)));
+        .unwrap_or_default()
 }
 
 /// Concurrency policy between copying and verifying: both share the single `cancel` flag, and
@@ -166,20 +245,21 @@ fn begin_cancellable(
 }
 
 fn event_loop(
-    rx: Receiver<Command>,
+    rx: &Receiver<Command>,
     cancel: &AtomicBool,
     control: &DeleteControl,
     load_config: &dyn Fn() -> Config,
     open_source: &dyn Fn(&Config) -> anyhow::Result<Box<dyn IcloudSource>>,
     emit: &(dyn Fn(UiEvent) + Sync),
+    carry: &mut Carry,
 ) {
     let http = download::client();
-    let mut paused = false;
     let initial_cfg = load_config();
-    let mut wait: Option<Duration> = if initial_cfg.auto_check {
-        Some(Duration::ZERO)
+    let restarted = carry.failures > 0;
+    let mut wait: Option<Duration> = if restarted {
+        carry.retry
     } else {
-        None
+        initial_cfg.auto_check.then_some(Duration::ZERO)
     };
     let mut last_end: Option<RoundEnd> = None;
     // The previous round deferred files due to expired links: the next listing refreshes them.
@@ -189,8 +269,15 @@ fn event_loop(
     let mut normal_wait: Option<Option<Duration>> = None;
     // Commands that must be handled first, in order (release commands met while draining, backlog from gates).
     let mut deferred: VecDeque<Command> = VecDeque::new();
-    emit_summary(&initial_cfg, Phase::Idle, emit);
+    // After a failure, the message stays on screen until there is something new.
+    if !restarted {
+        emit_summary(&initial_cfg, Phase::Idle, emit);
+    }
     loop {
+        carry.release = None;
+        if config::take_restored() {
+            notice_err(&load_config(), emit, t(T::AvConfigRestaurada));
+        }
         let cmd = if let Some(c) = deferred.pop_front() {
             Some(c)
         } else {
@@ -221,6 +308,7 @@ fn event_loop(
                     p.discard();
                 }
                 emit_summary(&load_config(), Phase::Idle, emit);
+                carry.release = Some(ReleaseStep::Review);
                 plan = release_thread::review(&load_config(), cancel, open_source, emit, &c);
                 if plan.is_some() {
                     normal_wait.get_or_insert(wait);
@@ -235,6 +323,7 @@ fn event_loop(
                     Some(p) => {
                         control.pause.store(false, Ordering::SeqCst);
                         control.cancel.store(false, Ordering::SeqCst);
+                        carry.release = Some(ReleaseStep::Delete);
                         release_thread::execute(p, control, emit);
                         emit_summary(&load_config(), Phase::Idle, emit);
                     }
@@ -251,6 +340,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::ReleaseRestore(session)) => {
+                carry.release = Some(ReleaseStep::Restore);
                 release_thread::restore(&load_config(), open_source, emit, &session);
                 emit_summary(&load_config(), Phase::Idle, emit);
                 continue;
@@ -266,22 +356,22 @@ fn event_loop(
                 continue;
             }
             Some(Command::Pause) => {
-                paused = true;
+                carry.paused = true;
                 wait = None;
                 emit_summary(&load_config(), Phase::Paused, emit);
                 continue;
             }
             Some(Command::Resume) | Some(Command::CopyNow) | Some(Command::Reconfigure) => {
-                paused = false;
+                carry.paused = false;
                 force = true;
             }
             Some(cmd @ (Command::ScanOnly | Command::ScanAll)) => {
                 all_periods = cmd == Command::ScanAll;
-                paused = false;
+                carry.paused = false;
                 scan_only = true;
             }
             Some(Command::Verify) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => verify(&load_config(), cancel, emit),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
@@ -289,7 +379,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::VerifyPeriods) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => verify_scoped(&load_config(), cancel, emit, true),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
@@ -297,7 +387,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::ResetAndVerify) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => reset_and_verify(&load_config(), cancel, emit),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
@@ -305,7 +395,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::VerifyIn(folder)) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => verify_in_folder(&load_config(), &folder, cancel, emit),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
@@ -313,7 +403,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::Mirror) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => mirror_now(&load_config(), cancel, emit),
                     Gate::Skip => {}
                     Gate::Disconnected => return,
@@ -321,7 +411,7 @@ fn event_loop(
                 continue;
             }
             Some(Command::Recover) => {
-                match begin_cancellable(&rx, cancel, &mut deferred) {
+                match begin_cancellable(rx, cancel, &mut deferred) {
                     Gate::Go => {}
                     Gate::Skip => continue,
                     Gate::Disconnected => return,
@@ -330,12 +420,12 @@ fn event_loop(
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                paused = false;
+                carry.paused = false;
                 force = true;
             }
             None => {}
         }
-        if paused {
+        if carry.paused {
             wait = None;
             continue;
         }
@@ -347,15 +437,15 @@ fn event_loop(
             loop {
                 match rx.try_recv() {
                     Ok(Command::Quit) | Err(TryRecvError::Disconnected) => return,
-                    Ok(Command::Pause) => paused = true,
+                    Ok(Command::Pause) => carry.paused = true,
                     Ok(Command::Resume) | Ok(Command::CopyNow) | Ok(Command::Reconfigure) => {
-                        paused = false;
+                        carry.paused = false;
                         force = true;
                         scan_only = false;
                     }
                     Ok(cmd @ (Command::ScanOnly | Command::ScanAll)) => {
                         all_periods = cmd == Command::ScanAll;
-                        paused = false;
+                        carry.paused = false;
                         scan_only = true;
                     }
                     Ok(Command::Verify) => verify(&load_config(), cancel, emit),
@@ -373,14 +463,14 @@ fn event_loop(
                 }
                 had_any = true;
             }
-            if !had_any || paused || !deferred.is_empty() {
+            if !had_any || carry.paused || !deferred.is_empty() {
                 break;
             }
         }
         if !deferred.is_empty() {
             continue;
         }
-        if paused {
+        if carry.paused {
             wait = None;
             emit_summary(&load_config(), Phase::Paused, emit);
             continue;
@@ -397,6 +487,7 @@ fn event_loop(
             &mut last_end,
             &mut refresh,
         );
+        carry.failures = 0;
     }
 }
 
@@ -1151,4 +1242,16 @@ fn verify_in_folder(
     }
     drop(reg);
     emit_summary(cfg, Phase::Idle, emit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_wait_longer_each_time_up_to_an_hour() {
+        let min: Vec<u64> = (1..=8).map(|n| retry_after(n).as_secs() / 60).collect();
+        assert_eq!(min, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(retry_after(u32::MAX).as_secs(), 3600);
+    }
 }

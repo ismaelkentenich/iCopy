@@ -533,7 +533,8 @@ class Bridge:
             respond({"ok": False, "error": "other", "detail": f"unknown command: {cmd}"})
 
     def _walk(self) -> Any:
-        """All assets from each library, including the hidden album, without repeating ids."""
+        """All assets from each library, including the hidden album, without repeating ids.
+        The last value says whether it came from the hidden album."""
         seen = set()
         for name, lib in self.libraries():
             albums = [lib.all]
@@ -550,13 +551,13 @@ class Bridge:
                         if i in seen:
                             continue
                         seen.add(i)
-                    yield name, lib, asset
+                    yield name, lib, asset, album is hidden
 
     def list_assets(self) -> None:
         self.cache = {}
         total = 0
         skipped = 0
-        for name, lib, asset in self._walk():
+        for name, lib, asset, from_hidden in self._walk():
             try:
                 j = asset_to_json(asset, name)
             except Exception as e:  # an odd asset must not crash the listing
@@ -567,6 +568,7 @@ class Bridge:
             if j is None:
                 skipped += 1
                 continue
+            j["hidden"] = j["hidden"] or from_hidden
             self.cache[asset.id] = (name, lib, _AssetRef(asset))
             total += 1
             respond({"asset": j})

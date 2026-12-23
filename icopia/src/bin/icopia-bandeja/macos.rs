@@ -3,6 +3,7 @@
 use icopia::bridge::Bridge;
 use icopia::config::{self, Config};
 use icopia::i18n::{t, tf, T};
+use icopia::logger;
 use icopia::platform;
 use icopia::registry::Registry;
 use icopia::release::DeleteControl;
@@ -88,12 +89,33 @@ fn detail(e: &UiState) -> Option<String> {
     })
 }
 
+/// Changes a setting and saves it; if it cannot, says so. `true` = saved.
+fn save(change: impl FnOnce(&mut Config)) -> bool {
+    Config::update(change).map_err(|e| notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &format!("{e:#}"))]))).is_ok()
+}
+
+fn settings_dialog(level: rfd::MessageLevel, text: &str) {
+    rfd::MessageDialog::new().set_level(level).set_title("iCopy").set_description(text).set_buttons(rfd::MessageButtons::Ok).show();
+}
+
 pub fn main() {
     let Some(_instance) = platform::single_instance("bandeja") else {
         return;
     };
-    let mut cfg = Config::load().unwrap_or_default();
-    cfg.apply_language();
+    logger::log_panics(config::crash_log());
+    let mut cfg = match Config::start() {
+        Ok((c, lost)) => {
+            c.apply_language();
+            if let Some(kept) = lost {
+                settings_dialog(rfd::MessageLevel::Warning, &tf(T::DlgConfigPerdida, &[("f", &kept.display())]));
+            }
+            c
+        }
+        Err(e) => {
+            settings_dialog(rfd::MessageLevel::Error, &tf(T::DlgConfigIlegible, &[("e", &format!("{e:#}"))]));
+            return;
+        }
+    };
     if cfg.dest.is_none() {
         if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgDestino)).pick_folder() {
             cfg.dest = Some(p);
@@ -113,7 +135,7 @@ pub fn main() {
         rx,
         cancel.clone(),
         Arc::new(DeleteControl::default()),
-        Box::new(|| Config::load().unwrap_or_default()),
+        Box::new(Config::current),
         Box::new(|cfg: &Config| {
             let id = cfg.apple_id.as_deref().ok_or_else(|| anyhow::anyhow!("no Apple ID"))?;
             Ok(Box::new(Bridge::start(id, &config::session_dir(), &config::bridge_log())?) as Box<dyn IcloudSource>)
@@ -292,38 +314,43 @@ pub fn main() {
                 }
             } else if id == *i_dest.id() {
                 if let Some(p) = rfd::FileDialog::new().set_title(t(T::DlgNuevoDestino)).pick_folder() {
-                    let mut c = Config::load().unwrap_or_default();
-                    c.dest = Some(p);
-                    let _ = c.save();
-                    cancel.store(true, Ordering::SeqCst);
-                    let _ = tx.send(Command::CopyNow);
+                    if save(|c| c.dest = Some(p)) {
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Command::CopyNow);
+                    }
                 }
             } else if id == *i_login.id() {
                 launch_login(&tx, &cancel, paused, false, proxy_login.clone());
             } else if id == *i_add_account.id() {
                 launch_login(&tx, &cancel, paused, true, proxy_login.clone());
             } else if id == *i_logout.id() {
-                let mut c = Config::load().unwrap_or_default();
-                if let Some(acc) = c.apple_id.clone() {
-                    config::clear_session_for(&acc);
-                    c.remove_account(&acc);
-                    let _ = c.save();
+                let mut out = None;
+                let saved = save(|c| {
+                    out = c.apple_id.clone();
+                    if let Some(acc) = &out {
+                        c.remove_account(acc);
+                    }
+                });
+                if saved {
+                    login_open = Config::current().apple_id.is_none();
+                    if let Some(acc) = out {
+                        config::clear_session_for(&acc);
+                    }
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Command::CopyNow);
                 }
-                cancel.store(true, Ordering::SeqCst);
-                login_open = c.apple_id.is_none();
-                let _ = tx.send(Command::CopyNow);
             } else if id == *i_sync_all.id() {
-                let mut c = Config::load().unwrap_or_default();
-                c.sync_all_accounts = i_sync_all.is_checked();
-                let _ = c.save();
+                if !save(|c| c.sync_all_accounts = i_sync_all.is_checked()) {
+                    i_sync_all.set_checked(!i_sync_all.is_checked());
+                }
             } else if id == *i_auto_check.id() {
-                let mut c = Config::load().unwrap_or_default();
-                c.auto_check = i_auto_check.is_checked();
-                let _ = c.save();
+                if !save(|c| c.auto_check = i_auto_check.is_checked()) {
+                    i_auto_check.set_checked(!i_auto_check.is_checked());
+                }
             } else if id == *i_auto_save.id() {
-                let mut c = Config::load().unwrap_or_default();
-                c.auto_save = i_auto_save.is_checked();
-                let _ = c.save();
+                if !save(|c| c.auto_save = i_auto_save.is_checked()) {
+                    i_auto_save.set_checked(!i_auto_save.is_checked());
+                }
             } else if id == *i_diag.id() {
                 if icopia::diag::export_bundle(&config::app_dir()).is_ok() {
                     platform::open(&config::app_dir());
@@ -331,9 +358,9 @@ pub fn main() {
             } else if id == *i_auto.id() {
                 let _ = autostart::set_enabled(i_auto.is_checked());
             } else if id == *i_upd_auto.id() {
-                let mut c = Config::load().unwrap_or_default();
-                c.auto_update = i_upd_auto.is_checked();
-                let _ = c.save();
+                if !save(|c| c.auto_update = i_upd_auto.is_checked()) {
+                    i_upd_auto.set_checked(!i_upd_auto.is_checked());
+                }
             } else if id == *i_check.id() {
                 if pending.is_some() {
                     if releasing_now() {

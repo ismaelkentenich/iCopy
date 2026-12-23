@@ -1,7 +1,10 @@
 //! Configuration in %APPDATA%\icopia\config.json (or ICOPIA_DIR for development).
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 
 /// Which media types to download locally during backup rounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +175,47 @@ pub fn bridge_log() -> PathBuf {
     app_dir().join("puente.log")
 }
 
+/// Unexpected errors of the app (see `logger::log_panics`).
+pub fn crash_log() -> PathBuf {
+    app_dir().join("fallos.log")
+}
+
+/// The settings were replaced by their last copy and nobody has told the user yet.
+static RESTORED: AtomicBool = AtomicBool::new(false);
+
+/// `true` once after damaged settings were restored from their copy.
+pub fn take_restored() -> bool {
+    RESTORED.swap(false, Ordering::SeqCst)
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("bak.json")
+}
+
+/// Keeps a damaged settings file as `config.danado-<time>.json`.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let kept = path.with_extension(format!("danado-{}.json", chrono::Utc::now().timestamp()));
+    std::fs::rename(path, &kept)?;
+    Ok(kept)
+}
+
+/// Replaces `path` in one step with content that is already on disk (survives a power cut).
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    // The app, the sign-in window, and the command line can save at the same time.
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Removes saved iCloud session and cookie files for `apple_id` from `dir`
 /// (leaves other accounts' sessions and local photos untouched).
 pub fn clear_session_in(dir: &Path, apple_id: &str) {
@@ -203,20 +247,63 @@ pub fn clear_session_for(apple_id: &str) {
 }
 
 impl Config {
+    /// Reads the settings. If the file is damaged, it is kept aside and the last saved copy takes its place;
+    /// without a usable copy it is an error, and the damaged file stays where it was.
     pub fn load_from(path: &Path) -> anyhow::Result<Config> {
         if !path.exists() {
             return Ok(Config::default());
         }
-        Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+        // Failing to read (locked, no permission) says nothing about the content: never replace it for that.
+        let damage = match serde_json::from_slice(&std::fs::read(path)?) {
+            Ok(c) => return Ok(c),
+            Err(e) => e,
+        };
+        let copy = std::fs::read(backup_path(path)).ok();
+        let Some((bytes, cfg)) = copy.and_then(|b| serde_json::from_slice::<Config>(&b).ok().map(|c| (b, c))) else {
+            return Err(anyhow::Error::new(damage).context("settings file is damaged"));
+        };
+        if set_aside(path).is_ok() {
+            let _ = write_synced(path, &bytes);
+        }
+        RESTORED.store(true, Ordering::SeqCst);
+        Ok(cfg)
+    }
+
+    /// First read when the app opens. A damaged file without a copy is kept aside (its new path is returned)
+    /// and the app starts from scratch; a file that cannot be read is an error, and nothing is changed.
+    pub fn start_from(path: &Path) -> anyhow::Result<(Config, Option<PathBuf>)> {
+        let mut last = None;
+        for _ in 0..3 {
+            match Self::load_from(path) {
+                Ok(c) => {
+                    // Settings saved by earlier versions, or edited by hand, have no copy yet.
+                    if let Ok(bytes) = std::fs::read(path) {
+                        if std::fs::read(backup_path(path)).ok().as_ref() != Some(&bytes) {
+                            let _ = write_synced(&backup_path(path), &bytes);
+                        }
+                    }
+                    return Ok((c, None));
+                }
+                Err(e) if e.root_cause().is::<serde_json::Error>() => return Ok((Config::default(), Some(set_aside(path)?))),
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        Err(last.expect("at least one attempt"))
+    }
+
+    pub fn start() -> anyhow::Result<(Config, Option<PathBuf>)> {
+        Self::start_from(&config_path())
     }
 
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_synced(path, &bytes)?;
+        // Only once the settings are safely on disk: one of the two is always whole.
+        let _ = write_synced(&backup_path(path), &bytes);
         Ok(())
     }
 
@@ -226,6 +313,24 @@ impl Config {
 
     pub fn save(&self) -> anyhow::Result<()> {
         self.save_to(&config_path())
+    }
+
+    /// Changes something and saves it. If the settings cannot be read, nothing is written.
+    pub fn update(change: impl FnOnce(&mut Config)) -> anyhow::Result<Config> {
+        let mut c = Self::load()?;
+        change(&mut c);
+        c.save()?;
+        Ok(c)
+    }
+
+    /// Settings to read, never to save: if the file cannot be read now, the last ones that could.
+    pub fn current() -> Config {
+        static LAST: Mutex<Option<Config>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(c) = Self::load() {
+            *last = Some(c);
+        }
+        last.clone().unwrap_or_default()
     }
 
     /// Adds (or selects) an iCloud account in `accounts` and makes it the active `apple_id`,
@@ -397,6 +502,59 @@ mod tests {
         assert_eq!(old.domain, Domain::Com, "older config uses normal iCloud");
         c.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path).unwrap(), c);
+    }
+
+    #[test]
+    fn damaged_settings_come_back_from_their_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        let c = Config { apple_id: Some("me@x.com".into()), interval_hours: 9, ..Config::default() };
+        c.save_to(&p).unwrap();
+        // What a power cut leaves: nothing, zeros, or half a file.
+        for damage in [&b""[..], &[0u8; 300], b"{\"apple_id\": \"me@"] {
+            std::fs::write(&p, damage).unwrap();
+            assert_eq!(Config::load_from(&p).unwrap(), c);
+            assert_eq!(Config::load_from(&p).unwrap(), c, "repaired on disk");
+            assert_eq!(serde_json::from_slice::<Config>(&std::fs::read(&p).unwrap()).unwrap(), c);
+        }
+        assert!(take_restored());
+        let names: Vec<String> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().any(|n| n.starts_with("config.danado-")), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[test]
+    fn without_a_copy_damaged_settings_are_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        std::fs::write(&p, "{broken").unwrap();
+        assert!(Config::load_from(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"{broken");
+        let (c, kept) = Config::start_from(&p).unwrap();
+        assert_eq!(c, Config::default());
+        assert_eq!(std::fs::read(kept.unwrap()).unwrap(), b"{broken");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn unreadable_settings_are_not_treated_as_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        // A folder in its place: reading fails, whatever the system.
+        std::fs::create_dir(&p).unwrap();
+        assert!(Config::start_from(&p).is_err());
+        assert!(p.is_dir());
+    }
+
+    #[test]
+    fn settings_from_earlier_versions_get_a_copy_when_the_app_opens() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        std::fs::write(&p, r#"{"apple_id":"me@x.com","intervalo_horas":7}"#).unwrap();
+        let (c, kept) = Config::start_from(&p).unwrap();
+        assert_eq!((c.interval_hours, kept), (7, None));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(Config::load_from(&p).unwrap(), c);
     }
 
     #[test]

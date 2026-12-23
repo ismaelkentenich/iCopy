@@ -92,7 +92,7 @@ pub fn write_zip(path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> 
 /// Builds a diagnostic bundle in `out_dir` (e.g. `%APPDATA%\icopia\icopia-diag-YYYYMMDD-HHMMSS.zip`).
 pub fn export_bundle(out_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(out_dir)?;
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::current();
     let mut summary = format!(
         "iCopy v{}\nOS: {} ({})\nauto_check: {}\ninterval_hours: {}\nauto_save: {}\nconcurrency: {}\nmedia_filter: {:?}\nmin_free_gb: {}\nquiet_hours: {:?}\nverify_interval_days: {}\nfree_alert_gb: {}\nnotify_mode: {:?}\ndomain: {:?}\nsync_all_accounts: {}\naccounts_count: {}\nbackup_periods_set: {}\n",
         env!("CARGO_PKG_VERSION"),
@@ -150,6 +150,10 @@ pub fn export_bundle(out_dir: &Path) -> std::io::Result<PathBuf> {
     }
     if !bridge_log_bytes.is_empty() {
         entries.push(("puente.log", &bridge_log_bytes));
+    }
+    let crashes = logger::read_tail(&config::crash_log(), 300).join("\n").into_bytes();
+    if !crashes.is_empty() {
+        entries.push(("fallos.log", &crashes));
     }
     write_zip(&zip_path, &entries)?;
     Ok(zip_path)

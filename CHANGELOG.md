@@ -26,6 +26,12 @@ versioning: [SemVer](https://semver.org/).
 - The window repaints faster, so scrolling and progress updates use less CPU.
 
 ### Fixed
+- **Hidden photos** (the iPhone's Hidden album) no longer appear among the rest in the Photos tab. They have their
+  own filter, shown only when there are any; when reviewing what will be freed they are counted but covered.
+- **The backup no longer stops silently:** after an unexpected error iCopy says so, records it in the log
+  and `fallos.log`, and starts again on its own. An interrupted deletion always needs a new review.
+- **Damaged settings** (for example, after a power cut) are restored from a copy kept with every change
+  (`config.bak.json`). Without a copy, the damaged file is kept and never overwritten.
 - Packaging for Mac and signing of releases pointed to tools that had been renamed, and would have failed.
 - Free up iCloud space: if the review expires (30 minutes without confirming), the wizard now says so and
   asks you to review again. Previously it still let you confirm and stayed on "Running" without deleting anything.

@@ -15,6 +15,29 @@ pub fn write(data_dir: &Path, line: &str) {
     }
 }
 
+/// Largest crash log kept; past it, it starts over.
+const MAX_CRASH_LOG: u64 = 256 * 1024;
+
+/// Records every unexpected error (panic) of any thread in `path`: without a console they would be lost.
+pub fn log_panics(path: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_CRASH_LOG);
+        let _ = path.parent().map(std::fs::create_dir_all);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(&path) {
+            let thread = std::thread::current();
+            let _ = writeln!(
+                f,
+                "{} v{} [{}] {info}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                env!("CARGO_PKG_VERSION"),
+                thread.name().unwrap_or("?"),
+            );
+        }
+        previous(info);
+    }));
+}
+
 /// Returns the most recent `icopia-*.log` file in `<data_dir>/logs`, if any.
 pub fn latest_app_log(data_dir: &Path) -> Option<PathBuf> {
     let dir = data_dir.join("logs");

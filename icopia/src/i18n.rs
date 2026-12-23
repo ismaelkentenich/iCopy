@@ -266,6 +266,18 @@ fn pt_text(k: T) -> &'static str {
         T::HerrRecuperar => "Recuperar o backup",
         T::HerrRecuperarSub => "Reconstrói o registro, conserta arquivos e baixa só o que falta",
         T::DlgRecuperar => "O iCopy vai conferir todos os arquivos da pasta, consertar os danificados e baixar só o que faltar. Nada é apagado. Pode demorar. Começar?",
+        T::FotosOcultas => "Ocultas",
+        T::FotoOculta => "Oculta",
+        T::AvMotorFallo => "O backup parou por um erro inesperado. O iCopy vai tentar de novo em {m} min.",
+        T::AvMotorFalloManual => "O backup parou por um erro inesperado. Escolha Copiar agora para continuar.",
+        T::AvConfigRestaurada => "Seus ajustes estavam danificados e foram recuperados da última cópia.",
+        T::DlgConfigPerdida => "Os ajustes do iCopy estão danificados e não há uma cópia. Suas fotos não foram tocadas: escolha a mesma pasta e entre de novo.
+
+O arquivo danificado foi guardado em:
+{f}",
+        T::DlgConfigIlegible => "O iCopy não consegue ler seus ajustes e vai fechar para não perdê-los.
+
+{e}",
         T::AuditCounts => "Corretos: {ok} · Não encontrados: {missing} · Com outros problemas: {bad}",
         T::RoundStageSummary => "Inventariados: {listed}\nCópias válidas registradas no período: {valid}\nBaixados: {downloaded}\nValidados agora: {copied}\nFalhos: {failed} · Adiados: {deferred}\nPendentes: {pending}\nPróxima checagem: {next}",
         T::LibTabVerificarOtra => "Conferir outra pasta",
@@ -1016,6 +1028,23 @@ textos! {
     HerrRecuperar => "Recuperar la copia", "Recover the backup";
     HerrRecuperarSub => "Reconstruye el registro, repara archivos y baja solo lo que falta", "Rebuilds the registry, repairs files, and downloads only what is missing";
     DlgRecuperar => "iCopy revisará todos los archivos de la carpeta, reparará los dañados y descargará solo lo que falte. No borra nada. Puede tardar. ¿Empezar?", "iCopy will check every file in the folder, repair damaged ones, and download only what is missing. Nothing is deleted. It may take a while. Start?";
+    FotosOcultas => "Ocultas", "Hidden";
+    FotoOculta => "Oculta", "Hidden";
+    AvMotorFallo => "La copia se detuvo por un error inesperado. iCopy la reintentará en {m} min.", "The backup stopped because of an unexpected error. iCopy will try again in {m} min.";
+    AvMotorFalloManual => "La copia se detuvo por un error inesperado. Pulsa Copiar ahora para seguir.", "The backup stopped because of an unexpected error. Choose Copy now to continue.";
+    AvConfigRestaurada => "Tus ajustes estaban dañados y se recuperaron de la última copia.", "Your settings were damaged and were restored from the last copy.";
+    DlgConfigPerdida => "Los ajustes de iCopy están dañados y no hay una copia. Tus fotos no se han tocado: elige la misma carpeta e inicia sesión de nuevo.
+
+El archivo dañado quedó guardado en:
+{f}", "iCopy settings are damaged and there is no copy. Your photos were not touched: choose the same folder and sign in again.
+
+The damaged file was kept at:
+{f}";
+    DlgConfigIlegible => "iCopy no puede leer sus ajustes y se cerrará para no perderlos.
+
+{e}", "iCopy cannot read its settings and will close so they are not lost.
+
+{e}";
     AuditCounts => "Correctos: {ok} · No encontrados: {missing} · Con otros problemas: {bad}", "OK: {ok} · Not found: {missing} · Other issues: {bad}";
     VerifyCancel => "Cancelar", "Cancel";
     SummaryLabel => "Resumen", "Summary";

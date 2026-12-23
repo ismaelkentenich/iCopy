@@ -11,6 +11,8 @@ __pycache__/
 *.db-shm
 *.log
 config.json
+config.*.json
+fallos.log
 sesion/
 borrados.csv
 docs/social/_panel_*.png

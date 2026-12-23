@@ -268,6 +268,28 @@ fn albums_follow_icloud_but_freed_items_keep_theirs() {
     assert_eq!(reg.lock().unwrap().gallery_months().unwrap(), [("2020-05".to_string(), 3)]);
 }
 
+#[test]
+fn hidden_photos_stay_out_of_the_gallery() {
+    let mut e = env();
+    e.assets[0].hidden = true;
+    let reg = e.open();
+    assert!(!reg.lock().unwrap().has_hidden().unwrap(), "nothing saved yet");
+    e.round(&reg);
+    let reg = reg.lock().unwrap();
+    let ids = |q: GalleryQuery| reg.gallery(&q).unwrap().into_iter().map(|i| (i.asset_id, i.hidden)).collect::<Vec<_>>();
+    let no = |id: &str| (id.to_string(), false);
+    let a1 = ("A1".to_string(), true);
+    assert!(reg.has_hidden().unwrap());
+    assert!(!ids(GalleryQuery::default()).contains(&a1));
+    assert_eq!(ids(GalleryQuery::default()).len(), 2);
+    assert_eq!(ids(GalleryQuery { hidden: true, ..Default::default() }), std::slice::from_ref(&a1));
+    // A review lists everything that would be freed, marked so that it can be covered.
+    let mut review = ids(GalleryQuery { ids: Some(vec!["A1".into(), "B2".into()]), ..Default::default() });
+    review.sort();
+    assert_eq!(review, [a1, no("B2")]);
+    assert_eq!(reg.gallery_months().unwrap(), [("2020-05".to_string(), 2)]);
+}
+
 /// Backs up, frees one item, saves the catalog, and loses the registry.
 fn lose_registry(e: &Env, damage: bool) {
     {

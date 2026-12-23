@@ -53,6 +53,9 @@ fn main() {
         .filter(|a| a != "--pause" && a != "--pausa")
         .collect();
     let r = run(&args);
+    if config::take_restored() {
+        eprintln!("\nNote: the settings file was damaged and was restored from its last copy.");
+    }
     if let Err(e) = &r {
         eprintln!("\nError: {e:#}");
     }
