@@ -12,6 +12,8 @@ pub mod panel_gdi;
 pub mod panel_window;
 #[cfg(windows)]
 pub mod taskbar_progress;
+#[cfg(windows)]
+pub mod thumbs;
 pub mod release_thread;
 pub mod state;
 pub mod engine_thread;

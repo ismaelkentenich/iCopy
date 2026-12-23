@@ -38,7 +38,7 @@ def font(name, size):
 def panel(scale, theme):
     output = HERE / f"_panel_{theme}_{scale}.png"
     subprocess.run(
-        ["cargo", "run", "-q", "--example", "panel_social", "--", str(output), str(scale), theme],
+        ["cargo", "run", "-q", "--example", "panel_social", "--", str(output), str(scale), "light" if theme == "claro" else "dark"],
         cwd=CRATE, check=True,
     )
     im = Image.open(output).convert("RGBA")

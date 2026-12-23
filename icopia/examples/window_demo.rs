@@ -10,7 +10,7 @@ mod demo {
     use icopia::release_progress::{ReleasePhase, ReleaseProgress};
     use icopia::tray::panel::{release_view, view, Measurements};
     use icopia::tray::panel_gdi::{
-        self, AccountsView, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, SettingsView, Tab,
+        self, AccountsView, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView, PhotosView, SecondView, SettingsView, Tab,
     };
     use icopia::tray::state::{Detail, Phase, Round, UiState};
     use std::time::Instant;
@@ -24,6 +24,40 @@ mod demo {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+
+    /// Made-up pictures (a colored sky and a sun), one of them unreadable.
+    fn photos(dir: &std::path::Path) -> PhotosView {
+        use icopia::registry::GalleryItem;
+        const NAMES: usize = 24;
+        for n in 0..NAMES {
+            let (w, h) = if n % 3 == 0 { (240usize, 320usize) } else { (320, 240) };
+            let base = [(n * 67 % 200 + 40) as f32, (n * 41 % 160 + 60) as f32, (n * 29 % 140 + 90) as f32];
+            let mut px = Vec::with_capacity(w * h * 3);
+            for y in 0..h {
+                for x in 0..w {
+                    let f = 0.55 + 0.6 * y as f32 / h as f32;
+                    let sun = ((x as f32 - w as f32 * 0.6).powi(2) + (y as f32 - h as f32 * 0.4).powi(2)).sqrt() < 34.0;
+                    px.extend(base.map(|c| if sun { 250 } else { (c * f).min(255.0) as u8 }));
+                }
+            }
+            let mut enc = png::Encoder::new(std::fs::File::create(dir.join(format!("{n}.png"))).unwrap(), w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.write_header().unwrap().write_image_data(&px).unwrap();
+        }
+        std::fs::write(dir.join("raw.heic"), b"x").unwrap();
+        let items = ["2026-08", "2026-07", "2026-05"].iter().enumerate().flat_map(|(m, month)| {
+            (0..[9, 17, 400][m]).map(move |i| GalleryItem {
+                asset_id: format!("{month}{i}"),
+                name: format!("IMG_{:04}", 4900 - m * 500 - i),
+                date: format!("{month}-10T10:00:00+00:00"),
+                path: if i == 6 { "raw.heic".into() } else { format!("{}.png", (m * 9 + i) % NAMES) },
+                video: i % 7 == 3,
+                favorite: i % 5 == 1,
+                local_only: i % 8 == 4,
+            })
+        });
+        PhotosView { root: dir.into(), items: std::sync::Arc::new(items.collect()), ..Default::default() }
     }
 
     pub fn main() {
@@ -93,6 +127,13 @@ mod demo {
                 keep_1y_bytes: 140_000_000_000,
                 quick_largest_first: true,
                 has_deleted_csv: true,
+                second: Some(SecondView {
+                    folder: Some("E:\\Backup iCloud".into()),
+                    connected: true,
+                    files: 24_224,
+                    total: 24_224,
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             let with_history = FreeSpaceView {
@@ -125,6 +166,8 @@ mod demo {
                 free_alert_gb: 10,
                 autostart: true,
                 auto_update: true,
+                mirror: Some("E:\\Backup iCloud".into()),
+                require_second_copy: true,
                 ..Default::default()
             };
             let logs = LogsView {
@@ -155,8 +198,8 @@ mod demo {
                 v.release = release_view(&deleting, now);
                 v
             };
-            let empty = FreeSpaceView { quick_largest_first: true, ..Default::default() };
-            let no_periods = SettingsView { use_periods: false, periods_input: String::new(), ..settings.clone() };
+            let empty = FreeSpaceView { second: Some(SecondView::default()), quick_largest_first: true, ..Default::default() };
+            let no_periods = SettingsView { mirror: None, scroll: panel_gdi::settings_second_scroll(false, height), use_periods: false, periods_input: String::new(), ..settings.clone() };
             let scrolled = |f: &FreeSpaceView| FreeSpaceView { scroll: 10_000, ..f.clone() };
             let set_scrolled = SettingsView { scroll: 10_000, dirty: true, ..settings.clone() };
             #[allow(clippy::type_complexity)]
@@ -176,14 +219,33 @@ mod demo {
             ];
             let bottom = scrolled(&with_history);
             let mut shots = shots;
+            shots.push(("settings_second", Tab::Settings, &calm, &free, &no_periods, &logs, None));
+            shots.push(("backup_single", Tab::Backup, &calm, &empty, &no_periods, &logs, None));
+            for (name, hover) in [("photos", Some(Hit::Photo(1))), ("photos_scrolled", None), ("photos_review", None), ("photos_empty", None)] {
+                shots.push((name, Tab::Photos, &calm, &free, &settings, &logs, hover));
+            }
+            let pictures = tempfile::tempdir().unwrap();
+            let gallery = photos(pictures.path());
             shots.push(("free_bottom", Tab::FreeSpace, &calm, &bottom, &settings, &logs, None));
             let (w, h) = ((width as f32 * scale).round() as i32, (height as f32 * scale).round() as i32);
             let mut l = Canvas::new(w, h);
             for (name, tab, v, fr, set, lg, hover) in shots {
+                let shown = match name {
+                    "photos_scrolled" => PhotosView { scroll: 700, search: "2026".into(), focused: true, ..gallery.clone() },
+                    "photos_review" => PhotosView { review: Some(std::sync::Arc::new(vec![String::new(); 426])), ..gallery.clone() },
+                    "photos_empty" => PhotosView { items: Default::default(), search: "abc".into(), ..gallery.clone() },
+                    _ => gallery.clone(),
+                };
+                if tab == Tab::Photos {
+                    panel_gdi::paint_window(&mut l, tab, v, &accounts, fr, set, lg, &shown, dark, scale, hover, 0.3);
+                    while shown.thumbs.pending() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
                 let mut times: Vec<f64> = (0..40)
                     .map(|_| {
                         let t0 = Instant::now();
-                        panel_gdi::paint_window(&mut l, tab, v, &accounts, fr, set, lg, dark, scale, hover, 0.3);
+                        panel_gdi::paint_window(&mut l, tab, v, &accounts, fr, set, lg, &shown, dark, scale, hover, 0.3);
                         let _ = l.pixels();
                         t0.elapsed().as_secs_f64() * 1000.0
                     })

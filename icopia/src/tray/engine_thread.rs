@@ -7,9 +7,11 @@ use crate::engine::{self, ProgressEvent, RoundEnd, RoundOptions, RoundPolicy};
 use crate::i18n::{miles, t, tf, T};
 use crate::lock;
 use crate::logger;
+use crate::mirror::{self, MirrorEnd};
 use crate::power::KeepAwake;
 use crate::registry::Registry;
-use crate::release::DeleteControl;
+use crate::recover;
+use crate::release::{DeleteControl, SecondCopy};
 use crate::scheduler;
 use crate::source::IcloudSource;
 use crate::tray::release_thread::{self, PendingPlan};
@@ -36,6 +38,10 @@ pub enum Command {
     Verify,
     VerifyPeriods,
     ResetAndVerify,
+    /// Bring the backup back in order: check everything, repair it, and look for files already in the folder.
+    Recover,
+    /// Update the second copy now, without contacting iCloud.
+    Mirror,
     /// Read-only verification against a custom folder (e.g. an external HD where copies were moved).
     VerifyIn(std::path::PathBuf),
     Quit,
@@ -306,6 +312,27 @@ fn event_loop(
                 }
                 continue;
             }
+            Some(Command::Mirror) => {
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => mirror_now(&load_config(), cancel, emit),
+                    Gate::Skip => {}
+                    Gate::Disconnected => return,
+                }
+                continue;
+            }
+            Some(Command::Recover) => {
+                match begin_cancellable(&rx, cancel, &mut deferred) {
+                    Gate::Go => {}
+                    Gate::Skip => continue,
+                    Gate::Disconnected => return,
+                }
+                recover_backup(&load_config(), cancel, emit);
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                paused = false;
+                force = true;
+            }
             None => {}
         }
         if paused {
@@ -337,7 +364,7 @@ fn event_loop(
                     Ok(Command::VerifyIn(folder)) => {
                         verify_in_folder(&load_config(), &folder, cancel, emit)
                     }
-                    Ok(c) if c.is_release() => {
+                    Ok(c) if c.is_release() || matches!(c, Command::Recover | Command::Mirror) => {
                         deferred.push_back(c);
                         break;
                     }
@@ -432,8 +459,13 @@ fn one_round(
             return Some(Duration::from_secs(600));
         }
     };
-    let registry = match open_registry(&dest) {
-        Ok(r) => Mutex::new(r),
+    let registry = match recover::open(&dest, cfg.ensure_account_mirror().as_deref()) {
+        Ok((r, rebuilt)) => {
+            if let Some(r) = rebuilt {
+                notice_err(cfg, emit, rebuilt_text(&r));
+            }
+            Mutex::new(r)
+        }
         Err(e) => {
             emit(UiEvent::State(UiState::no_data(Phase::Error(
                 e.to_string(),
@@ -550,6 +582,7 @@ fn one_round(
                 0,
                 true,
             ),
+            ProgressEvent::Matching { done, total } => (Phase::Verifying { done, total }, None, 0, done == total),
             ProgressEvent::RoundPlan { .. } => return,
         };
         let mut r = throttle.lock().unwrap();
@@ -595,9 +628,12 @@ fn one_round(
         cancel,
         &on_progress,
     );
+    if r.as_ref().is_ok_and(|r| r.end == RoundEnd::Complete) && !cancel.load(Ordering::Relaxed) {
+        engine::sync_albums(&dest, &registry, source.as_mut(), 86_400);
+    }
     drop(source);
     let local_check = if scan_only && r.as_ref().is_ok_and(|r| r.end == RoundEnd::Complete) {
-        Some(audit::verify_periods(&dest, &registry, cancel, periods.as_ref(), &|done, total| {
+        Some(audit::verify_and_repair(&dest, &registry, cancel, periods.as_ref(), cfg.ensure_account_mirror().as_deref(), &|done, total| {
             if done % 50 == 0 || done == total {
                 emit(UiEvent::State(UiState::no_data(Phase::Verifying { done, total })));
             }
@@ -621,7 +657,7 @@ fn one_round(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if now_ts - last_alert >= 86_400 {
-            if let Ok(inv) = reg.release_inventory() {
+            if let Ok(inv) = reg.release_inventory_with(cfg.second_copy_rule() != SecondCopy::Optional) {
                 let sel =
                     crate::criteria::select(&inv, &crate::criteria::Criteria::KeepDays(30), now_ts);
                 let threshold = cfg.free_alert_gb.saturating_mul(1_000_000_000);
@@ -657,16 +693,21 @@ fn one_round(
         e.detail.next_round = wait.map(|d| engine::now() + d.as_secs() as i64);
         UiEvent::State(e)
     };
+    let last_state = std::cell::RefCell::new(None);
+    let emit_last = |e: UiEvent| {
+        *last_state.borrow_mut() = Some(e.clone());
+        emit(e);
+    };
     let out = match r {
         Err(_) if cancel.load(Ordering::Relaxed) => {
-            emit(state(Phase::Paused, None));
+            emit_last(state(Phase::Paused, None));
             None
         }
         Err(e) => {
             logger::write(&data_dir, &format!("ERROR in round: {e:#}"));
             let _ = reg.save_meta("last_stage_summary", &format!("{}\nERROR: {e:#}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
             let wait = Some(Duration::from_secs(900));
-            emit(state(Phase::Error(e.to_string()), wait));
+            emit_last(state(Phase::Error(e.to_string()), wait));
             wait
         }
         Ok(r) => {
@@ -746,11 +787,19 @@ fn one_round(
                     }
                 }
             }
-            emit(state(phase, wait));
+            emit_last(state(phase, wait));
             wait
         }
     };
     drop(reg);
+    // Also after a failed round (no internet, expired session): it only needs the files already here.
+    if !scan_only && !cancel.load(Ordering::Relaxed) && dest.is_dir() {
+        second_copy(cfg, &dest, &registry, cancel, emit);
+        if let Some(e) = last_state.take() {
+            emit(e);
+        }
+    }
+    drop(registry);
     drop(_lock);
     if verify_due && !cancel.load(Ordering::Relaxed) {
         verify(cfg, cancel, emit);
@@ -781,6 +830,73 @@ fn one_round(
     out
 }
 
+/// Catalog, registry copy, and second copy. Says something only when it fails or copied files.
+fn second_copy(cfg: &Config, dest: &Path, registry: &Mutex<Registry>, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    let before = mirror::status(&registry.lock().unwrap()).map(|s| s.end);
+    let totals = registry.lock().unwrap().progress().unwrap_or_default();
+    let last = std::cell::Cell::new(None::<Instant>);
+    let r = mirror::finish(dest, registry, cfg, cancel, &|done, total| {
+        if total > 0 && (done == total || last.get().is_none_or(|t| t.elapsed() >= Duration::from_millis(250))) {
+            last.set(Some(Instant::now()));
+            emit(UiEvent::State(UiState::with_progress(Phase::Mirroring { done, total }, &totals)));
+        }
+    });
+    let Some(r) = r else { return };
+    let folder = cfg.mirror.as_deref().map(|m| m.display().to_string()).unwrap_or_default();
+    match r.end {
+        MirrorEnd::Missing if before != Some(r.end) => notice_err(cfg, emit, tf(T::AvSegundaFalta, &[("d", &folder)])),
+        MirrorEnd::NoSpace if before != Some(r.end) => notice_err(cfg, emit, tf(T::AvSinEspacio, &[("d", &folder)])),
+        MirrorEnd::Complete if r.copied > 0 => notice_info(cfg, emit, tf(T::AvSegundaLista, &[("n", &miles(r.copied as u64))])),
+        _ => {}
+    }
+}
+
+fn mirror_now(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    let Some(dest) = cfg.account_dest().filter(|d| d.is_dir()) else { return };
+    let Ok(Some(_lock)) = lock::try_acquire(&dest.join(".icopia")) else {
+        notice_info(cfg, emit, t(T::AvCopiaEnMarcha));
+        return;
+    };
+    let _awake = KeepAwake::activate();
+    if let Ok(reg) = open_registry(&dest) {
+        second_copy(cfg, &dest, &Mutex::new(reg), cancel, emit);
+    }
+    emit_summary(cfg, Phase::Idle, emit);
+}
+
+fn rebuilt_text(r: &recover::Rebuilt) -> String {
+    tf(T::AvReconstruido, &[("n", &miles(r.items as u64)), ("r", &miles(r.repaired as u64)), ("m", &miles(r.missing as u64))])
+}
+
+/// First half of "Recover backup": registry and files. The forced round that follows downloads what is missing.
+fn recover_backup(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
+    let Ok(Some(dest)) = cfg.ensure_account_dest() else { return };
+    let data_dir = dest.join(".icopia");
+    {
+        let Ok(Some(_lock)) = lock::try_acquire(&data_dir) else {
+            notice_info(cfg, emit, t(T::AvCopiaEnMarcha));
+            return;
+        };
+        emit(UiEvent::State(UiState::no_data(Phase::Verifying { done: 0, total: 0 })));
+        logger::write(&data_dir, "INFO backup recovery started");
+        match recover::open(&dest, cfg.ensure_account_mirror().as_deref()) {
+            Ok((mut reg, rebuilt)) => {
+                if let Some(r) = rebuilt {
+                    notice_err(cfg, emit, rebuilt_text(&r));
+                }
+                if let Err(e) = recover::request_adoption(&mut reg) {
+                    logger::write(&data_dir, &format!("ERROR recovery: {e:#}"));
+                }
+            }
+            Err(e) => {
+                notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &format!("{e:#}"))]));
+                return;
+            }
+        }
+    }
+    verify(cfg, cancel, emit);
+}
+
 fn verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sync)) {
     verify_scoped(cfg, cancel, emit, false);
 }
@@ -802,8 +918,23 @@ fn reset_and_verify(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) +
 fn audit_report(report: &audit::AuditResult) -> String {
     let missing = report.bad.iter().filter(|(_, reason)| reason == "file does not exist").count();
     let mut text = tf(T::AuditCounts, &[("ok", &(report.checked - report.bad.len())), ("missing", &missing), ("bad", &(report.bad.len() - missing))]);
+    if !report.repaired.is_empty() {
+        text.push_str(&format!("\n{}", tf(T::AuditRepaired, &[("n", &report.repaired.len())])));
+    }
+    if !report.lost.is_empty() {
+        text.push_str(&format!("\n{}", tf(T::AuditLost, &[("n", &report.lost.len())])));
+    }
     for (path, reason) in &report.bad {
         text.push_str(&format!("\n{path}: {reason}"));
+    }
+    text
+}
+
+fn with_repairs(r: &audit::AuditResult, mut text: String) -> String {
+    for (key, n) in [(T::AuditRepaired, r.repaired.len()), (T::AuditLost, r.lost.len())] {
+        if n > 0 {
+            text.push_str(&format!("\n{}", tf(key, &[("n", &miles(n as u64))])));
+        }
     }
     text
 }
@@ -828,7 +959,8 @@ fn verify_scoped(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sy
     };
     let reg = Mutex::new(reg);
     logger::write(&data_dir, "INFO full verification started");
-    let r = audit::verify_periods(&dest, &reg, cancel, periods.as_ref(), &|d, t| {
+    let mirror = cfg.ensure_account_mirror();
+    let r = audit::verify_and_repair(&dest, &reg, cancel, periods.as_ref(), mirror.as_deref(), &|d, t| {
         if d % 50 == 0 || d == t {
             emit(UiEvent::State(UiState::no_data(Phase::Verifying {
                 done: d,
@@ -860,7 +992,7 @@ fn verify_scoped(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sy
             notice_info(
                 cfg,
                 emit,
-                tf(T::AvVerificado, &[("n", &miles(res.checked as u64))]),
+                with_repairs(&res, tf(T::AvVerificado, &[("n", &miles(res.checked as u64))])),
             );
         }
         Ok(res) => {
@@ -882,12 +1014,31 @@ fn verify_scoped(cfg: &Config, cancel: &AtomicBool, emit: &(dyn Fn(UiEvent) + Sy
             notice_err(
                 cfg,
                 emit,
-                tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))]),
+                with_repairs(&res, tf(T::AvDanados, &[("n", &miles(res.bad.len() as u64))])),
             );
         }
         Err(e) => {
             logger::write(&data_dir, &format!("ERROR full verification failed: {e:#}"));
             notice_err(cfg, emit, tf(T::AvNoVerificado, &[("e", &e)]));
+        }
+    }
+    // The full check covers both copies; what is damaged in the second one is copied again.
+    if let Some(m) = mirror.filter(|_| !selected && !cancel.load(Ordering::Relaxed)) {
+        let checked = mirror::verify_copy(&dest, &reg, &m, cancel, &|done, total| {
+            if done % 50 == 0 || done == total {
+                emit(UiEvent::State(UiState::no_data(Phase::Verifying { done, total })));
+            }
+        });
+        match checked {
+            Ok(bad) => {
+                for (path, m) in &bad {
+                    logger::write(&data_dir, &format!("CORRUPT in the second copy {path}: {m}"));
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    second_copy(cfg, &dest, &reg, cancel, emit);
+                }
+            }
+            Err(e) => logger::write(&data_dir, &format!("ERROR checking the second copy: {e:#}")),
         }
     }
     drop(reg);

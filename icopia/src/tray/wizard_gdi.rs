@@ -105,6 +105,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             Control::Hold | Control::Understood => e(12),
             Control::Primary
             | Control::Secondary
+            | Control::ViewPhotos
             | Control::ViewList
             | Control::OpenFolder
             | Control::HideToTray
@@ -456,6 +457,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             Control::Hold => {}
             Control::Primary
             | Control::Secondary
+            | Control::ViewPhotos
             | Control::ViewList
             | Control::OpenFolder
             | Control::HideToTray
@@ -895,6 +897,7 @@ pub fn paint(l: &mut Canvas, a: &Wizard, dark: bool, scale: f32, t_sec: f64, now
             }
             Control::Primary
             | Control::Secondary
+            | Control::ViewPhotos
             | Control::ViewList
             | Control::OpenFolder
             | Control::HideToTray
@@ -960,6 +963,12 @@ fn plan_rows(a: &Wizard) -> Vec<(Option<&'static str>, String, Tone)> {
     if !r.top_years.is_empty() {
         let parts: Vec<String> = r.top_years.iter().map(|(y, _, b)| format!("{y} ({})", bytes_dec(*b))).collect();
         v.push((None, tf(T::AsTopPeriodos, &[("s", &parts.join(" · "))]), Tone::Normal));
+    }
+    if r.items > 0 {
+        v.push(if r.second_copy { (Some(CHECK), t(T::AsDosCopias).to_string(), Tone::Good) } else { (Some(WARN), t(T::AsUnaCopia).to_string(), Tone::Warn) });
+    }
+    if r.no_second_copy > 0 {
+        v.push((Some(WARN), tf(T::AsFaltaSegunda, &[("n", &miles(r.no_second_copy))]), Tone::Warn));
     }
     if r.excluded_reverification > 0 {
         v.push((Some(WARN), tf(T::AsExcluidosReverif, &[("n", &miles(r.excluded_reverification))]), Tone::Warn));

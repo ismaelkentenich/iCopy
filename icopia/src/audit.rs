@@ -1,6 +1,8 @@
 //! "Verify all": re-checks everything copied and reschedules damaged or missing files.
 use crate::config::Config;
 use crate::layout;
+use crate::logger;
+use crate::mirror;
 use crate::registry::Registry;
 use crate::verify;
 use std::path::{Path, PathBuf};
@@ -42,8 +44,12 @@ pub fn resolve_verify_target(chosen: &Path, cfg: &Config) -> Option<(PathBuf, Pa
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct AuditResult {
     pub checked: usize,
-    /// (relative path, reason)
+    /// (relative path, reason): downloaded again on the next backup if still in iCloud.
     pub bad: Vec<(String, String)>,
+    /// Damaged or missing files brought back from the second copy.
+    pub repaired: Vec<String>,
+    /// Of `bad`: no longer in iCloud and not in the second copy, so they cannot be recovered from there.
+    pub lost: Vec<String>,
 }
 
 pub fn verify_all(
@@ -62,6 +68,18 @@ pub fn verify_periods(
     periods: Option<&std::collections::BTreeSet<(i32, u8)>>,
     progress: &dyn Fn(usize, usize),
 ) -> anyhow::Result<AuditResult> {
+    verify_and_repair(dest, registry, cancel, periods, None, progress)
+}
+
+/// Like `verify_periods`, repairing from the second copy (`mirror`) what is damaged or missing.
+pub fn verify_and_repair(
+    dest: &Path,
+    registry: &Mutex<Registry>,
+    cancel: &AtomicBool,
+    periods: Option<&std::collections::BTreeSet<(i32, u8)>>,
+    mirror: Option<&Path>,
+    progress: &dyn Fn(usize, usize),
+) -> anyhow::Result<AuditResult> {
     let parts = registry.lock().unwrap().verified_parts_in(periods)?;
     let total = parts.len();
     let mut r = AuditResult::default();
@@ -74,9 +92,25 @@ pub fn verify_periods(
             Ok(_) => Some("content changed (different SHA-256)".to_string()),
             Err(f) => Some(f.to_string()),
         };
+        if let (Some(m), Some(second)) = (&reason, mirror) {
+            // Even if this file fails to come back, the rest of the check goes on.
+            if mirror::repair(dest, second, p, cancel).unwrap_or(false) {
+                logger::write(&dest.join(".icopia"), &format!("OK repaired from the second copy {}: {m}", p.path));
+                r.repaired.push(p.path.clone());
+                r.checked += 1;
+                progress(r.checked, total);
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
         if let Some(mut m) = reason {
+            if !registry.lock().unwrap().in_icloud(&p.asset_id)? {
+                r.lost.push(p.path.clone());
+            }
             registry.lock().unwrap().mark_for_redownload(&p.asset_id, p.kind, &m)?;
-            if let Err(e) = quarantine_damaged(dest, &p.path) {
+            if let Err(e) = mirror::set_aside(dest, &p.path, "danados") {
                 m = format!("{m} (could not quarantine: {e})");
             }
             r.bad.push((p.path.clone(), m));
@@ -114,26 +148,6 @@ pub fn verify_folder_readonly(
         progress(r.checked, total);
     }
     Ok(r)
-}
-
-/// Moves a damaged file to `<dest>\.icopia\danados\<unix>_<name>` so it is never
-/// adopted as good again. Does nothing if it no longer exists.
-fn quarantine_damaged(dest: &Path, rel_path: &str) -> std::io::Result<()> {
-    let src = layout::on_disk(dest, rel_path);
-    if !src.exists() {
-        return Ok(());
-    }
-    let dir = dest.join(".icopia").join("danados");
-    std::fs::create_dir_all(&dir)?;
-    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let unix = chrono::Utc::now().timestamp();
-    let mut final_dest = dir.join(format!("{unix}_{name}"));
-    let mut n = 2;
-    while final_dest.exists() {
-        final_dest = dir.join(format!("{unix}_{n}_{name}"));
-        n += 1;
-    }
-    std::fs::rename(&src, &final_dest)
 }
 
 #[cfg(test)]

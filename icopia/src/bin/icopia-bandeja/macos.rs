@@ -76,7 +76,7 @@ fn launch_login(tx: &mpsc::Sender<Command>, cancel: &AtomicBool, already_paused:
 
 /// Second menu line while copying: "64 % · 182 of 285 GB".
 fn detail(e: &UiState) -> Option<String> {
-    let copying = matches!(e.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. });
+    let copying = matches!(e.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. });
     let p = e.percent()?;
     copying.then(|| {
         let gb = |b: u64| b as f64 / 1e9;
@@ -232,7 +232,7 @@ pub fn main() {
                     Phase::Listing { .. } | Phase::Copying { .. } => login_open = false,
                     _ => {}
                 }
-                copying = matches!(e.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. });
+                copying = matches!(e.phase, Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. });
 
                 if last_tooltip.elapsed() >= Duration::from_secs(1) {
                     last_tooltip = Instant::now();

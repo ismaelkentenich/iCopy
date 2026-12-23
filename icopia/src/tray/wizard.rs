@@ -70,6 +70,10 @@ pub struct PlanSummary {
     pub unverified: u64,
     pub non_releasable: u64,
     pub atypical: u64,
+    /// Left out because the second copy does not have them yet.
+    pub no_second_copy: u64,
+    /// Everything proposed is verified in two places.
+    pub second_copy: bool,
     /// `.icopia\plan_liberar.csv`
     pub list: Option<PathBuf>,
     /// Largest capture years in this plan: `(year, items, bytes)`, sorted by bytes descending.
@@ -130,6 +134,8 @@ pub enum Action {
     Pause(bool),
     CancelDelete,
     OpenFile(PathBuf),
+    /// Show in the gallery the photos of this plan (CSV).
+    ShowPhotos(PathBuf),
     OpenUrl(String),
     OpenFolder,
     HideToTray,
@@ -156,6 +162,7 @@ pub enum Control {
     ToggleWholeYear(i32),
     Month(i32, u8),
     MediaFilter(ReleaseMedia),
+    ViewPhotos,
     ViewList,
     OpenFolder,
     Understood,
@@ -625,8 +632,9 @@ impl Wizard {
             Step::Review => {
                 if let ReviewState::Ready(r) = &self.review {
                     if r.list.is_some() && r.items > 0 {
-                        v.push((Control::ViewList, Rect::new(M, 520, 152, 34)));
-                        v.push((Control::OpenFolder, Rect::new(M + 162, 520, 152, 34)));
+                        v.push((Control::ViewPhotos, Rect::new(M, 572, 152, 34)));
+                        v.push((Control::ViewList, Rect::new(M + 162, 572, 152, 34)));
+                        v.push((Control::OpenFolder, Rect::new(M + 324, 572, 152, 34)));
                     }
                 }
             }
@@ -739,6 +747,7 @@ impl Wizard {
                 }
             }
             Control::Month(y, m) => format!("{y:04}-{m:02}"),
+            Control::ViewPhotos => t(T::AsVerFotos).into(),
             Control::ViewList => t(T::AsVerLista).into(),
             Control::OpenFolder => t(T::AsAbrirCarpetas).into(),
             Control::Understood => t(T::AsEntiendo).into(),
@@ -891,6 +900,11 @@ impl Wizard {
                 self.step = Step::Choose;
                 self.focus = Some(Control::Primary);
                 return Some(Action::Discard);
+            }
+            (_, Control::ViewPhotos) => {
+                if let ReviewState::Ready(r) = &self.review {
+                    return r.list.clone().map(Action::ShowPhotos);
+                }
             }
             (_, Control::ViewList) => {
                 if let ReviewState::Ready(r) = &self.review {
@@ -1155,6 +1169,7 @@ mod tests {
             assert_eq!((a.step, a.footer_text(Control::Primary)), (Step::Review, Some("Cancelar")));
             a.event(ReleaseEvent::Plan(PlanSummary { items: 4, bytes: 4_000, list: Some("plan.csv".into()), ..Default::default() }));
             assert!(a.controls().iter().any(|(c, _)| *c == Control::ViewList));
+            assert_eq!(a.activate(Control::ViewPhotos), Some(Action::ShowPhotos("plan.csv".into())));
             assert_eq!(a.activate(Control::ViewList), Some(Action::OpenFile("plan.csv".into())));
             a.activate(Control::Primary);
             assert_eq!(a.step, Step::Confirm);

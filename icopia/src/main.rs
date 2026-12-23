@@ -6,10 +6,12 @@ use icopia::criteria::Criteria;
 use icopia::download;
 use icopia::engine::{self, ListingResult, ProgressEvent, RoundEnd, RoundOptions};
 use icopia::lock;
+use icopia::mirror::{self, BadMirror, MirrorEnd};
 use icopia::login::{LoginFlow, Step};
 use icopia::model::PERSONAL_LIBRARY;
 use icopia::power::KeepAwake;
 use icopia::registry::Registry;
+use icopia::recover;
 use icopia::release;
 use icopia::release_progress::{self, ReleasePhase, Tracker};
 use icopia::source::IcloudSource;
@@ -31,6 +33,11 @@ Usage:
   icopia copy [--periods SPEC]   Copy and verify any missing files
   icopia status                  Summary of backed-up items
   icopia verify [--periods SPEC | --dir <folder>] Validate local copies (all by default)
+  icopia mirror <folder> | --off Set (or stop using) a second copy on another disk or NAS
+  icopia mirror                  Update the second copy now
+  icopia recover [--redownload-unproven]
+                                 Rebuild the registry from the folder, repair damaged files, and
+                                 download only what is missing
   icopia free [--days N | --years 2011-2019,2021 | --until-year 2025]
                                  Delete already-copied & verified items from iCloud
                                  (asks confirmation; always keeps at least the last 30 days)
@@ -72,6 +79,8 @@ fn run(args: &[String]) -> Result<()> {
         Some("scan") | Some("varrer") => cmd_copy(args),
         Some("status") | Some("estado") => cmd_status(),
         Some("verify") | Some("verificar") => cmd_verify(&args[1..]),
+        Some("mirror") | Some("espejo") => cmd_mirror(args.get(1)),
+        Some("recover") | Some("recuperar") => cmd_recover(args),
         Some("free") | Some("liberar") => cmd_free(args),
         Some("restore") | Some("restaurar") => cmd_restore(args),
         _ => {
@@ -276,7 +285,95 @@ fn cmd_status() -> Result<()> {
     let cfg = Config::load()?;
     let dest = dest_of(&cfg)?;
     println!("Destination: {}", dest.display());
-    print_summary(&open_registry(&dest)?)
+    let reg = open_registry(&dest)?;
+    print_summary(&reg)?;
+    if let Some(m) = cfg.account_mirror() {
+        let s = reg.second_copy_stats()?;
+        let connected = if m.is_dir() { "" } else { " (not connected)" };
+        println!("Second copy: {} of {} files in {}{connected}", s.files, s.total, m.display());
+    }
+    let unproven = reg.unproven_count()?;
+    if unproven > 0 {
+        println!("Found in the folder but not compared with iCloud: {unproven} (never freed from iCloud; `icopia recover --redownload-unproven` compares them)");
+    }
+    Ok(())
+}
+
+fn cmd_mirror(arg: Option<&String>) -> Result<()> {
+    let mut cfg = Config::load()?;
+    if arg.map(String::as_str) == Some("--off") {
+        cfg.mirror = None;
+        cfg.save()?;
+        println!("Second copy turned off. Its files were not touched.");
+        return Ok(());
+    }
+    if let Some(folder) = arg {
+        let folder = PathBuf::from(folder);
+        mirror::check_folder(&folder, &cfg.all_dests()).map_err(|e| match e {
+            BadMirror::NotFound => anyhow!("Folder not found: {}", folder.display()),
+            BadMirror::Overlaps => anyhow!("The second copy must be outside the backup folder"),
+        })?;
+        if cfg.dest.as_ref().is_some_and(|d| mirror::same_drive(d, &folder)) {
+            println!("WARNING: it is on the same drive as the backup; if that drive fails, both copies are lost.");
+        }
+        cfg.mirror = Some(folder);
+        cfg.save()?;
+    }
+    if cfg.mirror.is_none() {
+        bail!("Usage: icopia mirror <folder>");
+    }
+    let dest = dest_of(&cfg)?;
+    let _lock = lock::try_acquire(&dest.join(".icopia"))?.context("A backup is currently running; try again later.")?;
+    let registry = Mutex::new(open_registry(&dest)?);
+    finish_backup(&cfg, &dest, &registry)
+}
+
+/// Catalog, registry copy, and second copy (if configured).
+fn finish_backup(cfg: &Config, dest: &Path, registry: &Mutex<Registry>) -> Result<()> {
+    let r = mirror::finish(dest, registry, cfg, &AtomicBool::new(false), &|done, total| {
+        if total > 0 && (done % 20 == 0 || done == total) {
+            eprint!("\rSecond copy {done}/{total}...");
+        }
+    });
+    if let Some(r) = r {
+        eprintln!();
+        println!("Second copy: {} of {} files ({} new, {} failed)", r.present, r.total, r.copied, r.failed.len());
+        for (path, m) in r.failed.iter().take(20) {
+            println!("  - {path}: {m}");
+        }
+        match r.end {
+            MirrorEnd::Missing => println!("WARNING: the second copy is not connected."),
+            MirrorEnd::NoSpace => println!("WARNING: not enough free space for the second copy."),
+            MirrorEnd::Complete | MirrorEnd::Cancelled => {}
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recover(args: &[String]) -> Result<()> {
+    let cfg = Config::load()?;
+    let dest = dest_of(&cfg)?;
+    {
+        let _lock = lock::try_acquire(&dest.join(".icopia"))?.context("A backup is currently running; try again later.")?;
+        let second = cfg.ensure_account_mirror();
+        let (mut reg, rebuilt) = recover::open(&dest, second.as_deref())?;
+        if let Some(r) = rebuilt {
+            println!("Registry rebuilt: {} items, {} files from the second copy, {} missing", r.items, r.repaired, r.missing);
+        }
+        recover::request_adoption(&mut reg)?;
+        if args.iter().any(|a| a == "--redownload-unproven") {
+            println!("Files to download again and compare: {}", reg.redownload_unproven()?);
+        }
+        let registry = Mutex::new(reg);
+        let r = audit::verify_and_repair(&dest, &registry, &AtomicBool::new(false), None, second.as_deref(), &|done, total| {
+            if done % 100 == 0 || done == total {
+                eprint!("\rChecking {done}/{total}...");
+            }
+        })?;
+        eprintln!();
+        println!("Checked: {}   Repaired from the second copy: {}   To download again: {}   In neither place: {}", r.checked, r.repaired.len(), r.bad.len() - r.lost.len(), r.lost.len());
+    }
+    cmd_copy(&["copy".to_string()])
 }
 
 fn cmd_copy(args: &[String]) -> Result<()> {
@@ -297,7 +394,11 @@ fn cmd_copy(args: &[String]) -> Result<()> {
     let _lock = lock::try_acquire(&data_dir)?
         .context("Another backup is already running (tray icon?). Pause it first.")?;
     let _power = KeepAwake::activate();
-    let registry = Mutex::new(open_registry(&dest)?);
+    let (reg, rebuilt) = recover::open(&dest, cfg.ensure_account_mirror().as_deref())?;
+    if let Some(r) = rebuilt {
+        println!("Registry rebuilt: {} items, {} files from the second copy, {} missing", r.items, r.repaired, r.missing);
+    }
+    let registry = Mutex::new(reg);
     if !scan_only {
         registry.lock().unwrap().retry_now()?;
     }
@@ -319,6 +420,7 @@ fn cmd_copy(args: &[String]) -> Result<()> {
         ProgressEvent::RefreshingLinks { n, done, total } => {
             eprint!("\r[{done}/{total}] Refreshing links ({n})...                    ")
         }
+        ProgressEvent::Matching { done, total } => eprint!("\rFiles already in the folder: {done}/{total}      "),
         ProgressEvent::RoundPlan { .. } => {}
     };
     loop {
@@ -343,6 +445,9 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             &cancel,
             &progress,
         )?;
+        if r.end == RoundEnd::Complete {
+            engine::sync_albums(&dest, &registry, &mut bridge, 86_400);
+        }
         drop(bridge);
         eprintln!();
         println!(
@@ -395,6 +500,9 @@ fn cmd_copy(args: &[String]) -> Result<()> {
             }
             _ => break,
         }
+    }
+    if !scan_only {
+        finish_backup(&cfg, &dest, &registry)?;
     }
     let guard = registry.lock().unwrap();
     print_summary(&guard)
@@ -461,7 +569,8 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let _lock =
         lock::try_acquire(&data_dir)?.context("A backup is currently running; try again later.")?;
     let registry = Mutex::new(open_registry(&dest)?);
-    let r = audit::verify_periods(&dest, &registry, &AtomicBool::new(false), periods.as_ref(), &|done, total| {
+    let second = cfg.ensure_account_mirror();
+    let r = audit::verify_and_repair(&dest, &registry, &AtomicBool::new(false), periods.as_ref(), second.as_deref(), &|done, total| {
         if done % 100 == 0 || done == total {
             eprint!("\rVerifying {done}/{total}...");
         }
@@ -469,7 +578,14 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     eprintln!();
     if r.bad.is_empty() {
         println!("All good: {} files verified.", r.checked);
-    } else {
+    }
+    if !r.repaired.is_empty() {
+        println!("{} files repaired from the second copy.", r.repaired.len());
+    }
+    if !r.lost.is_empty() {
+        println!("{} files are no longer in iCloud or in the second copy.", r.lost.len());
+    }
+    if !r.bad.is_empty() {
         println!(
             "{} damaged or missing files (will be re-downloaded on next backup):",
             r.bad.len()
@@ -477,6 +593,16 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         for (path, m) in r.bad.iter().take(20) {
             println!("  - {path}: {m}");
         }
+    }
+    if let Some(m) = second.filter(|_| periods.is_none()) {
+        let bad = mirror::verify_copy(&dest, &registry, &m, &AtomicBool::new(false), &|done, total| {
+            if done % 100 == 0 || done == total {
+                eprint!("\rVerifying the second copy {done}/{total}...");
+            }
+        })?;
+        eprintln!();
+        println!("Second copy: {} damaged or missing files (copied again now).", bad.len());
+        finish_backup(&cfg, &dest, &registry)?;
     }
     Ok(())
 }
@@ -682,13 +808,15 @@ fn free_with_registry(
             bail!("iCloud listing did not complete; nothing will be deleted.")
         }
     }
+    engine::sync_albums(dest, registry, &mut bridge, 0);
+    let second = cfg.second_copy_rule();
     println!("Re-verifying each file on disk before proposing anything...");
     let plan =
-        release::prepare_criteria(dest, registry, criteria, engine::now(), &|done, total| {
+        release::prepare_with_copies(dest, registry, criteria, engine::now(), &second, &|done, total| {
             if done % 100 == 0 || done == total {
                 eprint!("\r  {done}/{total}");
             }
-        })?;
+        }, &cancel)?;
     eprintln!();
     println!("\n=== Free space in iCloud ===");
     println!(
@@ -698,6 +826,11 @@ fn free_with_registry(
     );
     if let (Some(a), Some(b)) = (plan.ready.first(), plan.ready.last()) {
         println!("Dates: {} -> {}", &a.date[..10], &b.date[..10]);
+    }
+    if plan.second_copy {
+        println!("All of them are verified in both copies. Left out, not in the second copy yet: {}", plan.no_second_copy);
+    } else if !plan.ready.is_empty() {
+        println!("WARNING: after this, the copy on this PC will be the only one you have.");
     }
     if plan.atypical > 0 {
         println!(
@@ -759,6 +892,7 @@ fn free_with_registry(
         eprint!("\r  deleted {done}/{total}")
     })?;
     eprintln!();
+    icopia::catalog::save(dest, &mut registry.lock().unwrap())?;
     println!("Deleted from iCloud: {}", r.deleted);
     if !r.failed.is_empty() {
         println!(

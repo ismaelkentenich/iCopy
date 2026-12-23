@@ -773,3 +773,46 @@ def test_atomic_writes_apply_to_pyicloud(monkeypatch):
     ib.enable_atomic_writes()
     assert session_mod.open is ib.open_session
     assert http.cookiejar.LWPCookieJar is ib.AtomicCookieJar
+
+
+def test_favorite_and_hidden_flags():
+    v = {AssetVersionSize.ORIGINAL: V(1, "u", "public.heic")}
+    j = ib.asset_to_json(FakeAsset(versions=v, fields={"isFavorite": {"value": 1}, "isHidden": {"value": 0}}), "PrimarySync")
+    assert (j["favorite"], j["hidden"]) == (True, False)
+    j = ib.asset_to_json(FakeAsset(versions=v), "PrimarySync")
+    assert (j["favorite"], j["hidden"]) == (False, False)
+
+
+class AlbumLib:
+    params: dict = {}
+    session = None
+    service_endpoint = "https://x"
+    zone_id = {"zoneName": "PrimarySync"}
+
+    def _fetch_folders(self):
+        return [("Trips/Lisbon", {"recordName": "AL1"}), ("Family", {"recordName": "AL2"}),
+                ("Family", {"recordName": "AL3"})]
+
+
+def test_albums_keep_folders_and_repeated_names(output, monkeypatch):
+    content = {"AL1": ["A1", "A2", "A1"], "AL2": [], "AL3": ["A2"]}
+    monkeypatch.setattr(ib.PhotoAlbum, "photos",
+                        property(lambda a: iter([FakeAsset(id=i) for i in content[a.obj_type.split(":")[1]]])))
+    b = ib.Bridge("me@x.com", "c", factory=lambda _p: ApiWithLibs())
+    b.libraries = lambda: [("PrimarySync", AlbumLib())]
+    b.handle({"cmd": "albums"})
+    out = lines(output)
+    assert [(o["album"]["id"], o["album"]["name"], o["album"]["items"]) for o in out[:-1]] == [
+        ("AL1", "Trips/Lisbon", ["A1", "A2"]), ("AL2", "Family", []), ("AL3", "Family", ["A2"])]
+    assert out[-1] == {"ok": True, "total": 3}
+
+
+def test_albums_failure_is_not_reported_as_complete(output, monkeypatch):
+    def broken(_a):
+        raise ValueError("network")
+    monkeypatch.setattr(ib.PhotoAlbum, "photos", property(broken))
+    b = ib.Bridge("me@x.com", "c", factory=lambda _p: None)
+    b.libraries = lambda: [("PrimarySync", AlbumLib())]
+    with pytest.raises(ValueError):
+        b.handle({"cmd": "albums"})
+    assert lines(output) == []

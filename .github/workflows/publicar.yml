@@ -32,7 +32,7 @@ jobs:
       - name: Sign
         env:
           ICOPY_CLAVE_FIRMA: ${{ secrets.ICOPY_CLAVE_FIRMA }}
-        run: cargo run --release --manifest-path icopia\Cargo.toml --example firmar -- "dist\iCopy-Setup-$env:VERSION.exe"
+        run: cargo run --release --manifest-path icopia\Cargo.toml --example sign -- "dist\iCopy-Setup-$env:VERSION.exe"
       - name: CHANGELOG notes
         run: |
           $lines = Get-Content CHANGELOG.md
@@ -80,7 +80,7 @@ jobs:
       - name: Sign updates
         env:
           ICOPY_CLAVE_FIRMA: ${{ secrets.ICOPY_CLAVE_FIRMA }}
-        run: cargo run --release --manifest-path icopia/Cargo.toml --example firmar -- "dist/iCopy-$VERSION-macos-arm64.zip"
+        run: cargo run --release --manifest-path icopia/Cargo.toml --example sign -- "dist/iCopy-$VERSION-macos-arm64.zip"
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}

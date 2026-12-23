@@ -1,7 +1,7 @@
 //! Persistent registry (SQLite at <dest>\.icopia\registro.db).
 use crate::criteria::InventoryRow;
 use crate::layout;
-use crate::model::{IcloudAsset, PartKind, PERSONAL_LIBRARY};
+use crate::model::{IcloudAlbum, IcloudAsset, PartKind, PERSONAL_LIBRARY};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::BTreeSet;
@@ -57,6 +57,8 @@ pub struct ReleaseCandidates {
     pub unverified: u64,
     /// Items with data in iCloud that icopia does not know how to copy: never proposed.
     pub non_releasable: u64,
+    /// Copied and verified, but not in the second copy yet (only counted when it is required).
+    pub no_second_copy: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -136,6 +138,18 @@ CREATE TABLE IF NOT EXISTS partes(
   estructura_atipica INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(asset_id, tipo)
 );
+CREATE TABLE IF NOT EXISTS segunda_copia(
+  asset_id TEXT NOT NULL,
+  tipo TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  PRIMARY KEY(asset_id, tipo)
+);
+CREATE TABLE IF NOT EXISTS albumes(id TEXT PRIMARY KEY, nombre TEXT NOT NULL, biblioteca TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS album_assets(
+  album_id TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  PRIMARY KEY(album_id, asset_id)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS partes_estado ON partes(estado, proximo_intento);
 CREATE INDEX IF NOT EXISTS partes_estado_tamano ON partes(estado, tamano);
 CREATE TABLE IF NOT EXISTS progreso_cache(
@@ -238,6 +252,11 @@ const VIDEOS_ONLY_SQL: &str = "(?4 IS NULL AND EXISTS(SELECT 1 FROM partes p WHE
 const PHOTOS_ONLY_SQL: &str = "(?4 IS NULL AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original' AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv')))";
 
 const IN_LAST_LIST: &str = "a.visto_en_lista = CAST((SELECT valor FROM meta WHERE clave = 'marca_lista') AS INTEGER)";
+
+/// Every part of asset `a` is recorded in the second copy with the same content.
+const IN_SECOND_COPY: &str = "NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND NOT EXISTS(
+    SELECT 1 FROM segunda_copia s WHERE s.asset_id = p.asset_id AND s.sha256 = p.sha256
+      AND s.tipo = CASE p.tipo WHEN 'alternativa' THEN 'alternative' WHEN 'editada' THEN 'edited' ELSE p.tipo END))";
 
 const JOB_COLUMNS: &str =
     "p.asset_id, p.tipo, a.nombre_base, a.fecha, p.extension, p.tamano, p.url, p.ruta, p.sha_pendiente, p.checksum_apple, p.estructura_atipica";
@@ -350,6 +369,10 @@ impl Registry {
         ensure_column(&con, "assets", "liberable", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_column(&con, "assets", "agregado_unix", "INTEGER")?;
         ensure_column(&con, "partes", "estructura_atipica", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&con, "assets", "favorito", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&con, "assets", "oculto", "INTEGER NOT NULL DEFAULT 0")?;
+        // Found on disk without proof that it is identical to iCloud's: never released from there.
+        ensure_column(&con, "partes", "sin_prueba", "INTEGER NOT NULL DEFAULT 0")?;
         // Release session in which it was deleted: used to restore it as a whole.
         ensure_column(&con, "assets", "sesion_borrado", "TEXT")?;
         Ok(Registry { con })
@@ -360,13 +383,13 @@ impl Registry {
         let added = a.added_date.as_deref().and_then(|t| layout::parse_date(t).ok()).map(|f| f.timestamp()).unwrap_or(f.timestamp());
         let tx = self.con.transaction()?;
         tx.execute(
-            "INSERT INTO assets(id, biblioteca, nombre_base, fecha, fecha_unix, mes, visto_en_lista, liberable, agregado_unix)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO assets(id, biblioteca, nombre_base, fecha, fecha_unix, mes, visto_en_lista, liberable, agregado_unix, favorito, oculto)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET biblioteca = excluded.biblioteca, nombre_base = excluded.nombre_base,
                fecha = excluded.fecha, fecha_unix = excluded.fecha_unix, mes = excluded.mes,
                visto_en_lista = excluded.visto_en_lista, borrado_icloud = NULL, liberable = excluded.liberable,
-               agregado_unix = excluded.agregado_unix",
-            params![a.id, a.library, a.base_name, a.date, f.timestamp(), layout::month_key(&f), mark, a.releasable, added],
+               agregado_unix = excluded.agregado_unix, favorito = excluded.favorito, oculto = excluded.oculto",
+            params![a.id, a.library, a.base_name, a.date, f.timestamp(), layout::month_key(&f), mark, a.releasable, added, a.favorite, a.hidden],
         )?;
         for p in &a.parts {
             tx.execute(UPSERT_PART, params![a.id, p.kind.as_str(), p.extension, p.size as i64, p.checksum, p.url])?;
@@ -586,7 +609,7 @@ impl Registry {
     pub fn mark_verified_with(&mut self, asset_id: &str, kind: PartKind, sha256: &str, atypical: bool) -> Result<()> {
         self.con.execute(
             "UPDATE partes SET estado = 'verificado', sha256 = ?3, intentos = 0, proximo_intento = 0, ultimo_error = NULL,
-               sha_pendiente = NULL, estructura_atipica = ?4
+               sha_pendiente = NULL, estructura_atipica = ?4, sin_prueba = 0
              WHERE asset_id = ?1 AND tipo = ?2",
             params![asset_id, kind.as_str(), sha256, atypical],
         )?;
@@ -660,11 +683,16 @@ impl Registry {
     /// Like `release_candidates`, restricted to these capture years (if provided).
     pub fn release_candidates_in(&self, mark: i64, cutoff_unix: i64, years: Option<&BTreeSet<i32>>) -> Result<ReleaseCandidates> {
         let years_json = years.map(|a| serde_json::to_string(a).expect("years as JSON"));
-        self.release_candidates_filtered(mark, cutoff_unix, IN_YEARS, years_json)
+        self.release_candidates_filtered(mark, cutoff_unix, IN_YEARS, years_json, false)
     }
 
     /// Like `release_candidates`, applying any `Criteria` (days, target size, media filter, years, or months).
     pub fn release_candidates_for(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64) -> Result<ReleaseCandidates> {
+        self.release_candidates_with(mark, criteria, now, false)
+    }
+
+    /// `second_copy`: only items that are also recorded in the second copy.
+    pub fn release_candidates_with(&self, mark: i64, criteria: &crate::criteria::Criteria, now: i64, second_copy: bool) -> Result<ReleaseCandidates> {
         use crate::criteria::{Criteria as C, ReleaseMedia as M};
         let cutoff = criteria.cutoff(now);
         let media_pred = |m: M| match m {
@@ -673,16 +701,16 @@ impl Registry {
             M::Photos => PHOTO_PRED_SQL,
         };
         match criteria {
-            C::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None),
-            C::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None),
-            C::PhotosOnly(_) => self.release_candidates_filtered(mark, cutoff, PHOTOS_ONLY_SQL, None),
+            C::KeepDays(_) => self.release_candidates_filtered(mark, cutoff, IN_YEARS, None, second_copy),
+            C::VideosOnly(_) => self.release_candidates_filtered(mark, cutoff, VIDEOS_ONLY_SQL, None, second_copy),
+            C::PhotosOnly(_) => self.release_candidates_filtered(mark, cutoff, PHOTOS_ONLY_SQL, None, second_copy),
             C::TargetBytes { bytes, largest_first, media } => {
                 let sql = match media {
                     M::All => ALL_ELIGIBLE_SQL,
                     M::Videos => VIDEOS_ONLY_SQL,
                     M::Photos => PHOTOS_ONLY_SQL,
                 };
-                let mut rc = self.release_candidates_filtered(mark, cutoff, sql, None)?;
+                let mut rc = self.release_candidates_filtered(mark, cutoff, sql, None, second_copy)?;
                 if *bytes == 0 {
                     rc.candidates.clear();
                     return Ok(rc);
@@ -703,35 +731,40 @@ impl Registry {
                 rc.candidates.truncate(take);
                 Ok(rc)
             }
-            C::Years(y) => self.release_candidates_in(mark, cutoff, Some(y)),
+            C::Years(y) => {
+                let json = Some(serde_json::to_string(y).expect("years as JSON"));
+                self.release_candidates_filtered(mark, cutoff, IN_YEARS, json, second_copy)
+            }
             C::Months(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
-                self.release_candidates_filtered(mark, cutoff, IN_MONTHS, json)
+                self.release_candidates_filtered(mark, cutoff, IN_MONTHS, json, second_copy)
             }
             C::ExcludeMonths(m) => {
                 let ym: Vec<String> = m.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
-                self.release_candidates_filtered(mark, cutoff, NOT_IN_MONTHS, json)
+                self.release_candidates_filtered(mark, cutoff, NOT_IN_MONTHS, json, second_copy)
             }
             C::PeriodMedia { months, keep, media } => {
                 let ym: Vec<String> = months.iter().map(|(y, mo)| format!("{y:04}-{mo:02}")).collect();
                 let json = Some(serde_json::to_string(&ym).expect("months as JSON"));
                 let base_sql = if *keep { NOT_IN_MONTHS } else { IN_MONTHS };
                 let sql = format!("({base_sql} AND {})", media_pred(*media));
-                self.release_candidates_filtered(mark, cutoff, &sql, json)
+                self.release_candidates_filtered(mark, cutoff, &sql, json, second_copy)
             }
         }
     }
 
-    fn release_candidates_filtered(&self, mark: i64, cutoff_unix: i64, filter_sql: &str, filter_param: Option<String>) -> Result<ReleaseCandidates> {
+    fn release_candidates_filtered(&self, mark: i64, cutoff_unix: i64, filter_sql: &str, filter_param: Option<String>, second_copy: bool) -> Result<ReleaseCandidates> {
+        let second_sql = if second_copy { IN_SECOND_COPY } else { "1 = 1" };
         let mut st = self.con.prepare(&format!(
             "SELECT a.id, a.nombre_base, a.fecha FROM assets a
              WHERE a.biblioteca = ?3 AND a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND MAX(a.fecha_unix, COALESCE(a.agregado_unix, a.fecha_unix)) < ?2
                AND a.liberable = 1 AND {filter_sql}
                AND EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id)
                AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id
-                              AND (p.estado <> 'verificado' OR p.sha256 IS NULL OR p.ruta IS NULL))
+                              AND (p.estado <> 'verificado' OR p.sha256 IS NULL OR p.ruta IS NULL OR p.sin_prueba = 1))
+               AND {second_sql}
              ORDER BY a.fecha_unix",
         ))?;
         let base: Vec<(String, String, String)> = st
@@ -763,7 +796,7 @@ impl Registry {
                  WHERE a.biblioteca = ?3 AND a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND MAX(a.fecha_unix, COALESCE(a.agregado_unix, a.fecha_unix)) < ?2
                    AND a.liberable = 1 AND {filter_sql}
                    AND (NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id)
-                        OR EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estado <> 'verificado'))"
+                        OR EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND (p.estado <> 'verificado' OR p.sin_prueba = 1)))"
             ),
             params![mark, cutoff_unix, PERSONAL_LIBRARY, filter_param],
             |r| r.get(0),
@@ -777,7 +810,23 @@ impl Registry {
             params![mark, cutoff_unix, PERSONAL_LIBRARY, filter_param],
             |r| r.get(0),
         )?;
-        Ok(ReleaseCandidates { candidates, unverified: not_ready as u64, non_releasable: non_releasable as u64 })
+        let no_second_copy: i64 = if second_copy {
+            self.con.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM assets a
+                     WHERE a.biblioteca = ?3 AND a.borrado_icloud IS NULL AND a.visto_en_lista = ?1 AND MAX(a.fecha_unix, COALESCE(a.agregado_unix, a.fecha_unix)) < ?2
+                       AND a.liberable = 1 AND {filter_sql}
+                       AND EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id)
+                       AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND (p.estado <> 'verificado' OR p.sin_prueba = 1))
+                       AND NOT ({IN_SECOND_COPY})"
+                ),
+                params![mark, cutoff_unix, PERSONAL_LIBRARY, filter_param],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
+        Ok(ReleaseCandidates { candidates, unverified: not_ready as u64, non_releasable: non_releasable as u64, no_second_copy: no_second_copy as u64 })
     }
 
     pub fn mark_deleted(&mut self, asset_id: &str, when: &str) -> Result<()> {
@@ -843,18 +892,25 @@ impl Registry {
 
     /// Everything from the last listing still in iCloud, for instant selection calculations.
     pub fn release_inventory(&self) -> Result<Vec<InventoryRow>> {
+        self.release_inventory_with(false)
+    }
+
+    /// `second_copy`: items missing from the second copy count as not copied.
+    pub fn release_inventory_with(&self, second_copy: bool) -> Result<Vec<InventoryRow>> {
+        let second_sql = if second_copy { IN_SECOND_COPY } else { "1 = 1" };
         let Some(mark) = self.list_mark()? else { return Ok(vec![]) };
-        let mut st = self.con.prepare(
+        let mut st = self.con.prepare(&format!(
             "SELECT a.fecha, a.fecha_unix, a.agregado_unix, a.biblioteca = ?2, a.liberable,
                     EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id)
                       AND NOT EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id
-                                     AND (p.estado <> 'verificado' OR p.sha256 IS NULL OR p.ruta IS NULL)),
+                                     AND (p.estado <> 'verificado' OR p.sha256 IS NULL OR p.ruta IS NULL OR p.sin_prueba = 1))
+                      AND {second_sql},
                     COALESCE((SELECT SUM(tamano) FROM partes p WHERE p.asset_id = a.id), 0),
                     EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.estructura_atipica = 1),
                     EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND p.tipo = 'original'
                            AND lower(p.extension) IN ('mov', 'mp4', 'm4v', 'avi', '3gp', 'mkv'))
              FROM assets a WHERE a.borrado_icloud IS NULL AND a.visto_en_lista = ?1",
-        )?;
+        ))?;
         let rows = st.query_map(params![mark, PERSONAL_LIBRARY], |r| {
             let date: String = r.get(0)?;
             Ok(InventoryRow {
@@ -987,6 +1043,374 @@ impl Registry {
     }
 }
 
+/// One file as registered, with everything needed to rebuild the registry (see `catalog`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogPart {
+    pub saved: SavedPart,
+    pub checksum: String,
+    pub unproven: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogAsset {
+    pub id: String,
+    pub library: String,
+    pub base_name: String,
+    pub date: String,
+    pub added_unix: Option<i64>,
+    pub releasable: bool,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub deleted: Option<String>,
+    pub delete_session: Option<String>,
+    pub parts: Vec<CatalogPart>,
+}
+
+/// Verified file for the gallery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GalleryItem {
+    pub asset_id: String,
+    pub name: String,
+    pub date: String,
+    /// Registry relative path of the file to show (the edited version if there is one).
+    pub path: String,
+    pub video: bool,
+    pub favorite: bool,
+    /// No longer in iCloud.
+    pub local_only: bool,
+}
+
+/// Which photos the gallery shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GalleryQuery {
+    /// Prefix of the capture date: `2024`, `2024-07` or `2024-07-15`.
+    pub date: Option<String>,
+    /// Part of the file name or of an album name.
+    pub text: Option<String>,
+    pub favorites: bool,
+    pub videos: bool,
+    /// Only these ids (review before freeing up space).
+    pub ids: Option<Vec<String>>,
+}
+
+/// How much is in the second copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecondCopyStats {
+    pub files: u64,
+    pub total: u64,
+}
+
+const VERIFIED_PART: &str = "p.estado = 'verificado' AND p.ruta IS NOT NULL AND p.sha256 IS NOT NULL";
+const SECOND_COPY_JOIN: &str = "LEFT JOIN segunda_copia s ON s.asset_id = p.asset_id AND s.sha256 = p.sha256
+     AND s.tipo = CASE p.tipo WHEN 'alternativa' THEN 'alternative' WHEN 'editada' THEN 'edited' ELSE p.tipo END";
+
+impl Registry {
+    /// No listing and no items: just created.
+    pub fn is_blank(&self) -> Result<bool> {
+        let any: bool = self.con.query_row("SELECT EXISTS(SELECT 1 FROM assets)", [], |r| r.get(0))?;
+        Ok(!any && self.list_mark()?.is_none())
+    }
+
+    /// Reads the whole file looking for corruption.
+    pub fn check_integrity(&self) -> Result<()> {
+        let r: String = self.con.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        anyhow::ensure!(r == "ok", "damaged registry: {r}");
+        Ok(())
+    }
+
+    /// Consistent copy of the registry at `path` (replaced only once complete).
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        self.con.execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
+        std::fs::File::options().write(true).open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    // --- Second copy ---
+
+    /// Verified files, and whether the second copy has them recorded with the same content.
+    pub fn second_copy_state(&self) -> Result<Vec<(SavedPart, bool)>> {
+        let mut st = self.con.prepare(&format!(
+            "SELECT p.asset_id, p.tipo, p.ruta, p.tamano, p.extension, p.sha256, p.estructura_atipica, s.sha256 IS NOT NULL
+             FROM partes p {SECOND_COPY_JOIN} WHERE {VERIFIED_PART} ORDER BY p.ruta"
+        ))?;
+        let rows = st.query_map([], |r| Ok((saved_from_row(r)?, r.get(7)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Not verified here, not in iCloud any more, but recorded in the second copy.
+    pub fn lost_in_second_copy(&self) -> Result<Vec<SavedPart>> {
+        let join = SECOND_COPY_JOIN.replace("LEFT JOIN", "JOIN").replace("AND s.sha256 = p.sha256", "");
+        let mut st = self.con.prepare(&format!(
+            "SELECT p.asset_id, p.tipo, p.ruta, p.tamano, p.extension, s.sha256, 1
+             FROM partes p {join} WHERE p.estado <> 'verificado' AND p.ruta IS NOT NULL AND p.asset_id NOT IN ({STILL_IN_ICLOUD})"
+        ))?;
+        let rows = st.query_map([], saved_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn second_copy_stats(&self) -> Result<SecondCopyStats> {
+        Ok(self.con.query_row(
+            &format!("SELECT COUNT(s.sha256), COUNT(*) FROM partes p {SECOND_COPY_JOIN} WHERE {VERIFIED_PART}"),
+            [],
+            |r| Ok(SecondCopyStats { files: r.get::<_, i64>(0)? as u64, total: r.get::<_, i64>(1)? as u64 }),
+        )?)
+    }
+
+    pub fn record_second_copy(&mut self, asset_id: &str, kind: PartKind, sha256: &str) -> Result<()> {
+        self.con.execute("INSERT OR REPLACE INTO segunda_copia(asset_id, tipo, sha256) VALUES(?1, ?2, ?3)", params![asset_id, kind.as_str(), sha256])?;
+        Ok(())
+    }
+
+    pub fn forget_second_copy(&mut self, asset_id: &str, kind: PartKind) -> Result<()> {
+        self.con.execute("DELETE FROM segunda_copia WHERE asset_id = ?1 AND tipo = ?2", params![asset_id, kind.as_str()])?;
+        Ok(())
+    }
+
+    /// The second copy lives in `folder`: what was recorded for another folder does not count.
+    pub fn set_second_copy_folder(&mut self, folder: &str) -> Result<()> {
+        if self.read_meta("segunda_copia_carpeta")?.as_deref() != Some(folder) {
+            self.con.execute("DELETE FROM segunda_copia", [])?;
+            self.save_meta("segunda_copia_carpeta", folder)?;
+        }
+        Ok(())
+    }
+
+    // --- Albums ---
+
+    /// Current contents of an album. Items already freed from iCloud keep the album they were in.
+    pub fn save_album(&mut self, a: &IcloudAlbum) -> Result<()> {
+        let tx = self.con.transaction()?;
+        tx.execute(
+            "INSERT INTO albumes(id, nombre, biblioteca) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET nombre = excluded.nombre, biblioteca = excluded.biblioteca",
+            params![a.id, a.name, a.library],
+        )?;
+        tx.execute(&format!("DELETE FROM album_assets WHERE album_id = ?1 AND asset_id IN ({STILL_IN_ICLOUD})"), params![a.id])?;
+        {
+            let mut st = tx.prepare("INSERT OR IGNORE INTO album_assets(album_id, asset_id) VALUES(?1, ?2)")?;
+            for id in &a.items {
+                st.execute(params![a.id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After reading all albums: those not in `seen` were deleted in iCloud (kept only for freed items).
+    pub fn drop_albums_except(&mut self, seen: &BTreeSet<String>) -> Result<()> {
+        let seen = serde_json::to_string(seen)?;
+        let tx = self.con.transaction()?;
+        tx.execute(
+            &format!("DELETE FROM album_assets WHERE album_id NOT IN (SELECT value FROM json_each(?1)) AND asset_id IN ({STILL_IN_ICLOUD})"),
+            params![seen],
+        )?;
+        tx.execute(
+            "DELETE FROM albumes WHERE id NOT IN (SELECT value FROM json_each(?1)) AND id NOT IN (SELECT album_id FROM album_assets)",
+            params![seen],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn albums(&self) -> Result<Vec<IcloudAlbum>> {
+        let mut st = self.con.prepare("SELECT id, nombre, biblioteca FROM albumes ORDER BY nombre, id")?;
+        let mut albums = st
+            .query_map([], |r| Ok(IcloudAlbum { id: r.get(0)?, name: r.get(1)?, library: r.get(2)?, items: vec![] }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = self.con.prepare("SELECT asset_id FROM album_assets WHERE album_id = ?1 ORDER BY asset_id")?;
+        for a in &mut albums {
+            a.items = st.query_map(params![a.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(albums)
+    }
+
+    // --- Catalog and recovery ---
+
+    /// Every item with at least one verified file.
+    pub fn catalog_assets(&self) -> Result<Vec<CatalogAsset>> {
+        let mut parts: std::collections::HashMap<String, Vec<CatalogPart>> = Default::default();
+        let mut st = self.con.prepare(&format!(
+            "SELECT p.asset_id, p.tipo, p.ruta, p.tamano, p.extension, p.sha256, p.estructura_atipica, p.checksum_apple, p.sin_prueba
+             FROM partes p WHERE {VERIFIED_PART} ORDER BY p.asset_id, {TIPO_RANK_SQL}"
+        ))?;
+        for p in st.query_map([], |r| Ok(CatalogPart { saved: saved_from_row(r)?, checksum: r.get(7)?, unproven: r.get(8)? }))? {
+            let p = p?;
+            parts.entry(p.saved.asset_id.clone()).or_default().push(p);
+        }
+        let mut st = self.con.prepare(
+            "SELECT id, biblioteca, nombre_base, fecha, agregado_unix, liberable, favorito, oculto, borrado_icloud, sesion_borrado
+             FROM assets ORDER BY fecha_unix, id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(CatalogAsset {
+                id: r.get(0)?,
+                library: r.get(1)?,
+                base_name: r.get(2)?,
+                date: r.get(3)?,
+                added_unix: r.get(4)?,
+                releasable: r.get(5)?,
+                favorite: r.get(6)?,
+                hidden: r.get(7)?,
+                deleted: r.get(8)?,
+                delete_session: r.get(9)?,
+                parts: vec![],
+            })
+        })?;
+        let mut out = Vec::new();
+        for a in rows {
+            let mut a = a?;
+            if let Some(p) = parts.remove(&a.id) {
+                a.parts = p;
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Registers an item already on disk (from a catalog or found in the folder) that is not registered yet.
+    pub fn import_asset(&mut self, a: &CatalogAsset) -> Result<()> {
+        let f = layout::parse_date(&a.date).with_context(|| format!("invalid date in {}", a.id))?;
+        let tx = self.con.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO assets(id, biblioteca, nombre_base, fecha, fecha_unix, mes, visto_en_lista, liberable, agregado_unix, favorito, oculto, borrado_icloud, sesion_borrado)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                a.id, a.library, a.base_name, a.date, f.timestamp(), layout::month_key(&f), a.releasable, a.added_unix,
+                a.favorite, a.hidden, a.deleted, a.delete_session
+            ],
+        )?;
+        for p in &a.parts {
+            let s = &p.saved;
+            tx.execute(
+                "INSERT OR IGNORE INTO partes(asset_id, tipo, extension, tamano, checksum_apple, url, ruta, ruta_clave, estado, sha256, estructura_atipica, sin_prueba)
+                 VALUES(?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'verificado', ?8, ?9, ?10)",
+                params![
+                    a.id, s.kind.as_str(), s.extension, s.size as i64, p.checksum, s.path, s.path.to_lowercase(), s.sha256,
+                    s.atypical_structure, p.unproven
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Paths in use, in lowercase.
+    pub fn known_paths(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.con.prepare("SELECT ruta_clave FROM partes WHERE ruta_clave IS NOT NULL")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A pending part was found on disk at `path`. `unproven`: nothing proves it equals iCloud's file.
+    pub fn adopt_part(&mut self, asset_id: &str, kind: PartKind, path: &str, sha256: &str, unproven: bool) -> Result<()> {
+        self.assign_path(asset_id, kind, path)?;
+        self.mark_verified(asset_id, kind, sha256)?;
+        self.con.execute(
+            "UPDATE partes SET sin_prueba = ?3 WHERE asset_id = ?1 AND tipo = ?2",
+            params![asset_id, kind.as_str(), unproven],
+        )?;
+        Ok(())
+    }
+
+    /// Files adopted without proof that are still in iCloud.
+    pub fn unproven_count(&self) -> Result<u64> {
+        let n: i64 = self.con.query_row(
+            &format!("SELECT COUNT(*) FROM partes WHERE sin_prueba = 1 AND estado = 'verificado' AND asset_id IN ({STILL_IN_ICLOUD})"),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Downloads them again on the next round, which replaces them with a proven copy.
+    pub fn redownload_unproven(&mut self) -> Result<usize> {
+        Ok(self.con.execute(
+            &format!(
+                "UPDATE partes SET estado = 'pendiente', sha256 = NULL, proximo_intento = 0, intentos = 0
+                 WHERE sin_prueba = 1 AND estado = 'verificado' AND asset_id IN ({STILL_IN_ICLOUD})"
+            ),
+            [],
+        )?)
+    }
+
+    /// In the last listing and not freed: it can be downloaded again.
+    pub fn in_icloud(&self, asset_id: &str) -> Result<bool> {
+        Ok(self.con.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM ({STILL_IN_ICLOUD}) WHERE id = ?1)"),
+            params![asset_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    // --- Gallery ---
+
+    /// Months with verified photos, newest first: (`YYYY-MM`, items).
+    pub fn gallery_months(&self) -> Result<Vec<(String, u64)>> {
+        let mut st = self.con.prepare(&format!(
+            "SELECT substr(a.fecha, 1, 7) AS m, COUNT(*) FROM assets a
+             WHERE EXISTS(SELECT 1 FROM partes p WHERE p.asset_id = a.id AND {VERIFIED_PART})
+             GROUP BY m ORDER BY m DESC"
+        ))?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Verified photos matching `q`, newest first.
+    pub fn gallery(&self, q: &GalleryQuery) -> Result<Vec<GalleryItem>> {
+        let like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let ids = q.ids.as_ref().map(serde_json::to_string).transpose()?;
+        // The edited version is what the user sees in Photos; a Live Photo is shown as its photo.
+        let mut st = self.con.prepare(&format!(
+            "SELECT a.id, a.nombre_base, a.fecha, v.ruta, {VIDEO_PRED_SQL}, a.favorito,
+                    a.borrado_icloud IS NOT NULL OR a.visto_en_lista <> COALESCE((SELECT CAST(valor AS INTEGER) FROM meta WHERE clave = 'marca_lista'), 0)
+             FROM assets a JOIN partes v ON v.asset_id = a.id AND v.tipo = (
+               SELECT p.tipo FROM partes p WHERE p.asset_id = a.id AND {VERIFIED_PART}
+               ORDER BY CASE p.tipo WHEN 'edited' THEN 0 WHEN 'editada' THEN 0 WHEN 'original' THEN 1 WHEN 'live' THEN 3 ELSE 2 END LIMIT 1)
+             WHERE (?1 IS NULL OR a.fecha LIKE ?1 || '%')
+               AND (?2 IS NULL OR a.nombre_base LIKE '%' || ?2 || '%' ESCAPE '\\'
+                    OR a.id IN (SELECT m.asset_id FROM album_assets m JOIN albumes b ON b.id = m.album_id
+                                WHERE b.nombre LIKE '%' || ?2 || '%' ESCAPE '\\'))
+               AND (NOT ?3 OR a.favorito) AND (NOT ?4 OR {VIDEO_PRED_SQL})
+               AND (?5 IS NULL OR a.id IN (SELECT value FROM json_each(?5)))
+             ORDER BY a.fecha_unix DESC, a.id"
+        ))?;
+        let rows = st.query_map(params![q.date, q.text.as_deref().map(like), q.favorites, q.videos, ids], |r| {
+            Ok(GalleryItem {
+                asset_id: r.get(0)?,
+                name: r.get(1)?,
+                date: r.get(2)?,
+                path: r.get(3)?,
+                video: r.get(4)?,
+                favorite: r.get(5)?,
+                local_only: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Ids in the last listing that were not freed.
+const STILL_IN_ICLOUD: &str = "SELECT id FROM assets WHERE borrado_icloud IS NULL
+    AND visto_en_lista = CAST((SELECT valor FROM meta WHERE clave = 'marca_lista') AS INTEGER)";
+
+fn saved_from_row(r: &rusqlite::Row) -> rusqlite::Result<SavedPart> {
+    Ok(SavedPart {
+        asset_id: r.get(0)?,
+        kind: kind_from(r.get(1)?),
+        path: r.get(2)?,
+        size: r.get::<_, i64>(3)? as u64,
+        extension: r.get(4)?,
+        sha256: r.get(5)?,
+        atypical_structure: r.get::<_, i64>(6)? != 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,6 +1428,8 @@ mod tests {
             date: date.into(),
             added_date: None,
             releasable: true,
+            favorite: false,
+            hidden: false,
             parts: parts
                 .iter()
                 .map(|(t, n)| IcloudPart { kind: *t, size: *n, url: format!("http://x/{id}/{}", t.as_str()), extension: "HEIC".into(), checksum: "c".into() })

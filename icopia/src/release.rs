@@ -7,7 +7,7 @@ use crate::source::IcloudSource;
 use crate::verify;
 use anyhow::{anyhow, Result};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -24,8 +24,21 @@ pub struct ReleasePlan {
     /// With data in iCloud that icopia does not yet know how to copy.
     pub non_releasable: u64,
     pub bytes: u64,
+    /// Copied, but left out because the second copy does not have them yet.
+    pub no_second_copy: u64,
+    /// Everything in `ready` was also re-verified in the second copy.
+    pub second_copy: bool,
     /// Ready parts with atypical structure, confirmed by double download.
     pub atypical: u64,
+}
+
+/// What the second copy (another disk or NAS) must have before anything is deleted from iCloud.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum SecondCopy {
+    #[default]
+    Optional,
+    /// Only what is also in this folder, re-verified there.
+    Required(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,8 +141,21 @@ pub fn prepare_cancellable(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<ReleasePlan> {
+    prepare_with_copies(dest, registry, criteria, now, &SecondCopy::Optional, progress, cancel)
+}
+
+/// Like `prepare_cancellable`, also requiring the second copy if `second` says so.
+pub fn prepare_with_copies(
+    dest: &Path,
+    registry: &Mutex<Registry>,
+    criteria: &Criteria,
+    now: i64,
+    second: &SecondCopy,
+    progress: &dyn Fn(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<ReleasePlan> {
     let mut tracker = Tracker::resume(registry, Some(criteria.days()));
-    let r = prepare_with(dest, registry, criteria, now, progress, &mut tracker, cancel);
+    let r = prepare_with(dest, registry, criteria, now, second, progress, &mut tracker, cancel);
     match &r {
         Ok(plan) if plan.ready.is_empty() => tracker.discard(),
         Ok(plan) => tracker.phase(ReleasePhase::Confirming, plan.ready.len() as u64, plan.bytes),
@@ -139,32 +165,43 @@ pub fn prepare_cancellable(
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with(
     dest: &Path,
     registry: &Mutex<Registry>,
     criteria: &Criteria,
     now: i64,
+    second: &SecondCopy,
     progress: &dyn Fn(usize, usize),
     tracker: &mut Tracker,
     cancel: &AtomicBool,
 ) -> Result<ReleasePlan> {
+    let mirror = match second {
+        SecondCopy::Optional => None,
+        SecondCopy::Required(m) if m.is_dir() => Some(m.as_path()),
+        SecondCopy::Required(m) => return Err(anyhow!("The second copy is not connected: {}", m.display())),
+    };
     let c = {
-        let reg = registry.lock().unwrap();
+        let mut reg = registry.lock().unwrap();
         let mark = reg.list_mark()?.ok_or_else(|| anyhow!("No complete iCloud listing found; cannot release"))?;
-        reg.release_candidates_for(mark, criteria, now)?
+        if let Some(m) = mirror {
+            // Records of another folder say nothing about this one.
+            reg.set_second_copy_folder(&m.to_string_lossy())?;
+        }
+        reg.release_candidates_with(mark, criteria, now, mirror.is_some())?
     };
     let candidates = c.candidates;
     let total = candidates.len();
     let bytes_total: u64 = candidates.iter().map(bytes_of).sum();
     tracker.phase(ReleasePhase::Reverifying, total as u64, bytes_total);
-    let mut plan = ReleasePlan { ready: vec![], excluded: vec![], unverified: c.unverified, non_releasable: c.non_releasable, bytes: 0, atypical: 0 };
+    let mut plan = ReleasePlan { ready: vec![], excluded: vec![], unverified: c.unverified, non_releasable: c.non_releasable, no_second_copy: c.no_second_copy, second_copy: mirror.is_some(), bytes: 0, atypical: 0 };
     let mut checked = 0u64;
     for (i, c) in candidates.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
         checked += bytes_of(&c);
-        match exclusion_reason(dest, &c) {
+        match exclusion_reason(dest, &c).or_else(|| Some(format!("second copy: {}", exclusion_reason(mirror?, &c)?))) {
             None => {
                 plan.bytes += bytes_of(&c);
                 plan.atypical += c.parts.iter().filter(|p| p.atypical_structure).count() as u64;
@@ -204,6 +241,12 @@ pub fn write_plan_csv(dest: &Path, plan: &ReleasePlan) -> Result<std::path::Path
     }
     f.flush()?;
     Ok(path)
+}
+
+/// Ids in a list written by `write_plan_csv`.
+pub fn read_plan_ids(csv: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(csv)?;
+    Ok(text.lines().skip(1).filter_map(|l| Some(l.strip_prefix('"')?.split("\",\"").next()?.replace("\"\"", "\""))).collect())
 }
 
 /// Deletes in batches and records progress in the registry (phase "deleting" and, at the end,

@@ -7,6 +7,8 @@ pub enum Phase {
     Listing { seen: usize },
     Copying { done: usize, total: usize },
     Verifying { done: usize, total: usize },
+    /// Copying to the second disk or NAS.
+    Mirroring { done: usize, total: usize },
     Paused,
     SessionExpired,
     NoSpace,
@@ -121,7 +123,7 @@ impl UiState {
     pub fn working(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. }
+            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. }
         )
     }
 
@@ -177,6 +179,10 @@ impl UiState {
                 T::EstVerificando,
                 &[("h", &miles(*done as u64)), ("t", &miles(*total as u64))],
             ),
+            Phase::Mirroring { done, total } => tf(
+                T::EstSegunda,
+                &[("h", &miles(*done as u64)), ("t", &miles(*total as u64))],
+            ),
             Phase::Paused => tf(T::EstPausa, &[("p", &self.progress_text())]),
             Phase::SessionExpired => t(T::EstSesion).into(),
             Phase::NoSpace => t(T::EstSinEspacio).into(),
@@ -189,7 +195,7 @@ impl UiState {
 
     pub fn color(&self) -> Color {
         match self.phase {
-            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } => Color::Blue,
+            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. } => Color::Blue,
             Phase::Idle | Phase::Paused => Color::Gray,
             Phase::SessionExpired | Phase::NoSpace | Phase::DestMissing | Phase::NoDest => {
                 Color::Orange

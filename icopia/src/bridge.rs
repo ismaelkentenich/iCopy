@@ -1,5 +1,5 @@
 //! Client for the puente-icloud (Python) process: line-delimited JSON over stdin/stdout.
-use crate::model::IcloudAsset;
+use crate::model::{IcloudAlbum, IcloudAsset};
 use crate::source::{DeleteResult, IcloudSource, SourceError};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -171,6 +171,21 @@ impl IcloudSource for Bridge {
         let v = self.read()?;
         check(&v)?;
         Ok(parse_result(&v, "deleted"))
+    }
+
+    fn albums(&mut self, on_album: &mut dyn FnMut(IcloudAlbum)) -> Result<(), SourceError> {
+        self.send(&json!({"cmd": "albums"}))?;
+        loop {
+            let v = self.read()?;
+            if let Some(a) = v.get("album") {
+                on_album(serde_json::from_value(a.clone()).map_err(|e| SourceError::Other(format!("invalid album from bridge: {e}")))?);
+                continue;
+            }
+            if v.get("warning").is_some() {
+                continue;
+            }
+            return check(&v);
+        }
     }
 
     fn restore(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError> {

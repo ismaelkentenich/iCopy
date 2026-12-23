@@ -11,9 +11,13 @@ The main flow is: list assets, select parts, download to `.part`, verify, atomic
 | CLI and configuration | `icopia/src/main.rs`, `config.rs`, `platform.rs` |
 | Copy engine | `engine.rs`, `source.rs`, `download.rs`, `verify.rs`, `layout.rs` |
 | Persistence | `registry.rs`, `audit.rs`, `logger.rs` |
+| Second copy and recovery | `mirror.rs`, `catalog.rs`, `recover.rs` |
 | iCloud release | `criteria.rs`, `release.rs`, `release_progress.rs` |
 | UI | `icopia/src/tray/`, `icopia/src/bin/icopia-bandeja/`, `icopia/src/bin/icopia-login/` |
+| Window drawing | `icopia/src/tray/panel_gdi.rs` (shell) and `panel_gdi/` (one module per tab, plus `canvas.rs` and `widgets.rs`) |
 | Bridge and updates | `bridge.rs`, `puente/icloud_bridge.py`, `updater.rs` |
+
+To change a tab, open its module in `panel_gdi/`: it holds the tab's state, positions, clicks (`*_hit`), and drawing. New clickable elements go in `Hit` (`panel_gdi.rs`), are handled in `panel_window.rs`, and are added to the test `every_action_is_reachable_by_mouse`. The drawing of Settings is in `panel_gdi/settings/paint.rs`.
 
 ## Build
 
@@ -29,7 +33,7 @@ The installer scripts package the bridge and Rust binaries. `empaquetar.ps1` cre
 
 ## Source conventions
 
-Code, comments, documentation, and commit messages use English. UI text belongs in `icopia/src/i18n.rs` with both English and Spanish values. Registry relative paths use backslashes on every platform; convert with `layout::en_disco` before filesystem access. Never build a disk path by joining the destination directly with a registry relative path.
+Code, comments, documentation, and commit messages use English. UI text belongs in `icopia/src/i18n.rs` in Spanish, English, and Portuguese; a missing translation does not compile. Registry relative paths use backslashes on every platform; convert with `layout::on_disk` before filesystem access. Never build a disk path by joining the destination directly with a registry relative path.
 
 Protect the backup's safety properties: verify before marking a part good; re-verify before iCloud removal; keep at least 30 days; exclude the Shared Library; require explicit confirmation; never delete local photos. Changes to deletion, criteria, verification, or bridge deletion require focused tests. Tests use a fake bridge and local HTTP server, with no Apple account.
 
@@ -41,6 +45,7 @@ cargo clippy --manifest-path icopia\Cargo.toml --all-targets -- -D warnings
 puente\.venv\Scripts\python -m pytest puente\tests
 cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.5
 cargo run --manifest-path icopia\Cargo.toml --example wizard_demo -- wizard.png 1.5 dark years en
+cargo run --manifest-path icopia\Cargo.toml --example window_demo -- out_dir 1 dark en
 ```
 
 Inspect example argument handling if a preview command changes. Do not use a real Apple account for development verification. Never commit configuration, sessions, registry databases, logs, deletion CSV files, photos, credentials, or signing keys.

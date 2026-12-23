@@ -474,3 +474,76 @@ fn expired_plan_is_reported_and_never_deletes() {
     .unwrap();
     assert_eq!(release_progress::read(&reg), None);
 }
+
+/// Choosing the folder of the second copy fills it without contacting iCloud, and "Recover" brings back
+/// a lost registry, a damaged file (from the second copy), and a file that is only in iCloud.
+#[test]
+fn mirror_and_recover_from_the_tray() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (one, two) = (jpeg(1000), jpeg(2000));
+    let s = server(vec![("/a", Behavior::Serve(one.clone())), ("/b", Behavior::Serve(two.clone()))]);
+    let (dest, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cfg = Arc::new(Mutex::new(Config {
+        dest: Some(dest.path().to_path_buf()),
+        apple_id: Some("me@x.com".into()),
+        ..Config::default()
+    }));
+    let day = "2026-08-10T19:37:18-04:00";
+    let assets = vec![
+        asset("A1", "IMG_0001", day, "PrimarySync", vec![part(PartKind::Original, &one, s.url("/a"), "JPG")]),
+        asset("A2", "IMG_0002", day, "PrimarySync", vec![part(PartKind::Original, &two, s.url("/b"), "JPG")]),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let (tx_ev, rx_ev) = mpsc::channel::<UiEvent>();
+    let tx_ev = Mutex::new(tx_ev);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let (opened, shared) = (opens.clone(), cfg.clone());
+    let h = engine_thread::spawn(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        Box::new(move || shared.lock().unwrap().clone()),
+        Box::new(move |_| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeSource { assets: assets.clone(), ..Default::default() }) as Box<dyn IcloudSource>)
+        }),
+        Box::new(move |e| {
+            let _ = tx_ev.lock().unwrap().send(e);
+        }),
+    );
+    let wait = |what: &str, done: &dyn Fn(&UiEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if rx_ev.recv_timeout(Duration::from_secs(1)).is_ok_and(|e| done(&e)) {
+                return;
+            }
+        }
+        panic!("timed out: {what}");
+    };
+    let idle = |e: &UiEvent| matches!(e, UiEvent::State(s) if s.phase == Phase::Idle && s.verified == 2);
+    wait("first round", &idle);
+
+    let account = dest.path().join("me@x.com");
+    let copy = |n: &str| icopia::layout::on_disk(second.path(), &format!(r"me@x.com\2026\2026-08\{n}.JPG"));
+    let main = |n: &str| icopia::layout::on_disk(&account, &format!(r"2026\2026-08\{n}.JPG"));
+    cfg.lock().unwrap().mirror = Some(second.path().to_path_buf());
+    let before = opens.load(Ordering::SeqCst);
+    tx.send(Command::Mirror).unwrap();
+    wait("mirroring", &|e| matches!(e, UiEvent::State(s) if matches!(s.phase, Phase::Mirroring { .. })));
+    wait("second copy", &idle);
+    assert_eq!(std::fs::read(copy("IMG_0001")).unwrap(), one);
+    assert_eq!(std::fs::read(copy("IMG_0002")).unwrap(), two);
+    assert_eq!(opens.load(Ordering::SeqCst), before, "the second copy does not need iCloud");
+
+    for f in ["registro.db", "registro.db-wal", "registro.db-shm"] {
+        let _ = std::fs::remove_file(account.join(".icopia").join(f));
+    }
+    std::fs::write(main("IMG_0001"), b"damaged").unwrap();
+    std::fs::remove_file(main("IMG_0002")).unwrap();
+    std::fs::remove_file(copy("IMG_0002")).unwrap();
+    tx.send(Command::Recover).unwrap();
+    wait("recovery", &|e| idle(e) && main("IMG_0002").exists());
+    assert_eq!(std::fs::read(main("IMG_0001")).unwrap(), one);
+    assert_eq!(std::fs::read(main("IMG_0002")).unwrap(), two);
+    tx.send(Command::Quit).unwrap();
+    h.join().unwrap();
+}

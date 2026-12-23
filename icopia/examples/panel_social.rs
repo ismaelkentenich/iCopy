@@ -77,7 +77,7 @@ mod demo {
                 lines: if mode == "metrics" { vec!["iCloud: 120 items".into(), "Saved on computer: 100   |   Deleted from iCloud by the app: 5".into(), String::new(), "Selected periods".into(), "80 items   |   75 saved   |   5 pending".into(), String::new(), "By month (* selected)".into(), "* 2026-01   80 items   |   75 saved   |   5 pending".into(), "  2025-12   40 items   |   20 saved   |   20 pending".into()] } else { vec!["Inventoried: 120".into(), "Downloaded: 8".into(), "Validated now: 9".into(), "IMG_0001 (original): link refresh unavailable; retry after the next inventory".into()] },
                 ..Default::default()
             };
-            panel_gdi::paint_window(&mut l, panel_gdi::Tab::Logs, &v, &Default::default(), &Default::default(), &Default::default(), &logs, dark, scale, None, 0.0);
+            panel_gdi::paint_window(&mut l, panel_gdi::Tab::Logs, &v, &Default::default(), &Default::default(), &Default::default(), &logs, &Default::default(), dark, scale, None, 0.0);
         } else {
             panel_gdi::paint(&mut l, &v, dark, scale, None, 0.25);
         }

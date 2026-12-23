@@ -220,6 +220,52 @@ fn pt_text(k: T) -> &'static str {
         T::VerifyCancel => "Cancelar",
         T::InventoryScope => "Quais meses você quer verificar?",
         T::RetryFilesAt => "Próxima tentativa dos arquivos:",
+        T::AuditRepaired => "Reparados pela segunda cópia: {n}",
+        T::AuditLost => "Não estão mais no iCloud nem na segunda cópia: {n}",
+        T::AvSegundaFalta => "Não encontrei a segunda cópia: {d}",
+        T::AvSegundaLista => "Segunda cópia em dia: {n} arquivos novos",
+        T::AvReconstruido => "Registro reconstruído: {n} itens, {r} arquivos recuperados da segunda cópia, {m} ausentes",
+        T::TitSegunda => "Salvando a segunda cópia",
+        T::AhoraSegunda => "Copiando e conferindo no outro disco",
+        T::EstSegunda => "Segunda cópia: {h} de {t}",
+        T::TabFotos => "Fotos",
+        T::FotosTit => "Suas fotos",
+        T::FotosSub => "Tudo o que já está salvo neste PC",
+        T::FotosTodas => "Todas",
+        T::FotosFavoritas => "Favoritas",
+        T::FotosBuscar => "Nome, álbum ou data (07/2024)",
+        T::FotosBuscarCorto => "Buscar",
+        T::FotosCargando => "Carregando suas fotos…",
+        T::FotosNada => "Nenhuma foto encontrada",
+        T::FotosNadaSub => "Tente outra data, nome ou álbum",
+        T::FotosVacio => "Suas fotos vão aparecer aqui",
+        T::FotosVacioSub => "Elas aparecem conforme são copiadas e conferidas",
+        T::FotosRevision => "{n} itens que seriam apagados do iCloud",
+        T::FotosVerTodas => "Ver todas",
+        T::AsVerFotos => "Ver fotos",
+        T::AsDosCopias => "Conferido nas duas cópias",
+        T::AsUnaCopia => "A cópia deste PC será a única. É mais seguro ter uma segunda.",
+        T::AsFaltaSegunda => "{n} ficam de fora: ainda não estão na segunda cópia",
+        T::SegundaTit => "Segunda cópia",
+        T::SegundaCarpeta => "Pasta em outro disco ou NAS",
+        T::SegundaCarpetaSub => "Guarda tudo duas vezes, caso este disco falhe",
+        T::SegundaExigir => "Liberar só o que estiver nas duas cópias",
+        T::SegundaExigirSub => "Confere os dois arquivos antes de apagar do iCloud",
+        T::SegundaElegir => "Escolher",
+        T::SegundaQuitar => "Parar de usar",
+        T::SegundaNo => "Uma só cópia",
+        T::SegundaFuera => "Desconectada",
+        T::SegundaLlena => "Sem espaço",
+        T::SegundaParcial => "{n} de {t}",
+        T::SegundaOk => "Em dia: {n} arquivos",
+        T::SegundaMismoDisco => "No mesmo disco",
+        T::SegundaCargando => "Conferindo…",
+        T::DlgSegunda => "Escolha a pasta da segunda cópia",
+        T::DlgSegundaDentro => "Escolha uma pasta fora do backup principal: dentro dele, ela não protege nada.",
+        T::DlgSegundaMismo => "Essa pasta fica no mesmo disco do backup. Se o disco falhar, as duas se perdem. Usar mesmo assim?",
+        T::HerrRecuperar => "Recuperar o backup",
+        T::HerrRecuperarSub => "Reconstrói o registro, conserta arquivos e baixa só o que falta",
+        T::DlgRecuperar => "O iCopy vai conferir todos os arquivos da pasta, consertar os danificados e baixar só o que faltar. Nada é apagado. Pode demorar. Começar?",
         T::AuditCounts => "Corretos: {ok} · Não encontrados: {missing} · Com outros problemas: {bad}",
         T::RoundStageSummary => "Inventariados: {listed}\nCópias válidas registradas no período: {valid}\nBaixados: {downloaded}\nValidados agora: {copied}\nFalhos: {failed} · Adiados: {deferred}\nPendentes: {pending}\nPróxima checagem: {next}",
         T::LibTabVerificarOtra => "Conferir outra pasta",
@@ -699,6 +745,28 @@ pub fn mes_anio(unix: i64) -> String {
     format!("{name} {}", f.year())
 }
 
+/// Full month name (1..=12) in the current language.
+pub fn mes_nombre(m: u32) -> &'static str {
+    const ES: [&str; 12] = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+    const EN: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const PT: [&str; 12] = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+    let names = match idioma() {
+        Idioma::Es => ES,
+        Idioma::En => EN,
+        Idioma::Pt => PT,
+    };
+    names[(m.clamp(1, 12) - 1) as usize]
+}
+
+/// Title of a month given as `2024-07`: "Julio de 2024" / "July 2024".
+pub fn mes_largo(key: &str) -> String {
+    match key.split_once('-').and_then(|(y, m)| Some((y, m.parse().ok()?))) {
+        Some((y, m)) if idioma() == Idioma::En => format!("{} {y}", mes_nombre(m)),
+        Some((y, m)) => format!("{} de {y}", mes_nombre(m)),
+        None => key.to_string(),
+    }
+}
+
 textos! {
     // Panel: header and buttons
     IndVivo => "Copiando", "Copying";
@@ -902,6 +970,52 @@ textos! {
     VerifySelected => "Solo mis periodos", "Only my periods";
     RetryFilesAt => "Reintento de archivos:", "File retry:";
     InventoryScope => "¿Qué meses quieres revisar?", "Which months do you want to check?";
+    AuditRepaired => "Reparados desde la segunda copia: {n}", "Repaired from the second copy: {n}";
+    AuditLost => "Ya no están en iCloud ni en la segunda copia: {n}", "No longer in iCloud or in the second copy: {n}";
+    AvSegundaFalta => "No encuentro la segunda copia: {d}", "Second copy not found: {d}";
+    AvSegundaLista => "Segunda copia al día: {n} archivos nuevos", "Second copy up to date: {n} new files";
+    AvReconstruido => "Registro reconstruido: {n} elementos, {r} archivos recuperados de la segunda copia, {m} ausentes", "Registry rebuilt: {n} items, {r} files recovered from the second copy, {m} missing";
+    TitSegunda => "Guardando la segunda copia", "Saving the second copy";
+    AhoraSegunda => "Copiando y comprobando en el otro disco", "Copying and checking on the other disk";
+    EstSegunda => "Segunda copia: {h} de {t}", "Second copy: {h} of {t}";
+    TabFotos => "Fotos", "Photos";
+    FotosTit => "Tus fotos", "Your photos";
+    FotosSub => "Todo lo que ya está guardado en este PC", "Everything already saved on this PC";
+    FotosTodas => "Todas", "All";
+    FotosFavoritas => "Favoritas", "Favorites";
+    FotosBuscar => "Nombre, álbum o fecha (07/2024)", "Name, album, or date (07/2024)";
+    FotosBuscarCorto => "Buscar", "Search";
+    FotosCargando => "Cargando tus fotos…", "Loading your photos…";
+    FotosNada => "No hay fotos con ese filtro", "No photos match";
+    FotosNadaSub => "Prueba con otra fecha, nombre o álbum", "Try another date, name, or album";
+    FotosVacio => "Aquí verás tus fotos", "Your photos will show up here";
+    FotosVacioSub => "Aparecen a medida que se copian y comprueban", "They appear as they are copied and checked";
+    FotosRevision => "{n} elementos que se borrarían de iCloud", "{n} items that would be removed from iCloud";
+    FotosVerTodas => "Ver todas", "Show all";
+    AsVerFotos => "Ver fotos", "View photos";
+    AsDosCopias => "Comprobado en las dos copias", "Checked in both copies";
+    AsUnaCopia => "La copia de este PC será la única. Conviene tener una segunda.", "The copy on this PC will be the only one. A second copy is safer.";
+    AsFaltaSegunda => "{n} quedan fuera: aún no están en la segunda copia", "{n} left out: not in the second copy yet";
+    SegundaTit => "Segunda copia", "Second copy";
+    SegundaCarpeta => "Carpeta en otro disco o NAS", "Folder on another disk or NAS";
+    SegundaCarpetaSub => "Guarda todo dos veces, por si falla este disco", "Keeps everything twice, in case this disk fails";
+    SegundaExigir => "Liberar solo lo que esté en las dos copias", "Only free up what is in both copies";
+    SegundaExigirSub => "Antes de borrar de iCloud, comprueba los dos archivos", "Checks both files before removing anything from iCloud";
+    SegundaElegir => "Elegir", "Choose";
+    SegundaQuitar => "Dejar de usar", "Stop using";
+    SegundaNo => "Una sola copia", "Single copy";
+    SegundaFuera => "Desconectada", "Disconnected";
+    SegundaLlena => "Sin espacio", "Disk full";
+    SegundaParcial => "{n} de {t}", "{n} of {t}";
+    SegundaOk => "Al día: {n} archivos", "Up to date: {n} files";
+    SegundaMismoDisco => "En el mismo disco", "On the same disk";
+    SegundaCargando => "Comprobando…", "Checking…";
+    DlgSegunda => "Elige la carpeta de la segunda copia", "Choose the second copy folder";
+    DlgSegundaDentro => "Elige una carpeta fuera de la copia principal: dentro de ella no protege nada.", "Choose a folder outside the main backup: inside it, it protects nothing.";
+    DlgSegundaMismo => "Esa carpeta está en el mismo disco que la copia. Si el disco falla, se pierden las dos. ¿Usarla de todos modos?", "That folder is on the same disk as the backup. If the disk fails, both are lost. Use it anyway?";
+    HerrRecuperar => "Recuperar la copia", "Recover the backup";
+    HerrRecuperarSub => "Reconstruye el registro, repara archivos y baja solo lo que falta", "Rebuilds the registry, repairs files, and downloads only what is missing";
+    DlgRecuperar => "iCopy revisará todos los archivos de la carpeta, reparará los dañados y descargará solo lo que falte. No borra nada. Puede tardar. ¿Empezar?", "iCopy will check every file in the folder, repair damaged ones, and download only what is missing. Nothing is deleted. It may take a while. Start?";
     AuditCounts => "Correctos: {ok} · No encontrados: {missing} · Con otros problemas: {bad}", "OK: {ok} · Not found: {missing} · Other issues: {bad}";
     VerifyCancel => "Cancelar", "Cancel";
     SummaryLabel => "Resumen", "Summary";

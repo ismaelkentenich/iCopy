@@ -32,6 +32,9 @@ for line in sys.stdin:
         out({"warning": "asset X skipped: broken"})
         out({"asset": asset("A2")})
         out({"ok": True, "total": 2, "skipped": 1})
+    elif c == "albums":
+        out({"album": {"id": "AL1", "name": "Trips/Lisbon", "library": "PrimarySync", "items": ["A1"]}})
+        out({"ok": True, "total": 1})
     elif c == "delete":
         ids = p["ids"]
         out({"ok": True, "deleted": [i for i in ids if i != "BAD"],

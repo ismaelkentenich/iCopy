@@ -47,7 +47,7 @@ _output: Any = None  # set in main(); tests replace it
 _emitted = 0  # protocol lines written: a command only retries if it has not emitted anything yet
 
 # Commands retried once if Apple asks to re-authenticate (e.g. 421 right after login).
-RETRYABLE = ("session", "list", "refresh")
+RETRYABLE = ("session", "list", "refresh", "albums")
 
 
 class SessionExpired(Exception):
@@ -202,6 +202,24 @@ def _version_from_fields(fields: Dict[str, Any], prefix: str) -> Optional[AssetV
     return AssetVersion(res["size"], res["downloadURL"], kind, res.get("fileChecksum"))
 
 
+def _flag(fields: Dict[str, Any], name: str) -> bool:
+    return bool((fields.get(name) or {}).get("value"))
+
+
+def user_albums(lib: Any) -> List[Tuple[str, str, Any]]:
+    """(id, path, album) of the albums created by the user, including those in folders.
+    Not `lib.albums`: it adds Apple's smart folders and merges albums with the same name."""
+    albums = []
+    for path, record in lib._fetch_folders():
+        album_id = record["recordName"]
+        albums.append((album_id, path, PhotoAlbum(
+            lib.params, lib.session, lib.service_endpoint, path,
+            "CPLContainerRelationLiveByAssetDate", f"CPLContainerRelationNotDeletedByAssetDate:{album_id}",
+            [{"fieldName": "parentId", "comparator": "EQUALS", "fieldValue": {"type": "STRING", "value": album_id}}],
+            zone_id=lib.zone_id)))
+    return albums
+
+
 def asset_to_json(asset: Any, library: str) -> Optional[Dict[str, Any]]:
     versions = asset.versions
     original = versions.get(AssetVersionSize.ORIGINAL)
@@ -237,7 +255,8 @@ def asset_to_json(asset: Any, library: str) -> Optional[Dict[str, Any]]:
     return {"id": asset.id, "library": library,
             "base_name": os.path.splitext(name)[0], "date": date,
             "added_date": added_date_from(asset, date),
-            "releasable": releasable, "parts": parts}
+            "releasable": releasable, "favorite": _flag(asset_fields, "isFavorite"),
+            "hidden": _flag(asset_fields, "isHidden"), "parts": parts}
 
 
 def delete_in_icloud(lib: Any, asset: Any) -> Optional[str]:
@@ -508,6 +527,8 @@ class Bridge:
             self.restore_assets([str(i) for i in req.get("ids", [])])
         elif cmd == "refresh":
             self.refresh_assets([str(i) for i in req.get("ids", [])])
+        elif cmd == "albums":
+            self.list_albums()
         else:
             respond({"ok": False, "error": "other", "detail": f"unknown command: {cmd}"})
 
@@ -550,6 +571,17 @@ class Bridge:
             total += 1
             respond({"asset": j})
         respond({"ok": True, "total": total, "skipped": skipped})
+
+    def list_albums(self) -> None:
+        """Each album created by the user with the ids of its items. Any failure aborts: a partial
+        answer would look like albums or photos removed by the user."""
+        total = 0
+        for name, lib in self.libraries():
+            for album_id, path, album in user_albums(lib):
+                respond({"album": {"id": album_id, "name": path, "library": name,
+                                   "items": list(dict.fromkeys(a.id for a in album))}})
+                total += 1
+        respond({"ok": True, "total": total})
 
     def refresh_assets(self, ids: List[str]) -> None:
         """Fresh URLs only for these ids (from the last listing), without re-listing everything."""

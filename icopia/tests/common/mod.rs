@@ -171,5 +171,5 @@ pub fn part(kind: PartKind, data: &[u8], url: String, ext: &str) -> IcloudPart {
 }
 
 pub fn asset(id: &str, name: &str, date: &str, library: &str, parts: Vec<IcloudPart>) -> IcloudAsset {
-    IcloudAsset { id: id.into(), library: library.into(), base_name: name.into(), date: date.into(), added_date: None, releasable: true, parts }
+    IcloudAsset { id: id.into(), library: library.into(), base_name: name.into(), date: date.into(), added_date: None, releasable: true, favorite: false, hidden: false, parts }
 }

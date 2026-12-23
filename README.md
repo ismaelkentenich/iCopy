@@ -39,6 +39,11 @@ iCopy doesn't use the cable: it talks directly to iCloud, just like the iCloud w
   bar, % and GB), total library size, speed, ETA, and current file.
 - **Unattended**: starts with Windows, checks iCloud every few hours, prevents sleep while copying,
   and sends notifications (finished, errors, expired session, disk full or disconnected).
+- **Second copy (optional)**: keeps everything twice, on another disk or a NAS, checked by SHA-256.
+- **Recovery**: if the disk is replaced or the registry is damaged, rebuilds it from the folder and downloads
+  only what is missing. Damaged files are repaired from the second copy or iCloud.
+- **Albums and favorites**: saved in `iCopy-catalog.json`, next to the photos.
+- **Photos tab (Windows)**: browse what is saved by month, or search by date, name, or album.
 - **Free up space (optional)**: deletes from iCloud only what has already been copied and verified,
   with multiple safety layers (below).
 
@@ -74,6 +79,7 @@ In the destination folder:
 <dest>\2024\2024-07\IMG_4521.HEIC
                     IMG_4521.MOV               (Live Photo video)
                     IMG_4521 (editada).HEIC    (if edited)
+<dest>\iCopy-catalog.json                      (albums, favorites, dates, and checksums)
 <dest>\.icopia\registro.db, logs\, borrados.csv
 ```
 
@@ -82,16 +88,18 @@ In the destination folder:
 iCopy **never deletes anything from iCloud on its own**. "Free up space" is a separate step and:
 
 1. Only considers items with **all** their parts verified.
-2. **Re-verifies on disk** right before deleting (exists, size, SHA-256).
+2. **Re-verifies on disk** right before deleting (exists, size, SHA-256). With a second copy configured, both
+   files are re-verified and anything missing from either is left in iCloud (can be turned off in Settings);
+   without one, the wizard warns that the PC will hold the only copy.
 3. Shows you a summary (file count, GB, date range, excluded items and why) and requires explicit
    confirmation: in the window, check the box and **hold** the button for 2 s; in the CLI, type
-   **`BORRAR`**.
+   **`DELETE`** (or `BORRAR`).
 4. **Always keeps the last 30 days** in iCloud, by capture date and by date added (even if you pick
    specific years).
 5. **Never touches the Shared Library** in iCloud, nor anything containing data that `icopia` doesn't
    yet know how to copy.
 6. Deleted items go to **"Recently Deleted"**, where Apple keeps them for 30 days, and **can be
-   restored**: "Restore this deletion" button upon completion or `icopia restaurar --ultima`.
+   restored**: "Restore this deletion" button upon completion or `icopia restore --last`.
 7. Never deletes anything from your PC. Works in batches of 50 at a gentle pace: if Apple asks to slow
    down (HTTP 503 or `TRY_AGAIN_LATER`), it backs off and retries without marking anything as failed.
    Logs every deletion in `borrados.csv` with the deletion session ID.
@@ -168,22 +176,24 @@ puente\.venv\Scripts\pip install -r puente\requirements.txt
 | Menu item | What it does |
 | --- | --- |
 | Copy now / Pause | Starts a round or stops it (resumes where it left off) |
-| Verify all | Re-checks everything copied so far |
+| Check all copies | Re-checks everything copied so far |
+| Check another folder… | Checks a copy kept in another folder or drive |
 | Free up iCloud space… | Opens the wizard to delete verified items from iCloud (with the guarantees above) |
 | Open photos folder | Opens the destination folder |
 | Change destination… | Picks another folder or drive |
 | Sign in to iCloud… | Opens the sign-in window (2FA) |
+| Add another iCloud account… / Sign out of iCloud | Manages your accounts |
 | Start with Windows | Enables or disables automatic startup |
-| Auto-update | Automatically installs new versions when nothing is running |
+| Update automatically | Automatically installs new versions when nothing is running |
 | Check for updates | Checks now; if one is ready, "Restart and update to X.Y.Z" |
 
 **Free up iCloud space** (menu, or "Free up space" button in the panel when backup is up to date) opens
 a five-step wizard: *Choose* (keep last 30 days, 3, 6, or 12 months, 2 or 3 years, or select capture
-years, with instant summary), *Review* (re-lists iCloud and re-verifies on disk; "View list" opens the
-plan as CSV), *Confirm*, *In progress* (pause or cancel; you can close the window and deletion continues),
+years, with instant summary), *Review* (re-lists iCloud and re-verifies on disk; "View photos" shows them in
+the gallery, "View list" opens the plan as CSV), *Confirm*, *In progress* (pause or cancel; you can close the window and deletion continues),
 and *Result* (with "Restore this deletion").
 
-While freeing up space (from the wizard or via `icopia liberar`), the panel shows a second progress bar
+While freeing up space (from the wizard or via `icopia free`), the panel shows a second progress bar
 with the current phase (querying iCloud, checking files on disk, deleting), progress, GB, and ETA; the
 icon tooltip shows it too. When finished, a summary remains visible for 24 h (space freed, any failures,
 and a reminder to empty "Recently Deleted"), and if the process is closed mid-way it is shown as
@@ -193,20 +203,31 @@ interrupted.
 
 ```
 icopia --version                Show version
-icopia destino <folder>         Set the folder where photos are saved
+icopia dest <folder>            Set the folder where photos are saved
 icopia login                    Sign in to iCloud (password + 2FA code)
-icopia diagnostico              Check session and verify downloads work
-icopia copiar [--mes YYYY-MM]   Copy and verify any missing items
-icopia estado                   Summary of copied items
-icopia verificar                Re-check everything copied so far
-icopia liberar [--dias N | --anios 2011-2019,2021 | --hasta-anio 2025]
+icopia logout                   Sign out of the active account
+icopia diagnose                 Check session and verify downloads work
+icopia scan [--all | --periods SPEC]
+                                List iCloud and report what is missing, without downloading
+icopia copy [--periods SPEC]    Copy and verify any missing items (e.g. --periods "2026, 2025-11")
+icopia status                   Summary of copied items
+icopia verify [--periods SPEC | --dir <folder>]
+                                Re-check everything copied so far, repairing from the second copy
+icopia mirror [<folder> | --off]
+                                Set the second copy (or stop using it); without arguments, update it now
+icopia recover [--redownload-unproven]
+                                Rebuild the registry from the folder, repair files, and copy what is missing
+icopia free [--days N | --years 2011-2019,2021 | --until-year 2025]
                                 Delete already copied and verified items from iCloud (asks for confirmation)
-icopia restaurar --ultima | --sesion ID
+icopia restore --last | --session ID
                                 Restore a deletion session from "Recently Deleted"
 ```
 
-The UI is in Spanish or English depending on your Windows language (`ICOPIA_IDIOMA=es|en` forces it).
-For mainland China iCloud accounts, set `"dominio": "cn"` in `config.json`.
+The Spanish command names from earlier versions (`copiar`, `liberar`…) still work.
+
+The app is available in **English, Spanish, and Portuguese**. It follows your Windows language; to pick another
+one, use Settings → Language (or `ICOPIA_IDIOMA=es|en|pt`). The command line is in English.
+For mainland China iCloud accounts, choose `icloud.com.cn` in Settings → iCloud region.
 
 ## Development
 
@@ -226,6 +247,8 @@ For AI agents: see [AGENTS.md](AGENTS.md).
 - Requires an Apple ID with two-factor authentication (standard today).
 - With **Advanced Data Protection** (ADP) enabled, you must turn on *Settings → [your name] → iCloud →
   "Access iCloud Data on the Web"* on your iPhone.
+- The Photos tab uses Windows thumbnails: HEIC photos need the "HEIF Image Extensions" from the Microsoft Store
+  (without them they show a placeholder; the files are fine).
 - iCloud download links expire in ~15 minutes; iCopy handles this automatically, though a very slow
   connection with huge files may take several rounds.
 - Uses the unofficial iCloud web API: if Apple changes it, it may stop working until `icloudpd` is

@@ -14,7 +14,7 @@ use crate::tray::panel::{
 };
 use crate::tray::panel_gdi::{
     self, AccountsView, Button, Canvas, FreePreset, FreeSpaceView, Hit, LogSource, LogsView,
-    SettingSelect, SettingsView, Tab,
+    PhotoFilter, PhotosView, SecondView, SettingSelect, SettingsView, Tab,
 };
 use crate::tray::state::{Phase, UiState};
 use crate::tray::taskbar_progress::{self, TaskbarState};
@@ -96,6 +96,13 @@ pub enum Action {
     ChangeDest,
     /// Settings were saved in the Settings tab (sync tray menu & engine).
     SettingsChanged,
+    /// Open a photo of the gallery with its default app.
+    OpenFile(PathBuf),
+    /// Choose where the second copy goes, or stop using it.
+    ChooseMirror,
+    StopMirror,
+    /// Rebuild the registry and repair the backup.
+    Recover,
     /// Scan iCloud account without downloading to discover available years/months.
     ScanAccount,
 }
@@ -206,18 +213,30 @@ fn load_free_space_view() -> FreeSpaceView {
         return FreeSpaceView {
             active_account,
             quick_largest_first: true,
+            second: Some(SecondView::default()),
             ..FreeSpaceView::default()
         };
     };
     let data_dir = dest.join(".icopia");
     let has_deleted_csv = data_dir.join("borrados.csv").exists();
     let db = data_dir.join("registro.db");
+    let mut second = SecondView {
+        folder: cfg.mirror.as_ref().map(|m| m.display().to_string()),
+        connected: cfg.mirror.as_ref().is_some_and(|m| m.is_dir()),
+        same_drive: cfg.mirror.as_ref().is_some_and(|m| crate::mirror::same_drive(m, &dest)),
+        ..Default::default()
+    };
     let (inv, recent_deletions) = if db.exists() {
         crate::registry::Registry::open_readonly(&db)
             .ok()
             .map(|r| {
+                if second.folder.is_some() {
+                    let s = r.second_copy_stats().unwrap_or_default();
+                    (second.files, second.total) = (s.files, s.total);
+                    second.no_space = crate::mirror::status(&r).is_some_and(|s| s.end == crate::mirror::MirrorEnd::NoSpace);
+                }
                 (
-                    r.release_inventory().unwrap_or_default(),
+                    r.release_inventory_with(cfg.second_copy_rule() != crate::release::SecondCopy::Optional).unwrap_or_default(),
                     r.delete_sessions(panel_gdi::MAX_FREE_HISTORY)
                         .unwrap_or_default(),
                 )
@@ -246,6 +265,7 @@ fn load_free_space_view() -> FreeSpaceView {
         _ => (None, 0, 0),
     };
     FreeSpaceView {
+        second: Some(second),
         active_account,
         all_items: all.items,
         all_bytes: all.bytes,
@@ -273,6 +293,18 @@ fn load_free_space_view() -> FreeSpaceView {
         order_dropdown_open: false,
         scroll: 0,
     }
+}
+
+/// Photos matching `query`, and the folder they are in.
+fn load_photos(query: &crate::registry::GalleryQuery) -> (PathBuf, Vec<crate::registry::GalleryItem>) {
+    let Some(dest) = Config::load().ok().and_then(|c| c.account_dest()) else { return Default::default() };
+    let db = crate::recover::db_path(&dest);
+    let items = db
+        .is_file()
+        .then(|| crate::registry::Registry::open_readonly(&db).and_then(|r| r.gallery(query)).ok())
+        .flatten()
+        .unwrap_or_default();
+    (dest, items)
 }
 
 fn load_available_periods() -> Vec<crate::registry::PeriodAvailability> {
@@ -320,6 +352,8 @@ fn load_settings_view(cached_periods: Vec<crate::registry::PeriodAvailability>) 
         language: cfg.language,
         autostart: autostart::is_enabled(),
         auto_update: cfg.auto_update,
+        mirror: cfg.mirror.as_ref().map(|m| m.display().to_string()),
+        require_second_copy: cfg.require_second_copy,
         saved_flash: false,
         dirty: false,
         save_error: None,
@@ -349,6 +383,10 @@ pub struct Panel {
     free: FreeSpaceView,
     settings: SettingsView,
     settings_saved_at: Option<Instant>,
+    photos: PhotosView,
+    #[allow(clippy::type_complexity)]
+    photos_rx: Option<std::sync::mpsc::Receiver<(crate::registry::GalleryQuery, PathBuf, Vec<crate::registry::GalleryItem>)>>,
+    last_photos_load: Option<Instant>,
     logs: LogsView,
     logs_copied_at: Option<Instant>,
     logs_exported_at: Option<Instant>,
@@ -423,6 +461,9 @@ impl Panel {
             free: initial_free,
             settings: load_settings_view(Vec::new()),
             settings_saved_at: None,
+            photos: PhotosView::default(),
+            photos_rx: None,
+            last_photos_load: None,
             logs: LogsView::default(),
             logs_copied_at: None,
             logs_exported_at: None,
@@ -477,6 +518,72 @@ impl Panel {
         });
     }
 
+    /// Reads the photos of the gallery in the background (again when it ends, if the search changed meanwhile).
+    fn request_photos(&mut self) {
+        if self.photos_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.photos_rx = Some(rx);
+        self.photos.loading = true;
+        let query = self.photos.query();
+        std::thread::spawn(move || {
+            let (root, items) = load_photos(&query);
+            let _ = tx.send((query, root, items));
+        });
+    }
+
+    fn poll_photos(&mut self) {
+        let Some(rx) = &self.photos_rx else { return };
+        match rx.try_recv() {
+            Ok((query, root, items)) => {
+                self.photos_rx = None;
+                self.last_photos_load = Some(Instant::now());
+                if query != self.photos.query() {
+                    self.request_photos();
+                    return;
+                }
+                self.photos.loading = false;
+                self.photos.root = root;
+                if *self.photos.items != items {
+                    self.photos.items = std::sync::Arc::new(items);
+                }
+                self.photos.scroll = self.photos.scroll.clamp(0, self.photos.max_scroll(self.logical_w, self.logical_h));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.photos_rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// The search, the filter, or the reviewed plan changed.
+    fn photos_changed(&mut self, state: &UiState) {
+        self.photos.scroll = 0;
+        self.request_photos();
+        self.hover = self.hit();
+        self.paint(state);
+        self.blit();
+    }
+
+    fn scroll_photos(&mut self, to: i32, state: &UiState) {
+        let to = to.clamp(0, self.photos.max_scroll(self.logical_w, self.logical_h));
+        if to != self.photos.scroll {
+            self.photos.scroll = to;
+            self.hover = if self.dragging_scroll { Some(Hit::Scrollbar) } else { self.hit() };
+            self.paint(state);
+            self.blit();
+        }
+    }
+
+    /// Shows the photos of a release plan, before confirming it.
+    pub fn show_review(&mut self, ids: Vec<String>, state: &UiState) {
+        self.photos.review = Some(std::sync::Arc::new(ids));
+        self.photos.search.clear();
+        self.photos.filter = PhotoFilter::All;
+        self.switch_to_tab(Tab::Photos, state);
+        self.show_window(state);
+        self.photos_changed(state);
+    }
+
     /// Drains any completed background SQLite loads without blocking the UI thread.
     fn poll_async_loads(&mut self, state: &UiState) {
         if let Some(rx) = &self.free_rx {
@@ -493,7 +600,7 @@ impl Panel {
                     let max_f = panel_gdi::free_max_scroll_for(&fresh, self.logical_h);
                     fresh.scroll = prev_scroll.clamp(0, max_f);
                     fresh.verifying = match state.phase {
-                        Phase::Verifying { done, total } => Some((done, total)),
+                        Phase::Verifying { done, total } | Phase::Mirroring { done, total } => Some((done, total)),
                         _ => None,
                     };
                     self.free = fresh;
@@ -521,6 +628,13 @@ impl Panel {
     /// Reloads accounts & destination info from `config.json`.
     pub fn reload_accounts(&mut self) {
         self.accounts = load_accounts_view();
+    }
+
+    /// The second-copy folder was changed from outside the form (keeps unsaved edits).
+    pub fn mirror_changed(&mut self) {
+        self.settings.mirror = Config::load().ok().and_then(|c| c.mirror).map(|m| m.display().to_string());
+        self.free.second = None;
+        self.request_free_reload();
     }
 
     /// Reloads settings from `config.json` and refreshes periods asynchronously.
@@ -586,6 +700,7 @@ impl Panel {
             cfg.language = self.settings.language.clone();
         }
         cfg.auto_update = self.settings.auto_update;
+        cfg.require_second_copy = self.settings.require_second_copy;
         let new_periods = if self.settings.use_periods {
             Some(self.settings.periods_input.trim().to_string())
         } else {
@@ -633,6 +748,8 @@ impl Panel {
             } else if tab == Tab::FreeSpace {
                 self.sync_free_release_fields();
                 self.request_free_reload();
+            } else if tab == Tab::Photos {
+                self.request_photos();
             } else if tab == Tab::Settings && !self.settings.dirty {
                 self.reload_settings();
             } else if tab == Tab::Logs {
@@ -840,7 +957,7 @@ impl Panel {
     /// How often to repaint while open (the "Live" dot pulses; the indeterminate
     /// release bar moves; async SQLite loads are polled quickly while in flight).
     pub fn interval(&self, state: &UiState) -> Duration {
-        if self.free_rx.is_some() || self.periods_rx.is_some() {
+        if self.free_rx.is_some() || self.periods_rx.is_some() || self.photos_rx.is_some() || self.tab == Tab::Photos && self.photos.thumbs.pending() {
             return Duration::from_millis(60);
         }
         let animate_release = self
@@ -877,6 +994,7 @@ impl Panel {
     /// Repaints the content and blits it to the screen.
     pub fn refresh(&mut self, state: &UiState) {
         self.poll_async_loads(state);
+        self.poll_photos();
         if self.is_visible() && !self.is_minimized() {
             match self.tab {
                 Tab::Backup | Tab::Accounts => {
@@ -904,7 +1022,7 @@ impl Panel {
                     }
                     self.sync_free_release_fields();
                     self.free.verifying = match state.phase {
-                        Phase::Verifying { done, total } => Some((done, total)),
+                        Phase::Verifying { done, total } | Phase::Mirroring { done, total } => Some((done, total)),
                         _ => None,
                     };
                 }
@@ -930,6 +1048,11 @@ impl Panel {
                     {
                         self.reload_logs();
                         self.last_logs_load = Some(Instant::now());
+                    }
+                }
+                Tab::Photos => {
+                    if self.last_photos_load.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+                        self.request_photos();
                     }
                 }
                 Tab::Help => {}
@@ -994,6 +1117,7 @@ impl Panel {
             &self.free,
             &self.settings,
             &self.logs,
+            &self.photos,
             self.dark,
             self.scale,
             self.hover,
@@ -1066,6 +1190,10 @@ impl Panel {
             self.logical_w,
             self.logical_h,
         )
+        .or_else(|| {
+            let (x, y) = self.cursor;
+            (self.tab == Tab::Photos).then(|| panel_gdi::photos::hit_at(x, y, &self.photos, self.logical_w, self.logical_h))?
+        })
     }
 
     fn clamp_scrolls(&mut self) {
@@ -1079,9 +1207,16 @@ impl Panel {
             .len()
             .saturating_sub(panel_gdi::logs_visible_lines(self.logical_h));
         self.logs.scroll = self.logs.scroll.min(max_l);
+        self.photos.scroll = self.photos.scroll.clamp(0, self.photos.max_scroll(self.logical_w, self.logical_h));
     }
 
     fn scroll_to_y(&mut self, y: f64) -> bool {
+        if self.tab == Tab::Photos {
+            let Some((_, top, _, h)) = self.photos.track(self.logical_w, self.logical_h) else { return false };
+            let ratio = ((y - top as f64) / h.max(1) as f64).clamp(0.0, 1.0);
+            let next = (ratio * self.photos.max_scroll(self.logical_w, self.logical_h) as f64).round() as i32;
+            return std::mem::replace(&mut self.photos.scroll, next) != next;
+        }
         let Some((_, top, _, bottom)) = panel_gdi::scrollbar_track_rect(
             self.tab,
             &self.free,
@@ -1204,6 +1339,58 @@ impl Panel {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = *m,
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::Photos && self.photos.focused && event.state == ElementState::Pressed =>
+            {
+                match &event.logical_key {
+                    Key::Escape | Key::Enter => {
+                        self.photos.focused = false;
+                        self.paint(state);
+                        self.blit();
+                    }
+                    Key::Backspace if self.photos.search.pop().is_some() => self.photos_changed(state),
+                    key => {
+                        let typed = match key {
+                            Key::Space => Some(" ".to_string()),
+                            Key::Character(c) if self.modifiers.control_key() && c.eq_ignore_ascii_case("v") => platform::read_clipboard(),
+                            Key::Character(c) if !self.modifiers.control_key() => Some(c.to_string()),
+                            _ => None,
+                        };
+                        if let Some(text) = typed {
+                            let room = 60usize.saturating_sub(self.photos.search.chars().count());
+                            self.photos.search.extend(text.chars().filter(|c| !c.is_control()).take(room));
+                            self.photos_changed(state);
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.tab == Tab::Photos
+                    && event.state == ElementState::Pressed
+                    && matches!(event.logical_key, Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown | Key::Home | Key::End) =>
+            {
+                let page = (self.logical_h - 180).max(160);
+                let now = self.photos.scroll;
+                self.scroll_photos(
+                    match event.logical_key {
+                        Key::ArrowUp => now - 60,
+                        Key::ArrowDown => now + 60,
+                        Key::PageUp => now - page,
+                        Key::PageDown => now + page,
+                        Key::Home => 0,
+                        _ => i32::MAX,
+                    },
+                    state,
+                );
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.tab == Tab::Photos => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y as f64 * 90.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                    _ => 0.0,
+                };
+                self.scroll_photos(self.photos.scroll - dy.round() as i32, state);
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && event.logical_key == Key::Escape =>
             {
@@ -1464,6 +1651,11 @@ impl Panel {
                 {
                     self.settings.periods_focused = false;
                 }
+                if self.photos.focused && released != Some(Hit::PhotosSearch) {
+                    self.photos.focused = false;
+                    self.paint(state);
+                    self.blit();
+                }
                 let clicked = self.pressed.take().filter(|&h| Some(h) == released)?;
                 match clicked {
                     Hit::Scrollbar => return None,
@@ -1486,6 +1678,50 @@ impl Panel {
                     }
                     Hit::Tab(tab) | Hit::HelpJumpTab(tab) => {
                         self.switch_to_tab(tab, state);
+                        return None;
+                    }
+                    Hit::BackupSecondCard => {
+                        self.switch_to_tab(Tab::Settings, state);
+                        self.settings.scroll = panel_gdi::settings_second_scroll(self.settings.use_periods, self.logical_h);
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::SetMirrorFolder => return Some(Action::ChooseMirror),
+                    Hit::SetMirrorOff => return Some(Action::StopMirror),
+                    Hit::SetRequireSecond => {
+                        self.settings.require_second_copy = !self.settings.require_second_copy;
+                        self.settings.dirty = true;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::FreeRecover => return Some(Action::Recover),
+                    Hit::Photo(i) => return self.photos.path(i).map(Action::OpenFile),
+                    Hit::PhotosSearch => {
+                        self.photos.focused = true;
+                        self.paint(state);
+                        self.blit();
+                        return None;
+                    }
+                    Hit::PhotosClear => {
+                        self.photos.search.clear();
+                        self.photos_changed(state);
+                        return None;
+                    }
+                    Hit::PhotosFilter(f) => {
+                        self.photos.filter = f;
+                        self.photos_changed(state);
+                        return None;
+                    }
+                    Hit::PhotosShowAll => {
+                        self.photos.review = None;
+                        self.photos_changed(state);
+                        return None;
+                    }
+                    Hit::PhotosJump(older) => {
+                        let to = self.photos.jump(older, self.logical_w, self.logical_h);
+                        self.scroll_photos(to, state);
                         return None;
                     }
                     Hit::BackupAccountChip => {
@@ -1672,6 +1908,7 @@ impl Panel {
                         self.settings.domain = def.domain;
                         self.settings.language = def.language;
                         self.settings.auto_update = def.auto_update;
+                        self.settings.require_second_copy = def.require_second_copy;
                         self.settings.dirty = true;
                         self.settings.open_dropdown = None;
                         self.settings.scroll = 0;

@@ -58,7 +58,21 @@ pub struct IcloudAsset {
     /// The real bridge always sends it; the default is only for compatibility.
     #[serde(default = "default_true")]
     pub releasable: bool,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub hidden: bool,
     pub parts: Vec<IcloudPart>,
+}
+
+/// Album created by the user, with the ids of its items.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IcloudAlbum {
+    pub id: String,
+    /// With its folders, if any: `Trips/2024/Lisbon`.
+    pub name: String,
+    pub library: String,
+    pub items: Vec<String>,
 }
 
 fn default_true() -> bool {

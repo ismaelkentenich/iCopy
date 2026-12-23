@@ -192,6 +192,51 @@ fn launch_login(
 
 /// Queue the next round before requesting cancellation, so the engine cannot clear the flag
 /// between the request and its command. The next round reloads the newly saved account/destination.
+/// "View photos" in the review: the gallery with only the photos of the plan.
+fn show_plan_photos(act: &WizardAction, panel: Option<&mut Panel>, state: &UiState) {
+    if let (WizardAction::ShowPhotos(csv), Some(p)) = (act, panel) {
+        match icopia::release::read_plan_ids(csv) {
+            Ok(ids) => p.show_review(ids, state),
+            Err(_) => platform::open(csv),
+        }
+    }
+}
+
+/// Asks for the folder of the second copy, checks it, and saves it. `true` = changed.
+fn choose_mirror() -> bool {
+    use icopia::mirror::{self, BadMirror};
+    let Some(dir) = rfd::FileDialog::new().set_title(t(T::DlgSegunda)).pick_folder() else { return false };
+    let mut cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]));
+            return false;
+        }
+    };
+    let warn = |text: String, buttons| rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(t(T::SegundaTit)).set_description(text).set_buttons(buttons).show();
+    match mirror::check_folder(&dir, &cfg.all_dests()) {
+        Ok(()) => {}
+        Err(BadMirror::Overlaps) => {
+            warn(t(T::DlgSegundaDentro).into(), rfd::MessageButtons::Ok);
+            return false;
+        }
+        Err(BadMirror::NotFound) => {
+            warn(tf(T::AvSegundaFalta, &[("d", &dir.display())]), rfd::MessageButtons::Ok);
+            return false;
+        }
+    }
+    let same = cfg.account_dest().or(cfg.dest.clone()).is_some_and(|d| mirror::same_drive(&d, &dir));
+    if same && warn(t(T::DlgSegundaMismo).into(), rfd::MessageButtons::YesNo) != rfd::MessageDialogResult::Yes {
+        return false;
+    }
+    cfg.mirror = Some(dir);
+    save_or_notify(&cfg)
+}
+
+fn save_or_notify(cfg: &Config) -> bool {
+    cfg.save().map_err(|e| notifications::show("iCopy", &tf(T::LogNoGuardada, &[("e", &e)]))).is_ok()
+}
+
 fn restart_after_config_change(tx: &mpsc::Sender<Command>, cancel: &AtomicBool) {
     cancel.store(true, Ordering::SeqCst);
     let _ = tx.send(Command::Reconfigure);
@@ -348,13 +393,13 @@ pub fn main() {
         let proxy_w = proxy_wizard.clone();
         let loading_flag = wizard_loading.clone();
         std::thread::spawn(move || {
-            let inventory = Config::load()
-                .ok()
-                .and_then(|c| c.account_dest())
+            let cfg = Config::load().unwrap_or_default();
+            let inventory = cfg
+                .account_dest()
                 .map(|d| d.join(".icopia").join("registro.db"))
                 .filter(|r| r.exists())
                 .and_then(|r| Registry::open_readonly(&r).ok())
-                .and_then(|r| r.release_inventory().ok())
+                .and_then(|r| r.release_inventory_with(cfg.second_copy_rule() != icopia::release::SecondCopy::Optional).ok())
                 .unwrap_or_default();
             let now = chrono::Utc::now().timestamp();
             loading_flag.store(false, Ordering::SeqCst);
@@ -388,6 +433,8 @@ pub fn main() {
         WizardAction::OpenFile(path) => {
             platform::open(&path);
         }
+        // Needs the main window: handled by `show_plan_photos`.
+        WizardAction::ShowPhotos(_) => {}
         WizardAction::OpenUrl(url) => {
             let _ = std::process::Command::new("explorer").arg(&url).spawn();
         }
@@ -803,6 +850,36 @@ pub fn main() {
                     Some(Action::OpenFolder) => {
                         open_folder();
                     }
+                    Some(Action::OpenFile(path)) => platform::open(&path),
+                    Some(Action::ChooseMirror) => {
+                        if choose_mirror() {
+                            let _ = tx.send(Command::Mirror);
+                            p.mirror_changed();
+                            p.refresh(&state);
+                        }
+                    }
+                    Some(Action::StopMirror) => {
+                        if Config::load().is_ok_and(|mut c| {
+                            c.mirror = None;
+                            save_or_notify(&c)
+                        }) {
+                            p.mirror_changed();
+                            p.refresh(&state);
+                        }
+                    }
+                    Some(Action::Recover) => {
+                        let choice = rfd::MessageDialog::new()
+                            .set_title(t(T::HerrRecuperar))
+                            .set_description(t(T::DlgRecuperar))
+                            .set_buttons(rfd::MessageButtons::OkCancel)
+                            .show();
+                        if choice == rfd::MessageDialogResult::Ok {
+                            paused = false;
+                            i_pause.set_text(t(T::MenuPausar));
+                            cancel.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Command::Recover);
+                        }
+                    }
                     Some(Action::Release) => {
                         request_open_wizard(&mut wizard, &release, None);
                     }
@@ -863,6 +940,7 @@ pub fn main() {
             } if wizard.as_ref().is_some_and(|a| a.id() == window_id) => {
                 let a = wizard.as_mut().expect("wizard");
                 if let Some(act) = a.event(&event) {
+                    show_plan_photos(&act, panel.as_mut(), &state);
                     handle_wizard(act, a);
                 }
             }
@@ -914,6 +992,7 @@ pub fn main() {
         }
         if let Some(a) = wizard.as_mut().filter(|a| a.is_visible()) {
             if let Some(act) = a.tick() {
+                show_plan_photos(&act, panel.as_mut(), &state);
                 handle_wizard(act, a);
             }
             let every = a.interval();
@@ -1062,7 +1141,7 @@ pub fn main() {
                     let moment = Moment {
                         copying: matches!(
                             state.phase,
-                            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. }
+                            Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. }
                         ),
                         paused,
                         releasing: update_thread::is_releasing(

@@ -1,7 +1,7 @@
 //! Drawing of the icopia icon: rounded square with gradient and a white cloud with a
 //! download arrow (and, at larger sizes, the drive where the backup lands).
 //! Used for the tray (tinted by status) and to generate `assets/icopia.ico`
-//! (`cargo run --example generar_icono`).
+//! (`cargo run --example generate_icon`).
 use crate::tray::state::Color;
 
 /// Background gradient: from top-left to bottom-right.

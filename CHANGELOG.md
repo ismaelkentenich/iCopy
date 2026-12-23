@@ -5,6 +5,17 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Second verified copy:** choose a folder on another disk or NAS (Settings, or `icopia mirror <folder>`) and
+  everything is kept twice, checked by SHA-256. By default, freeing up iCloud then requires a verified file in
+  both places. Without a second copy, the wizard warns that the PC will hold the only one.
+- **Recover the backup** (Free up space → More options, or `icopia recover`): rebuilds a lost or damaged
+  registry from the folder, repairs damaged files from the second copy or iCloud, and downloads only what is missing.
+  Files recognized without any index are not freed from iCloud until downloaded again and compared.
+- **Albums and favorites** are saved in `iCopy-catalog.json` next to the photos.
+- **Photos tab (Windows):** everything saved, by month, with thumbnails, search by date, name, or album, and
+  filters for favorites and videos. The wizard can show the photos about to be removed before you confirm.
+
 ### Changed
 - Redesigned window: white cards on a soft background, a green highlight card per tab, a gauge with how much
   of your library is on this PC, and a chart of your library by year (saved vs. only in iCloud).
@@ -15,6 +26,7 @@ versioning: [SemVer](https://semver.org/).
 - The window repaints faster, so scrolling and progress updates use less CPU.
 
 ### Fixed
+- Packaging for Mac and signing of releases pointed to tools that had been renamed, and would have failed.
 - Free up iCloud space: if the review expires (30 minutes without confirming), the wizard now says so and
   asks you to review again. Previously it still let you confirm and stayed on "Running" without deleting anything.
 

@@ -1,5 +1,5 @@
 //! Where photos come from: the real bridge or a fake source for tests.
-use crate::model::IcloudAsset;
+use crate::model::{IcloudAlbum, IcloudAsset};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +40,10 @@ pub trait IcloudSource: Send {
     fn delete(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError>;
     /// Restores these ids from "Recently Deleted" (`deleted` holds restored ids).
     fn restore(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError>;
+    /// Albums created by the user. Fails if the source cannot read them.
+    fn albums(&mut self, _on_album: &mut dyn FnMut(IcloudAlbum)) -> Result<(), SourceError> {
+        Err(SourceError::Other("albums not supported".into()))
+    }
 }
 
 /// In-memory source for tests.
@@ -65,6 +69,8 @@ pub struct FakeSource {
     pub busy_once: Vec<String>,
     /// How many times `delete` was called.
     pub delete_calls: u32,
+    /// User albums; `None` = this source cannot read them.
+    pub albums: Option<Vec<IcloudAlbum>>,
 }
 
 /// Updates the `e=` (expiry) query parameter of a URL.
@@ -152,6 +158,12 @@ impl IcloudSource for FakeSource {
         Ok(r)
     }
 
+    fn albums(&mut self, on_album: &mut dyn FnMut(IcloudAlbum)) -> Result<(), SourceError> {
+        let Some(albums) = &self.albums else { return Err(SourceError::Other("unknown command: albums".into())) };
+        albums.iter().cloned().for_each(on_album);
+        Ok(())
+    }
+
     fn restore(&mut self, ids: &[String]) -> Result<DeleteResult, SourceError> {
         if self.session_expired {
             return Err(SourceError::SessionExpired);
@@ -182,6 +194,8 @@ mod tests {
             date: "2026-08-10T19:37:18-04:00".into(),
             added_date: None,
             releasable: true,
+            favorite: false,
+            hidden: false,
             parts: vec![],
         }
     }

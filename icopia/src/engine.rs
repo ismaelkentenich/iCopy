@@ -59,6 +59,11 @@ pub enum ProgressEvent {
         done: usize,
         total: usize,
     },
+    /// After a recovery: looking for files that are already in the folder.
+    Matching {
+        done: usize,
+        total: usize,
+    },
     /// Work of this round, computed once by the engine right after listing (no second scan needed by the UI).
     RoundPlan {
         files: usize,
@@ -313,6 +318,31 @@ pub fn list_into_registry(
     }
 }
 
+const ALBUMS_KEY: &str = "albumes_unix";
+
+/// Reads the user's albums if the last reading is older than `max_age` seconds. Albums are extra
+/// information: a failure is logged and nothing already saved is lost.
+pub fn sync_albums(dest: &Path, registry: &Mutex<Registry>, source: &mut dyn IcloudSource, max_age: i64) {
+    let last = registry.lock().unwrap().read_meta(ALBUMS_KEY).ok().flatten().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    if now() - last < max_age {
+        return;
+    }
+    let mut albums = Vec::new();
+    let r = source.albums(&mut |a| albums.push(a)).map_err(|e| anyhow::anyhow!("{e}")).and_then(|_| {
+        let mut reg = registry.lock().unwrap();
+        for a in &albums {
+            reg.save_album(a)?;
+        }
+        reg.drop_albums_except(&albums.iter().map(|a| a.id.clone()).collect())?;
+        reg.save_meta(ALBUMS_KEY, &now().to_string())
+    });
+    let msg = match r {
+        Ok(()) => format!("INFO albums saved: {}", albums.len()),
+        Err(e) => format!("WARN albums could not be read: {e:#}"),
+    };
+    logger::write(&dest.join(".icopia"), &msg);
+}
+
 pub fn run_round(
     dest: &Path,
     registry: &Mutex<Registry>,
@@ -373,6 +403,11 @@ pub fn run_round_with(
             return Ok(result(end, n));
         }
     };
+    if policy.download {
+        crate::recover::adopt_files(dest, registry, cancel, &|done, total| {
+            progress(ProgressEvent::Matching { done, total })
+        })?;
+    }
     let list_end = now();
 
     if let Some(p) = &policy.periods {

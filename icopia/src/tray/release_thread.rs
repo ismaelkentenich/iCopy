@@ -8,7 +8,7 @@ use crate::lock;
 use crate::logger;
 use crate::power::KeepAwake;
 use crate::registry::{Candidate, Registry};
-use crate::release::{self, DeleteControl, ReleasePlan};
+use crate::release::{self, DeleteControl, ReleasePlan, SecondCopy};
 use crate::release_progress::{self, ReleasePhase, Tracker};
 use crate::source::IcloudSource;
 use crate::tray::state::UiEvent;
@@ -128,7 +128,17 @@ pub fn review(
         }
     }
     drop(tracker);
-    let plan = match release::prepare_cancellable(&dest, &registry, criteria, engine::now(), &|_, _| {}, cancel) {
+    // Once freed, iCloud no longer says which albums they were in.
+    engine::sync_albums(&dest, &registry, source.as_mut(), 0);
+    let second = cfg.second_copy_rule();
+    if let SecondCopy::Required(m) = &second {
+        if !m.is_dir() {
+            let m = tf(T::AvSegundaFalta, &[("d", &m.display())]);
+            release_progress::mark_failed(&registry, &m);
+            return fail(m);
+        }
+    }
+    let plan = match release::prepare_with_copies(&dest, &registry, criteria, engine::now(), &second, &|_, _| {}, cancel) {
         Ok(p) => p,
         Err(e) => return fail(format!("{e:#}")),
     };
@@ -172,6 +182,8 @@ pub fn review(
         unverified: plan.unverified,
         non_releasable: plan.non_releasable,
         atypical: plan.atypical,
+        no_second_copy: plan.no_second_copy,
+        second_copy: plan.second_copy,
         list,
         top_years,
     };
@@ -215,6 +227,7 @@ pub fn execute(mut p: PendingPlan, control: &DeleteControl, emit: &(dyn Fn(UiEve
             for (id, e) in r.errors.iter().chain(&r.failed) {
                 logger::write(&data_dir, &format!("RELEASE {id}: {e}"));
             }
+            save_catalog(&p.dest, &p.registry);
             if r.deleted > 0 {
                 notice(emit, tf(T::AvLiberado, &[("b", &crate::tray::panel::bytes_dec(r.bytes)), ("n", &miles(r.deleted as u64))]));
             }
@@ -235,6 +248,13 @@ pub fn execute(mut p: PendingPlan, control: &DeleteControl, emit: &(dyn Fn(UiEve
             notice(emit, tf(T::AvLiberarFallo, &[("e", &format!("{e:#}"))]));
             emit_release(emit, ReleaseEvent::Failed(format!("{e:#}")));
         }
+    }
+}
+
+/// What was freed (or restored) must be in the catalog right away: it is what a recovery starts from.
+fn save_catalog(dest: &std::path::Path, registry: &Mutex<Registry>) {
+    if let Err(e) = crate::catalog::save(dest, &mut registry.lock().unwrap()) {
+        logger::write(&dest.join(".icopia"), &format!("ERROR saving the catalog: {e:#}"));
     }
 }
 
@@ -267,6 +287,7 @@ pub fn restore(
                 &data_dir,
                 &format!("RESTORE session {session}: {} restored, {} failed", r.restored.len(), r.failed.len()),
             );
+            save_catalog(&dest, &registry);
             notice(emit, tf(T::AvRestaurados, &[("n", &miles(r.restored.len() as u64))]));
             emit_release(
                 emit,

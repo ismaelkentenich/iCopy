@@ -37,7 +37,7 @@ impl Indicator {
 
 pub fn indicator(e: &UiState) -> Indicator {
     match &e.phase {
-        Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } => Indicator::Live,
+        Phase::Listing { .. } | Phase::Copying { .. } | Phase::Verifying { .. } | Phase::Mirroring { .. } => Indicator::Live,
         Phase::Idle if e.total == 0 || e.verified < e.total => Indicator::Waiting,
         Phase::Idle => Indicator::UpToDate,
         Phase::Paused => Indicator::Paused,
@@ -452,6 +452,7 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
             plural(n, T::TitCopiando1, T::TitCopiandoN)
         }
         Phase::Verifying { .. } => t(T::TitVerificando).into(),
+        Phase::Mirroring { .. } => t(T::TitSegunda).into(),
         // Only claims the photos are safe when every file is copied and verified.
         Phase::Idle if ind == Indicator::UpToDate && e.total > 0 && e.verified >= e.total && d.with_error == 0 => t(T::TitAlDia).into(),
         Phase::Idle if e.total == 0 => t(T::TitVacio).into(),
@@ -517,7 +518,7 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
                 (Some(f), tf(T::ArchivosDe, &[("h", &miles(*done as u64)), ("t", &miles(*total as u64))]))
             }
         },
-        Phase::Verifying { done, total } => (
+        Phase::Verifying { done, total } | Phase::Mirroring { done, total } => (
             Some(if *total > 0 { *done as f64 / *total as f64 } else { 0.0 }),
             tf(T::RevisadosDe, &[("h", &miles(*done as u64)), ("t", &miles(*total as u64))]),
         ),
@@ -536,6 +537,7 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
         (Phase::Copying { .. }, Some(a)) => a.clone(),
         (Phase::Copying { .. }, None) => t(T::AhoraPreparando).into(),
         (Phase::Verifying { .. }, _) => t(T::AhoraComprobando).into(),
+        (Phase::Mirroring { .. }, _) => t(T::AhoraSegunda).into(),
         (Phase::Idle, _) if e.total == 0 => t(T::AhoraPrimera).into(),
         (Phase::Idle, _) if pending == 0 => t(T::AhoraNada).into(),
         (Phase::Idle | Phase::Paused, _) if pending > 0 => plural(pending, T::Pendiente1, T::PendientesN),
@@ -550,7 +552,7 @@ pub fn view(e: &UiState, m: Measurements, now_unix: i64) -> View {
     let (speed_label, speed_txt) = match &e.phase {
         Phase::Listing { .. } => (t(T::EtqRitmo), list_rate.map(rate).unwrap_or_else(|| t(T::Midiendo).into())),
         Phase::Copying { .. } => (t(T::EtqVelocidad), spd.map(speed).unwrap_or_else(|| t(T::Midiendo).into())),
-        Phase::Verifying { .. } => (t(T::EtqVelocidad), t(T::SinDescargasComprueba).into()),
+        Phase::Verifying { .. } | Phase::Mirroring { .. } => (t(T::EtqVelocidad), t(T::SinDescargasComprueba).into()),
         _ => (
             t(T::EtqMedia),
             m.last_round_avg.map(|v| tf(T::UltimaRonda, &[("v", &speed(v))])).unwrap_or_else(|| t(T::SinDescargas).into()),

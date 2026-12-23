@@ -41,6 +41,10 @@ pub struct Config {
     /// All iCloud accounts saved for quick switching.
     #[serde(default)]
     pub accounts: Vec<String>,
+    /// Base folder of the second copy (another disk or a NAS). `None` = one copy only.
+    pub mirror: Option<PathBuf>,
+    /// With a second copy configured: only free up from iCloud what is verified in both places.
+    pub require_second_copy: bool,
     /// Per-account overrides keyed by lowercase Apple ID.
     #[serde(default)]
     pub account_overrides: BTreeMap<String, AccountOverride>,
@@ -104,6 +108,8 @@ impl Default for Config {
             dest: None,
             apple_id: None,
             accounts: Vec::new(),
+            mirror: None,
+            require_second_copy: true,
             account_overrides: BTreeMap::new(),
             sync_all_accounts: false,
             keep_days: 30,
@@ -309,6 +315,38 @@ impl Config {
         match self.apple_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => Some(base.join(crate::layout::sanitize(id))),
             None => Some(base.clone()),
+        }
+    }
+
+    /// Every folder with a backup: the base folder and those chosen for a single account.
+    pub fn all_dests(&self) -> Vec<PathBuf> {
+        self.dest.iter().cloned().chain(self.account_overrides.values().filter_map(|o| o.dest.clone())).collect()
+    }
+
+    /// Second-copy folder of the active account: `<mirror>\\<sanitized_apple_id>`.
+    pub fn account_mirror(&self) -> Option<PathBuf> {
+        let base = self.mirror.as_ref()?;
+        Some(match self.apple_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => base.join(crate::layout::sanitize(id)),
+            None => base.clone(),
+        })
+    }
+
+    /// Second-copy folder, created if its base is there. `None` if not configured or disconnected.
+    pub fn ensure_account_mirror(&self) -> Option<PathBuf> {
+        if !self.mirror.as_ref()?.is_dir() {
+            return None;
+        }
+        let dir = self.account_mirror()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+
+    /// What "Free up space" must require from the second copy.
+    pub fn second_copy_rule(&self) -> crate::release::SecondCopy {
+        match self.account_mirror() {
+            Some(m) if self.require_second_copy => crate::release::SecondCopy::Required(m),
+            _ => crate::release::SecondCopy::Optional,
         }
     }
 

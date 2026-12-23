@@ -1,7 +1,7 @@
 # AGENTS.md — instructions for AI agents
 
 Guide for coding agents (Claude Code, Codex, Copilot, Cursor…) working in this repo.
-Code, comments, UI strings, and commit messages are in **English** (or Spanish/English in `i18n.rs` where both languages are required).
+Code, comments, and commit messages are in **English**. UI strings live in `i18n.rs`, in Spanish, English, and Portuguese.
 
 ## What this is
 
@@ -14,27 +14,39 @@ Full design doc: `docs/superpowers/specs/2026-11-07-icopia-design.md`. Overview:
 
 ```
 icopia/                 Rust crate (lib + 3 binaries)
-  src/main.rs           CLI `icopia` (destino, login, diagnostico, copiar, estado, verificar, liberar, restaurar)
+  src/main.rs           CLI `icopia` (dest, login, diagnose, copy, status, verify, mirror, recover, free, restore;
+                        Spanish aliases such as `liberar` and `restaurar` also work)
   src/bin/icopia-bandeja/    app: main.rs picks windows.rs (tray: menu, panel, notifications) or macos.rs
                              (menu bar: status in menu, no panel or "free up space" yet)
   src/bin/icopia-login/      sign-in: windows.rs (native controls) or macos.rs (webview with
                              recursos/web/login.html; Rust injects strings from i18n.rs)
-  src/plataforma.rs          executable names, opening folders, single-instance lock (per OS)
-  src/motor.rs          rounds: list, download, verify, renew expired links
-  src/descarga.rs       HTTP (reqwest), .part, Range resume
-  src/verificar.rs      size + container structure + SHA-256
-  src/registro.rs       SQLite (WAL) at <dest>\.icopia\registro.db
-  src/liberar.rs        deletion plan, batched deletion (rate-limiting/backoff for Apple), restore
-  src/criterio.rs       what gets freed: keep N days (min 30) or capture years
-  src/progreso_liberar.rs  deletion progress in registry (meta `liberar_progreso`) for the tray
-  src/i18n.rs           Spanish and English strings (all keys in both languages)
-  src/puente.rs         Python bridge client (JSON lines, stdin/stdout)
-  src/actualizar.rs     updates: pick version on GitHub Releases, ed25519 signature, download, apply
-  src/bandeja/hilo_actualizar.rs  thread that checks/downloads; checks if a deletion is active
-  src/bandeja/          state, panel (view + GDI drawing), free-up wizard (model, drawing,
-                        window; work runs in hilo_liberar on the engine thread), icon, notifications
-  examples/             panel_demo, window_demo, panel_social, asistente_demo, generar_icono (renders without real data)
-  tests/                integration tests with fake iCloud (tests/datos/puente_falso.py + local HTTP)
+  src/config.rs         config.json (settings, accounts, second copy)
+  src/platform.rs       executable names, opening folders, single-instance lock (per OS)
+  src/engine.rs         rounds: list, download, verify, renew expired links
+  src/source.rs         where the photos come from (trait; a fake one for tests)
+  src/bridge.rs         Python bridge client (JSON lines, stdin/stdout)
+  src/download.rs       HTTP (reqwest), .part, Range resume
+  src/verify.rs         size + container structure + SHA-256
+  src/audit.rs          re-checks what is saved, quarantines and repairs damaged files
+  src/layout.rs         file names and folders; `on_disk` turns registry paths into real ones
+  src/registry.rs       SQLite (WAL) at <dest>\.icopia\registro.db
+  src/mirror.rs         second copy: sync, repair from it, checks before freeing
+  src/catalog.rs        iCopy-catalog.json (albums, favorites, checksums) next to the photos
+  src/recover.rs        rebuilds the registry from the catalog, daily backups, or the files themselves
+  src/criteria.rs       what gets freed: keep N days (min 30) or capture years
+  src/release.rs        deletion plan, batched deletion (rate-limiting/backoff for Apple), restore
+  src/release_progress.rs  deletion progress in registry (meta `liberar_progreso`) for the tray
+  src/i18n.rs           Spanish, English, and Portuguese strings (every key in the three languages)
+  src/updater.rs        updates: pick version on GitHub Releases, ed25519 signature, download, apply
+  src/tray/             engine_thread.rs (obeys the UI), release_thread.rs, update_thread.rs, state.rs,
+                        panel.rs (what to show), panel_window.rs (window and input), wizard.rs +
+                        wizard_gdi.rs + wizard_window.rs (free-up wizard), icon.rs, notifications.rs,
+                        thumbs.rs (gallery thumbnails from Windows)
+  src/tray/panel_gdi.rs   drawing of the window: tabs, clickable elements (`Hit`), sidebar, header
+  src/tray/panel_gdi/     one module per tab (home, photos, free, accounts, settings, logs, help), the small
+                          tray panel (compact), and what they share (canvas, widgets)
+  examples/             panel_demo, window_demo, panel_social, wizard_demo, generate_icon (render without real data)
+  tests/                integration tests with fake iCloud (tests/datos/fake_bridge.py + local HTTP)
 puente/                 Python bridge on top of pyicloud_ipd (icloudpd, pinned version)
   icloud_bridge.py, tests/test_bridge.py, build.ps1 (PyInstaller → dist/puente-icloud.exe)
 docs/social/            README images and their generator (generar.py)
@@ -73,16 +85,17 @@ cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.
 1. **Never commit to the repo** Apple IDs, emails, passwords, 2FA codes, cookies or session files,
    `config.json`, `registro.db` (nor `*.db-wal`/`*.db-shm`), logs, `borrados.csv`, or anyone's photos.
    In tests, use dummy data (`yo@ejemplo.com`).
-2. **Never run `icopia liberar`/`icopia restaurar`** or "Free up iCloud space…" (nor the bridge's
-   `borrar`/`restaurar` commands) against a real account without explicit human confirmation at that
+2. **Never run `icopia free`/`icopia restore`** (aliases `liberar`/`restaurar`) or "Free up iCloud space…" (nor the bridge's
+   `delete`/`restore` commands) against a real account without explicit human confirmation at that
    moment. It deletes photos from iCloud.
 3. Do not touch the user's real configuration, session, or destination folder unless asked.
 4. Do not weaken safety guarantees: verification before marking good, re-verification before deleting,
-   explicit confirmation (`BORRAR` or checkbox + hold), keep at least 30 days, never touch Shared Library,
-   never delete from the PC. Any change to `liberar.rs`, `criterio.rs`, `verificar.rs`, or bridge deletion
-   requires tests.
-5. New UI strings: in `i18n.rs`, in both Spanish **and** English (enforced by tests). To preview the
-   wizard without the tray: `cargo run --example asistente_demo -- salida.png 1.5 oscuro anios en`.
+   explicit confirmation (typing `DELETE`/`BORRAR`, or checkbox + hold), both copies verified when a second
+   one is required, keep at least 30 days, never touch Shared Library, never delete from the PC. Any change to
+   `release.rs`, `criteria.rs`, `verify.rs`, `mirror.rs`, or bridge deletion requires tests.
+5. New UI strings: in `i18n.rs`, in Spanish, English, **and** Portuguese (a missing one does not compile). To preview
+   without the tray: `cargo run --example wizard_demo -- out.png 1.5 dark years en` and
+   `cargo run --example window_demo -- out_dir 1 dark pt` (every tab).
 
 ## Where the user's Apple ID goes
 
@@ -91,8 +104,8 @@ cargo run --manifest-path icopia\Cargo.toml --example panel_demo -- panel.png 1.
 - in the sign-in window (`icopia-login.exe`, or menu *Sign in to iCloud…*), or
 - via `icopia login` in the terminal.
 
-It is saved in `%APPDATA%\icopia\config.json` (`apple_id` field, alongside `destino`, `mantener_dias`,
-`concurrencia`, `intervalo_horas`). The iCloud session (cookies) is stored in `%APPDATA%\icopia\sesion\`.
+It is saved in `%APPDATA%\icopia\config.json` (`apple_id` field, alongside `dest`, `keep_days`,
+`concurrency`, `interval_hours`; the old Spanish names are still read). The iCloud session (cookies) is stored in `%APPDATA%\icopia\sesion\`.
 The password is **never** saved.
 
 If you are installing or setting up iCopy for someone: **ask for their Apple ID** and let them **enter
@@ -129,7 +142,7 @@ do not assert UI text in only one language.
   working branch with `git pull`). In SSH commands: `export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"`.
   Clippy on the Mac (recent Rust stable) is stricter: also test `cargo +1.98.0 clippy` on Windows.
 - Relative paths are **always stored with `\`** in the registry; to touch disk, use
-  `layout::en_disco(destino, rel)`. Never `destino.join(rel)`.
+  `layout::on_disk(dest, rel)`. Never `dest.join(rel)`.
 - Testing GUI apps over SSH: `.app` → `open -n --env VAR=… path/iCopy.app`; standalone binary → a
   temporary LaunchAgent in `/tmp` with `EnvironmentVariables`, `launchctl bootstrap gui/$(id -u) <plist>`,
   and `launchctl bootout` when done. Always use a test `ICOPIA_DIR` and the mock bridge.
@@ -138,7 +151,7 @@ do not assert UI text in only one language.
   locally: `ICOPY_MAC_P12=… ICOPY_MAC_P12_PASS=… ./empaquetar-mac.sh --firmar`.
   **Never** edit the user's keychain search list manually (`security list-keychains -s`); the script
   restores it automatically.
-- Updates on Mac: `actualizar::macos` replaces the bundle after verifying the v2 signature, Apple's
+- Updates on Mac: `updater::macos` replaces the bundle after verifying the v2 signature, Apple's
   signature, and the Team ID; it leaves the previous version in `.iCopy-vieja.app` (deleted on startup)
   and relaunches.
 

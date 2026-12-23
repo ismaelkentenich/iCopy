@@ -80,7 +80,7 @@ cargo build --release --manifest-path icopia/Cargo.toml
 
 # --- Icon (.icns): 824 px content centered in 1024, matching macOS icon guidelines ---
 echo "== Icon"
-cargo run -q --release --manifest-path icopia/Cargo.toml --example generar_icono -- --png 824 "$tmp/base.png"
+cargo run -q --release --manifest-path icopia/Cargo.toml --example generate_icon -- --png 824 "$tmp/base.png"
 sips -p 1024 1024 "$tmp/base.png" --out "$tmp/1024.png" >/dev/null
 mkdir -p "$tmp/icopia.iconset"
 for n in 16 32 128 256 512; do
