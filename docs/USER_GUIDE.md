@@ -12,7 +12,7 @@ Choose a destination with enough free space for the original library, then sign 
 
 Open the tray or menu bar icon to see status. **Copy now** starts a round; **Pause** stops work so it can resume later. **Check all copies** reads backed-up files again. **Open photos folder** opens the destination. **Change destination** selects another folder. The app periodically checks for new items and can start at login.
 
-Files are stored by capture date under `YYYY/YYYY-MM/`. A Live Photo may have both image and video files. Edited versions may have additional files. When names collide, iCopy adds an item identifier. The `.icopia` directory in the destination holds its SQLite registry and operational files; keep it with the backup.
+Files are stored by capture date under `YYYY/YYYY-MM/`, and that is also their date in the file explorer. A Live Photo may have both image and video files. Edited versions may have additional files. When names collide, iCopy adds an item identifier. The `.icopia` directory in the destination holds its SQLite registry and operational files; keep it with the backup.
 
 An interrupted download uses a `.part` file. iCopy resumes downloads and verifies size and file structure before marking a file complete. It also reads the finished file to calculate SHA-256. Some unusual formats are checked by comparing two downloads. Do not move or edit files while a copy or verification round is running.
 

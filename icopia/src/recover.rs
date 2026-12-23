@@ -231,7 +231,12 @@ pub fn adopt_files(dest: &Path, registry: &Mutex<Registry>, cancel: &AtomicBool,
         progress(done, total);
         r.local += usize::from(add_local(dest, registry, &path, size)?);
     }
-    registry.lock().unwrap().delete_meta(ADOPT_KEY)?;
+    {
+        let mut reg = registry.lock().unwrap();
+        reg.delete_meta(ADOPT_KEY)?;
+        // What was just found may have been copied by hand and lost its date.
+        reg.delete_meta(crate::dates::DONE_KEY)?;
+    }
     logger::write(&dest.join(".icopia"), &format!("INFO files found in the folder: {} match iCloud, {} only local", r.matched, r.local));
     Ok(Some(r))
 }

@@ -40,32 +40,46 @@ impl ReleasePhase {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseProgress {
+    // The other names are those of version 0.3.0.
+    #[serde(alias = "fase")]
     pub phase: ReleasePhase,
+    #[serde(alias = "hechos")]
     pub done: u64,
     pub total: u64,
+    #[serde(alias = "bytes_hechos")]
     pub bytes_done: u64,
     pub bytes_total: u64,
+    #[serde(alias = "inicio_unix")]
     pub started_unix: i64,
+    #[serde(alias = "actualizado_unix")]
     pub updated_unix: i64,
+    #[serde(alias = "borrados")]
     pub deleted: u64,
+    #[serde(alias = "fallidos")]
     pub failed: u64,
+    #[serde(alias = "dias")]
     pub days: u32,
     /// Items per second in the current phase (moving window), if already measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "por_seg")]
     pub per_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Deletion paused (by request): still alive, not advancing.
     #[serde(default)]
+    #[serde(alias = "en_pausa")]
     pub paused: bool,
     /// Ended because it was cancelled (after the current batch).
     #[serde(default)]
+    #[serde(alias = "cancelado")]
     pub cancelled: bool,
     /// Release session identifier (for restoring).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "sesion")]
     pub session: Option<String>,
     /// Apple asked to wait: resumes at this time (unix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "espera_hasta")]
     pub wait_until: Option<i64>,
 }
 

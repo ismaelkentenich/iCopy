@@ -441,6 +441,20 @@ mod tests {
         STANDARD.encode(s)
     }
 
+    /// RFC 8032, 7.1, test 1: signatures are the standard ones whatever the version of the library, so
+    /// installed apps accept what newer code signs and the other way round.
+    #[test]
+    fn signatures_follow_the_standard() {
+        let b64 = |h: &str| STANDARD.encode(hex::decode(h).unwrap());
+        let seed = b64("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let public = b64("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let sig = b64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        assert_eq!(public_key_of(&seed).unwrap(), public);
+        assert_eq!(sign(&seed, b"").unwrap(), sig);
+        assert!(valid_signature(b"", &sig, &public));
+        assert!(!valid_signature(b"x", &sig, &public));
+    }
+
     #[test]
     fn v2_signature_binds_name() {
         let priv_key = test_key();

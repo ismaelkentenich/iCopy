@@ -2,6 +2,7 @@
 //! Only adds files: what is deleted or damaged in the main copy never reaches the mirror.
 use crate::catalog;
 use crate::config::Config;
+use crate::dates;
 use crate::disk;
 use crate::layout;
 use crate::logger;
@@ -214,6 +215,11 @@ pub fn finish(dest: &Path, registry: &Mutex<Registry>, cfg: &Config, cancel: &At
     if let Err(e) = crate::recover::daily_backup(dest, &registry.lock().unwrap()) {
         log("copying the registry", e);
     }
+    match dates::set_saved(dest, registry, dates::DONE_KEY, "1", cancel) {
+        Ok(0) => {}
+        Ok(n) => logger::write(&dest.join(".icopia"), &format!("INFO capture date set on {n} files saved earlier")),
+        Err(e) => log("setting capture dates", e),
+    }
     let folder = cfg.account_mirror()?;
     cfg.ensure_account_mirror();
     match sync(dest, registry, &folder, cancel, progress) {
@@ -222,6 +228,11 @@ pub fn finish(dest: &Path, registry: &Mutex<Registry>, cfg: &Config, cancel: &At
                 &dest.join(".icopia"),
                 &format!("INFO second copy ({:?}): {} of {} files, {} copied, {} failed", r.end, r.present, r.total, r.copied, r.failed.len()),
             );
+            if r.end == MirrorEnd::Complete {
+                if let Err(e) = dates::set_saved(&folder, registry, dates::MIRROR_KEY, &folder.to_string_lossy(), cancel) {
+                    log("setting capture dates in the second copy", e);
+                }
+            }
             let s = MirrorStatus { end: r.end, failed: r.failed.len(), unix: chrono::Utc::now().timestamp() };
             let _ = registry.lock().unwrap().save_meta(STATUS_KEY, &serde_json::to_string(&s).expect("status as JSON"));
             Some(r)
@@ -298,9 +309,7 @@ fn copy_into(from: &Path, to: &Path, p: &SavedPart, old: Option<&str>, cancel: &
         }
         anyhow::ensure!(hex::encode(h.finalize()) == p.sha256, "the source file changed or is damaged (different SHA-256)");
         out.sync_all()?;
-        if let Ok(t) = input.metadata().and_then(|m| m.modified()) {
-            let _ = out.set_modified(t);
-        }
+        let _ = input.metadata().and_then(|m| dates::copy(&m, &out));
         drop(out);
         reverify(&tmp, p).context("after copying")?;
         if let Some(folder) = old {

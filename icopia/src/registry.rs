@@ -298,6 +298,29 @@ fn ensure_column(con: &Connection, table: &str, column: &str, definition: &str) 
     Ok(())
 }
 
+/// Migration: up to 0.3.0, edited and alternative versions were stored under Spanish names. Left like that,
+/// the next listing would register them again under the current ones and download them all twice.
+fn rename_part_kinds(con: &Connection) -> Result<()> {
+    if con.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
+        return Ok(());
+    }
+    // If both exist (an unreleased version already listed them again), the verified one stays. No file is touched.
+    const NEW: &str = "CASE tipo WHEN 'editada' THEN 'edited' ELSE 'alternative' END";
+    con.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         DELETE FROM partes WHERE tipo IN ('editada', 'alternativa') AND EXISTS(
+           SELECT 1 FROM partes n WHERE n.asset_id = partes.asset_id
+             AND n.tipo = CASE partes.tipo WHEN 'editada' THEN 'edited' ELSE 'alternative' END
+             AND (n.estado = 'verificado' OR partes.estado <> 'verificado'));
+         DELETE FROM partes WHERE (tipo = 'edited' AND EXISTS(SELECT 1 FROM partes v WHERE v.asset_id = partes.asset_id AND v.tipo = 'editada'))
+           OR (tipo = 'alternative' AND EXISTS(SELECT 1 FROM partes v WHERE v.asset_id = partes.asset_id AND v.tipo = 'alternativa'));
+         UPDATE partes SET tipo = {NEW} WHERE tipo IN ('editada', 'alternativa');
+         PRAGMA user_version = 1;
+         COMMIT;"
+    ))?;
+    Ok(())
+}
+
 fn kind_from(s: String) -> PartKind {
     // Support legacy Spanish 'alternativa'/'editada' values in existing SQLite DBs.
     match s.as_str() {
@@ -375,6 +398,7 @@ impl Registry {
         ensure_column(&con, "partes", "sin_prueba", "INTEGER NOT NULL DEFAULT 0")?;
         // Release session in which it was deleted: used to restore it as a whole.
         ensure_column(&con, "assets", "sesion_borrado", "TEXT")?;
+        rename_part_kinds(&con)?;
         Ok(Registry { con })
     }
 
@@ -648,6 +672,17 @@ impl Registry {
             params![asset_id, kind.as_str(), reason],
         )?;
         Ok(())
+    }
+
+    /// Path, size, and capture date of every verified file. Those only in the folder are left out: their
+    /// date came from the file itself.
+    pub fn dated_files(&self) -> Result<Vec<(String, u64, String)>> {
+        let mut st = self.con.prepare(
+            "SELECT p.ruta, p.tamano, a.fecha FROM partes p JOIN assets a ON a.id = p.asset_id
+             WHERE p.estado = 'verificado' AND p.ruta IS NOT NULL AND a.biblioteca <> ?1 ORDER BY p.ruta",
+        )?;
+        let rows = st.query_map(params![crate::recover::LOCAL_LIBRARY], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn verified_parts(&self) -> Result<Vec<SavedPart>> {
@@ -1784,6 +1819,30 @@ mod tests {
         // Idempotent.
         let r = Registry::with_schema(r.con).unwrap();
         assert_eq!(r.verified_parts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parts_registered_under_both_names_are_merged() {
+        let part = |r: &Registry, kind: &str, state: &str, path: &str| {
+            r.con.execute("INSERT INTO partes(asset_id, tipo, extension, tamano, checksum_apple, url, ruta, ruta_clave, estado, sha256)
+                VALUES('A1', ?1, 'JPG', 10, 'c', 'u', ?2, ?2, ?3, 's')", params![kind, path, state]).unwrap();
+        };
+        for (old, new, stays) in [("verificado", "pendiente", "old"), ("verificado", "verificado", "new"), ("error", "pendiente", "new")] {
+            let mut r = Registry::in_memory().unwrap();
+            list_all(&mut r, &[asset("A1", "PrimarySync", AUG, &[(Original, 10)])], 100);
+            for (o, n) in [("editada", "edited"), ("alternativa", "alternative")] {
+                part(&r, o, old, &format!("{o}-old"));
+                part(&r, n, new, &format!("{n}-new"));
+            }
+            r.con.execute_batch("PRAGMA user_version = 0").unwrap();
+            let r = Registry::with_schema(r.con).unwrap();
+            let mut st = r.con.prepare("SELECT tipo, ruta FROM partes WHERE tipo <> 'original' ORDER BY tipo").unwrap();
+            let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+            assert_eq!(rows.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["alternative", "edited"]);
+            assert!(rows.iter().all(|x| x.1.ends_with(stays)), "{old}/{new}: {rows:?}");
+            let (p, s) = (r.progress().unwrap(), r.summary().unwrap());
+            assert_eq!((p.parts, p.verified, p.verified_bytes), (s.parts, s.verified, s.verified_bytes));
+        }
     }
 
     #[test]

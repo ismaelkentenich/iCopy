@@ -1,4 +1,5 @@
 //! One backup round: list iCloud -> register -> copy and verify pending parts.
+use crate::dates;
 use crate::disk;
 use crate::download::{self, DownloadError};
 use crate::layout;
@@ -929,6 +930,7 @@ fn process_part(
             };
             if let Ok(sha) = v {
                 if &sha == expected {
+                    let _ = dates::set(&final_path, &t.date);
                     return Ok(Verified {
                         downloaded: false,
                         sha,
@@ -970,6 +972,9 @@ fn process_part(
         .unwrap()
         .record_pending_sha(&t.asset_id, t.kind, &sha, atypical)
         .map_err(|e| PartError::Registry(e.to_string()))?;
+    if let Err(e) = dates::set(&part, &t.date) {
+        logger::write(&dest.join(".icopia"), &format!("WARN could not set the capture date of {rel}: {e}"));
+    }
     std::fs::rename(&part, &final_path).map_err(|e| PartError::Disk(e.to_string()))?;
     let _ = std::fs::remove_file(download::meta_path(&part));
     Ok(Verified { sha, atypical, downloaded: true })

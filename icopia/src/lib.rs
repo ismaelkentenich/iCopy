@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod catalog;
 pub mod config;
 pub mod criteria;
+pub mod dates;
 pub mod diag;
 pub mod disk;
 pub mod download;

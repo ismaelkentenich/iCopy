@@ -30,6 +30,7 @@ icopia/                 Rust crate (lib + 3 binaries)
   src/audit.rs          re-checks what is saved, quarantines and repairs damaged files
   src/layout.rs         file names and folders; `on_disk` turns registry paths into real ones
   src/registry.rs       SQLite (WAL) at <dest>\.icopia\registro.db
+  src/dates.rs          capture date on saved files (modified/created)
   src/mirror.rs         second copy: sync, repair from it, checks before freeing
   src/catalog.rs        iCopy-catalog.json (albums, favorites, checksums) next to the photos
   src/recover.rs        rebuilds the registry from the catalog, daily backups, or the files themselves
@@ -57,7 +58,7 @@ empaquetar-mac.sh       generates dist/iCopy.app, iCopy-X.Y.Z-macos-arm64.zip (u
 puente/build-mac.sh     bridge with PyInstaller, signed with hardened runtime and smoke test
 instalador/macos/       Info.plist (template) and bridge entitlements
 instalador/             Inno Setup script (per-user, no admin)
-.github/workflows/      ci.yml (clippy + tests on every push) and publicar.yml (tag vX.Y.Z → signed release)
+.github/workflows/      ci.yml (clippy + tests on every push), security.yml (cargo audit + pip-audit), and publicar.yml (tag vX.Y.Z → signed release)
 CHANGELOG.md            changes per version (Keep a Changelog, SemVer)
 ```
 
@@ -132,6 +133,8 @@ The version lives **only** in `icopia/Cargo.toml`. To release `X.Y.Z`:
 is in `icopia/recursos/clave_actualizaciones.pub`; if it changes, existing installations stop accepting
 updates. Builds from `target\` do not self-update (`ICOPIA_URL_ACTUALIZACIONES` points to a test server).
 
+`tests/upgrade.rs` opens a registry written by the real 0.3.0 (`tests/datos/registro-0.3.0.sql`): when renaming
+anything stored in the registry or `config.json`, add a migration or a serde `alias`.
 CI uses current Rust *stable*, which may be newer than local: if `clippy` fails on a new lint, fix it
 (you can also check with `cargo +<version> clippy`). Integration tests see the real system language:
 do not assert UI text in only one language.

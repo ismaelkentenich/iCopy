@@ -1,0 +1,48 @@
+# Known vulnerabilities in the libraries that ship with the app. Apart from ci.yml so that an advisory
+# published today is not mistaken for a broken change. Unmaintained crates are listed but do not fail.
+name: Security
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "icopia/Cargo.toml"
+      - "icopia/Cargo.lock"
+      - "puente/requirements.txt"
+      - ".github/workflows/security.yml"
+  pull_request:
+    paths:
+      - "icopia/Cargo.toml"
+      - "icopia/Cargo.lock"
+      - "puente/requirements.txt"
+      - ".github/workflows/security.yml"
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+        working-directory: icopia
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the bridge's libraries
+        run: |
+          python -m venv bridge
+          bridge/bin/python -m pip install --upgrade pip setuptools
+          bridge/bin/pip install -r puente/requirements.txt
+      # From outside that environment, so that only what the bridge uses is checked.
+      - run: |
+          python -m pip install pip-audit
+          pip-audit --path bridge/lib/python3.11/site-packages

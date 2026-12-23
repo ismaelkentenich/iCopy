@@ -9,7 +9,7 @@ use icopia::model::{IcloudAlbum, IcloudAsset, PartKind};
 use icopia::registry::{GalleryQuery, Registry};
 use icopia::release::{self, SecondCopy};
 use icopia::source::FakeSource;
-use icopia::{audit, download, layout, recover};
+use icopia::{audit, dates, download, layout, recover};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -90,6 +90,48 @@ fn mirrors_verified_files_once() {
     // The mirror carries its own registry: it can be verified on its own.
     let own = Mutex::new(Registry::open_readonly(&recover::db_path(e.mirror.path())).unwrap());
     assert!(audit::verify_folder_readonly(e.mirror.path(), &own, &NO, &|_, _| {}).unwrap().bad.is_empty());
+}
+
+fn modified(p: &Path) -> chrono::DateTime<chrono::Utc> {
+    std::fs::metadata(p).unwrap().modified().unwrap().into()
+}
+
+#[test]
+fn files_carry_their_capture_date_in_both_copies() {
+    let e = env();
+    let reg = e.open();
+    e.round(&reg);
+    e.sync(&reg);
+    for p in paths(&reg) {
+        for root in [e.dest.path(), e.mirror.path()] {
+            let f = layout::on_disk(root, &p);
+            assert_eq!(modified(&f), layout::parse_date(OLD).unwrap(), "{p}");
+            if cfg!(any(windows, target_os = "macos")) {
+                let created: chrono::DateTime<chrono::Utc> = std::fs::metadata(&f).unwrap().created().unwrap().into();
+                assert_eq!(created, layout::parse_date(OLD).unwrap(), "{p}");
+            }
+        }
+    }
+}
+
+#[test]
+fn files_saved_earlier_get_their_date_once_and_foreign_ones_are_left_alone() {
+    let e = env();
+    let reg = e.open();
+    e.round(&reg);
+    let files: Vec<_> = paths(&reg).iter().map(|p| layout::on_disk(e.dest.path(), p)).collect();
+    let now = || std::time::SystemTime::now();
+    let touch = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(now()).unwrap();
+    files.iter().for_each(|p| touch(p));
+    std::fs::write(&files[0], b"replaced by the user").unwrap();
+    let run = || dates::set_saved(e.dest.path(), &reg, dates::DONE_KEY, "1", &NO).unwrap();
+    assert_eq!(run(), 3);
+    assert_eq!(modified(&files[1]), layout::parse_date(OLD).unwrap());
+    assert_ne!(modified(&files[0]), layout::parse_date(OLD).unwrap());
+    // Done: a date changed later by the user is respected.
+    touch(&files[1]);
+    assert_eq!(run(), 0);
+    assert_ne!(modified(&files[1]), layout::parse_date(OLD).unwrap());
 }
 
 #[test]

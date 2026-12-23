@@ -17,6 +17,9 @@ versioning: [SemVer](https://semver.org/).
   filters for favorites and videos. The wizard can show the photos about to be removed before you confirm.
 
 ### Changed
+- **Files carry their capture date** ("modified" and "created"), in the folder and in the second copy, so sorting
+  by date in the file explorer makes sense. Files already saved get it once, after the next backup; their
+  content is not touched.
 - Redesigned window: white cards on a soft background, a green highlight card per tab, a gauge with how much
   of your library is on this PC, and a chart of your library by year (saved vs. only in iCloud).
 - New typeface: Inter, embedded in the app (nothing is installed on your PC).
@@ -25,7 +28,13 @@ versioning: [SemVer](https://semver.org/).
 - The app is now fully translated into Portuguese; many texts used to appear in Spanish or English.
 - The window repaints faster, so scrolling and progress updates use less CPU.
 
+### Security
+- Libraries with known vulnerabilities were updated (among them SQLite and the ones that read JSON and check
+  update signatures). CI now checks them on every change and every week, and Dependabot proposes updates.
+
 ### Fixed
+- **Updating from 0.3.0:** edited photos and RAW+JPEG pairs would have been downloaded again and kept twice, and
+  the result of the last iCloud release was lost. A registry written by 0.3.0 is now part of the tests.
 - **Hidden photos** (the iPhone's Hidden album) no longer appear among the rest in the Photos tab. They have their
   own filter, shown only when there are any; when reviewing what will be freed they are counted but covered.
 - **The backup no longer stops silently:** after an unexpected error iCopy says so, records it in the log
